@@ -2,19 +2,34 @@
 
 ## Mac 本地工作台
 
-双击 `Agent Office.app`，独立窗口打开 3D 办公室和群聊。点一位成员，在右侧「对话 → 项目任务」里用 Finder 选择文件夹。成员的执行步骤、文件改动与测试输出集中在同一面板，场景和成果仍可随时查看。
+Apple 芯片 Mac 可从 [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest) 下载 DMG。安装 Node.js 22.19 或更新版本，把 `Agent Office.app` 拖到「应用程序」后双击打开。
+
+### 选择工作区
+
+首次打开时，在系统选择器中进入「文稿」，选一个已有子文件夹，或点「新建文件夹」，再点「使用这个工作区」。例如，选择「文稿/Agent Office」后，可以把要处理的项目放在「文稿/Agent Office/客户报告」。App 会记住这次选择。文件夹被移动、替换，或 CLI 更换了工作区时，按提示重新选择。要主动改用另一目录，可在 App 菜单选「更换工作区…」并按提示重新打开。
+
+在 Mac App 的成员对话里选择项目、上传材料或保存下载文件时，使用授权的工作区。系统会限制本机办公室对「文稿」其他文件的访问。App 还需读写「文稿」以外的办公室数据、运行程序和模型。通过 Apple Events 或 Launch Services 让其他 Mac App 代为操作文件的功能受限。
 
 ### 与终端共用办公室
 
-从 2.13 起，Mac App 和 CLI 会打开同一间办公室。全新安装默认把成员、任务和成果保存在 `~/.agent-office/pi/office`。旧版独立 App 的数据通常位于 `~/Library/Application Support/Agent Office/Office`，绑定项目的旧版通常位于项目内的 `.office-local/pi/office`。升级会沿用已有目录。
+Mac App 和 CLI 共用工作区选择与办公室数据目录。办公室全新安装默认保存在 `~/.agent-office/pi/office`。要在命令行授权工作区，运行 `agent-office --workspace "$HOME/Documents/Agent Office"`。下次从终端启动时直接运行 `agent-office`。遇到多个可用办公室时，根据路径、成员数和最近活动时间选择。
 
-初次发现多份数据时，App 会列出每份的完整路径、成员数和最近活动时间。选中一份，点「打开并记住」，下次从 Finder 或终端打开都会沿用选择。也可以在终端运行 `npx --yes @okiexia-ui/agent-office@latest --use-existing "/已有办公室目录"` 更改选择。`--data-dir "/临时目录"` 只影响当次 CLI 启动。
+办公室服务在 App 窗口之外运行。由 App 启动时，⌘Q 或关闭窗口会在空闲时停止服务和本机模型。有任务正在执行时，窗口会询问是否保留后台运行。由 CLI 先启动时，同版 App 可以接入使用同一办公室和工作区的服务。退出 App 后可在原终端按 Ctrl+C 停止。菜单里的「Agent Office → 停止办公室服务…」也可用于正常停机。
 
-办公室服务在 App 窗口之外运行，本机模型由这个服务管理。
+### 迁移已有办公室
 
-- 由 App 启动时，⌘Q 或关闭窗口会在空闲时一并停止服务和本机模型。有任务正在执行时，可以让任务在后台继续、停止任务并退出，或取消退出。
-- 由同版本的 CLI 启动时，App 会接入终端里的服务，包括用 `--port 0` 分配的端口。关闭窗口后服务继续运行，在原终端按 Ctrl+C 可停止。
-- 要从窗口主动停止当前服务，在菜单栏选择「Agent Office → 停止办公室服务…」，确认后即可停止。点「重试」可以重新启动。
+旧源码版或项目绑定版可能把业务数据保存在项目里的 `.office-local/pi/office`。如果该目录落在新工作区之外的「文稿」中，请先迁移，再打开 2.16。已有办公室数据位于可访问目录的用户，可以直接用 `agent-office --use-existing "/已有办公室目录"` 沿用数据。
+
+1. 等正在执行的任务结束，在旧 App 选择「Agent Office → 停止办公室服务…」，或在启动它的终端按 Ctrl+C。
+2. 在 Finder 中用 ⌘⇧G 打开原办公室目录。确认里面有 `state.json`，复制整个 `office` 文件夹。在 Finder 中打开或创建 `~/Library/Application Support/Agent Office/`，粘贴为 `Office`。确认新文件的路径为 `~/Library/Application Support/Agent Office/Office/state.json`。如果目标已有办公室，给副本另取名称并在下一步使用那个路径。
+3. 使用本机 Pi 的用户可将旧项目的 `.office-local/pi-runtime` 整个复制到 `~/Library/Application Support/Agent Office/pi-runtime`。本地配置放在 `~/Library/Application Support/Agent Office/.env.local`。将 `OFFICE_PI_RUNTIME_DIR` 设置为新运行库的完整绝对路径，核对 `OFFICE_MODEL_FILE`、`OFFICE_LLAMA_BIN` 和自定义的 `OFFICE_PORT`。位于可访问位置的模型和程序可以原地沿用，以前填写的相对路径需改为完整绝对路径。若设置过 `OFFICE_DATA_DIR`，将它改为新的办公室路径。
+4. 用从 GitHub 安装的命令行打开并记住副本。
+
+   ```sh
+   agent-office --workspace "$HOME/Documents/Agent Office" --use-existing "$HOME/Library/Application Support/Agent Office/Office"
+   ```
+
+5. 打开新版 App，在相同工作区内核对成员、任务和模型设置。旧项目文件仍在原位置，需要继续处理的项目可复制到授权工作区，再从成员对话选择新路径。保留原办公室副本，直至核对完毕。
 
 ### 从源码打包
 
@@ -22,15 +37,11 @@
 
 ```sh
 npm ci
-python3 macos/build.py --project . --output "release/Agent Office.app"
+python3 macos/build.py --output "release/Agent Office.app"
 node macos/smoke.mjs "release/Agent Office.app"
 ```
 
-`--project .` 会在本机 App 中记住当前项目路径。打开项目原有的办公室时，会沿用项目的 `.env.local` 和 Pi 运行环境。分发给其他人时省略 `--project`。通用 App 在 `~/Library/Application Support/Agent Office` 中保存运行程序和日志，业务数据保存在选中的办公室目录。生成的 App 使用构建机的架构和本机签名，运行需要 Node.js。
-
-如果原办公室放在「文稿」里，macOS 首次打开或更新后可能询问是否允许 Agent Office 访问「文稿」。同意后即可继续使用原有数据。如果授权时窗口已经显示「连接超时」，点「重试」即可。
-
-更新时选用新的输出路径。等旧版任务完成后，通过「Agent Office → 停止办公室服务…」或原终端的 Ctrl+C 停止旧服务，再双击新版本。工作台会核对服务版本与数据目录。
+构建时选择尚不存在的输出路径。App 使用构建机的架构和本机签名，运行程序随 App 提供。配置和日志位于 `~/Library/Application Support/Agent Office`。将 App 放到「应用程序」、「下载」或将要授权的工作区，再打开。
 
 ## 浏览器安装版（PWA）
 

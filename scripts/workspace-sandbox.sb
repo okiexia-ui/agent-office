@@ -1,0 +1,25 @@
+(version 1)
+; Add Documents restrictions to the normal permissions of the account. Paths are
+; sandbox parameters, never executable profile text derived from the folder name.
+(allow default)
+(define (outside-workspace root permitted)
+  (require-all (subpath root) (require-not (subpath permitted))))
+(deny file-read* file-write* file-map-executable file-test-existence file-issue-extension file-link file-clone
+  (outside-workspace (param "DOCS") (param "WORK"))
+  (outside-workspace (param "DOCS_ALIAS") (param "WORK_ALIAS")))
+; libc realpath and Finder need metadata on the chain of parent directories.
+; Reading a directory's contents requires file-read-data, which remains denied.
+(allow file-read-metadata file-test-existence
+  (path-ancestors (param "WORK")) (path-ancestors (param "WORK_ALIAS")))
+; The trusted launcher records consent before the office or its tools start.
+; Protect the record and installed program while allowing changes to office data.
+(define pref (string-append (param "PREFS") "/workspace-location.json"))
+(define bookmark (string-append (param "SUPPORT") "/workspace.bookmark"))
+(deny file-write* file-link
+  (literal pref) (literal bookmark) (subpath (param "CODE")) (literal (param "ENTRY")))
+(deny file-write-unlink
+  (path-ancestors pref) (path-ancestors bookmark)
+  (path-ancestors (param "CODE")) (path-ancestors (param "ENTRY")))
+; Prevent asking other apps to act on a file through Apple Events or Launch Services.
+; AppKit and WKWebView keep their normal IPC for the local office window.
+(deny appleevent-send lsopen)

@@ -206,6 +206,7 @@ export async function localBackend(
               remoteOrigin: remote?.origin || null,
               ...(studioFetch && !remote ? {studio: true} : {}),
               ...(projects && !remote ? {workbench: true} : {}),
+              ...(env.OFFICE_WORKSPACE_ROOT && !remote ? {workspaceRoot: env.OFFICE_WORKSPACE_ROOT} : {}),
               ...(coordinator && !remote ? {coordinator: true} : {}),
               ...(env.OFFICE_DESKTOP_RUNTIME && !remote ? {desktopRuntime: env.OFFICE_DESKTOP_RUNTIME} : {}),
               ...(memberFiles && !remote ? {fileTools: true} : {})

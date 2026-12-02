@@ -134,7 +134,7 @@ export function officeRunnerDir(lockDir, target) {
   return path.join(lockDir, '.pi-runner-' + id);
 }
 
-export async function activeOfficeUrl(addressFile, signal) {
+export async function activeOfficeUrl(addressFile, signal, expected) {
   try {
     const {port, id} = JSON.parse(await readFile(addressFile, 'utf8'));
     if (!Number.isInteger(port) || port <= 0 || port > 65535 || typeof id !== 'string') return null;
@@ -145,7 +145,12 @@ export async function activeOfficeUrl(addressFile, signal) {
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     });
-    if (response.ok && (await response.json()).id === id) return url + '/';
+    if (!response.ok) return null;
+    const instance = await response.json();
+    if (instance.id !== id) return null;
+    if (expected && (instance.workspaceRoot !== expected.workspaceRoot || instance.version !== expected.version))
+      return null;
+    return url + '/';
   } catch {
     signal?.throwIfAborted();
   }

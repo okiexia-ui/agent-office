@@ -31,6 +31,29 @@ async function idle(api, id) {
   throw new Error('Timed out waiting for Pi.');
 }
 
+test('new and restored project sessions stay in the selected workspace', async t => {
+  const {base, root, dir} = await temp(t);
+  const sibling = path.join(base, 'other workspace');
+  await fs.mkdir(sibling);
+  const options = {dir, localAvailable: () => false};
+  const previous = await openProjectSessions({...options, workspaceRoot: sibling});
+  const created = await request(previous, '', 'POST', {projectPath: sibling});
+  assert.equal(created.status, 201);
+  const {session} = await created.json();
+  await previous.close();
+
+  const current = await openProjectSessions({...options, workspaceRoot: root});
+  t.after(() => current.close());
+  assert.equal((await (await request(current, '')).json()).sessions.length, 0);
+  assert.equal((await request(current, '/' + session.id)).status, 404);
+  assert.equal((await request(current, '', 'POST', {projectPath: sibling})).status, 403);
+  await fs.symlink(sibling, path.join(root, 'linked'));
+  assert.equal((await request(current, '', 'POST', {projectPath: path.join(root, 'linked')})).status, 403);
+  const allowed = await request(current, '', 'POST', {});
+  assert.equal(allowed.status, 201);
+  assert.equal((await allowed.json()).session.projectPath, root);
+});
+
 test('project tool scopes paths, preserves permissions and derives diff from the actual pre-edit working copy', async t => {
   const {base, root} = await temp(t);
   const journal = path.join(base, 'journal');
@@ -97,12 +120,12 @@ test('local sessions are resumable, idempotent, cancellable and exclusive across
     }
     return 'done';
   };
-  const options = {dir, generate, localAvailable: () => true};
+  const options = {workspaceRoot: root, dir, generate, localAvailable: () => true};
   const api = await openProjectSessions(options);
   t.after(() => api.close());
   assert.equal((await request(api, '', 'POST', {projectPath: root}, {Origin: 'https://remote.test'})).status, 403);
-  assert.equal((await request(api, '', 'POST', {projectPath: base + '/missing'})).status, 400);
-  assert.equal((await request(api, '', 'POST', {projectPath: base})).status, 400);
+  assert.equal((await request(api, '', 'POST', {projectPath: base + '/missing'})).status, 403);
+  assert.equal((await request(api, '', 'POST', {projectPath: base})).status, 403);
   const create = {projectPath: root, requestId: 'once', title: 'code'};
   const result = await request(api, '', 'POST', create);
   assert.equal(result.status, 201);
@@ -150,6 +173,7 @@ test('local sessions are resumable, idempotent, cancellable and exclusive across
 test('restart seals an interrupted run, recovers its real changes and keeps the next Pi from replaying it', async t => {
   const {dir, root} = await temp(t);
   const opts = {
+    workspaceRoot: root,
     dir,
     localAvailable: () => false,
     generate: () => {
@@ -244,6 +268,7 @@ test('API project runs use the selected connection and room instructions, retain
     return Response.json({choices: [{message}]});
   };
   const options = {
+    workspaceRoot: root,
     dir,
     localAvailable: () => false,
     resolveMember: id => (id === member.id ? member : null),
@@ -289,6 +314,7 @@ test('an external project can be claimed through MCP, report a real step, surviv
   const agentId = 'external-editor';
   await officeCall('office_register_agent', {agent_id: agentId, name: '外部编辑', role: '编辑', model: 'Codex'});
   const options = {
+    workspaceRoot: root,
     dir,
     localAvailable: () => false,
     officeCall,
@@ -308,7 +334,7 @@ test('an external project can be claimed through MCP, report a real step, surviv
   const {task, project} = await officeCall('office_claim_task', {agent_id: agentId});
   assert.equal(project.directory, root);
   assert.equal(project.request, prompt);
-  assert.equal(api.briefForTask(task.id, 'different-agent'), null);
+  assert.equal(await api.briefForTask(task.id, 'different-agent'), null);
   await officeCall('office_report_step', {
     agent_id: agentId,
     task_id: task.id,
@@ -364,7 +390,7 @@ test('coordinator project_test accepts only an observed successful run on the sa
   await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({scripts: {test: 'node verify.cjs'}}));
   const program = path.join(root, 'verify.cjs');
   await fs.writeFile(program, 'process.exitCode=0');
-  const options = {dir, localAvailable: () => true, generate: async () => 'not used'};
+  const options = {workspaceRoot: root, dir, localAvailable: () => true, generate: async () => 'not used'};
   let api = await openProjectSessions(options);
   t.after(() => api.close());
   const {session} = await (

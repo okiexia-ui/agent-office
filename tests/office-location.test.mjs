@@ -5,7 +5,7 @@ import {mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile} from 'node:f
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
-import {macLegacyOffices, selectOffice} from '../scripts/office-location.mjs';
+import {activeOfficeUrl, macLegacyOffices, selectOffice} from '../scripts/office-location.mjs';
 
 async function fixture(t) {
   const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'office-location-')));
@@ -105,13 +105,38 @@ test(
     const standalone = path.join(user, 'Library', 'Application Support', 'Agent Office', 'Office');
     await populate(primary, 1);
     await populate(standalone, 3);
-    const cli = path.join(import.meta.dirname, '..', 'bin', 'agent-office.mjs');
-    await assert.rejects(promisify(execFile)(process.execPath, [cli, '--no-open'], {env: {HOME: user}}), error => {
-      assert.equal(error.code, 1);
-      for (const text of [primary, standalone, '1 位成员', '3 位成员', '最近活动', '--use-existing'])
-        assert.ok(error.stderr.includes(text), error.stderr);
-      return true;
-    });
+    // Office discovery happens after workspace authorization. This isolated test
+    // does not need access to the account's real Documents folder.
+    const cli = path.join(import.meta.dirname, '..', 'scripts', 'workspace-cli.mjs');
+    await assert.rejects(
+      promisify(execFile)(process.execPath, [cli, JSON.stringify({noOpen: true})], {
+        env: {HOME: user, OFFICE_WORKSPACE_ROOT: user}
+      }),
+      error => {
+        assert.equal(error.code, 1);
+        for (const text of [primary, standalone, '1 位成员', '3 位成员', '最近活动', '--use-existing'])
+          assert.ok(error.stderr.includes(text), error.stderr);
+        return true;
+      }
+    );
     await assert.rejects(readFile(file), {code: 'ENOENT'});
   }
 );
+
+test('a running instance must match the selected workspace, version and runner identity', async t => {
+  const {file, home} = await fixture(t);
+  await mkdir(home);
+  await writeFile(file, JSON.stringify({id: 'instance-id', port: 12345}));
+  const expected = {workspaceRoot: '/first', version: '2.15.0'};
+  let server = {id: 'instance-id', ...expected};
+  t.mock.method(globalThis, 'fetch', async () => Response.json(server));
+  const active = () => activeOfficeUrl(file, undefined, expected);
+  assert.equal(await active(), 'http://127.0.0.1:12345/');
+  for (server of [
+    {id: 'instance-id'},
+    {...expected, id: 'stale'},
+    {...expected, id: 'instance-id', version: '2.14.0'},
+    {...expected, id: 'instance-id', workspaceRoot: '/second'}
+  ])
+    assert.equal(await active(), null);
+});

@@ -1,5 +1,7 @@
 // One foreground process owns the office server, Pi inbox loop and optional GGUF server.
 import fs from 'node:fs/promises';
+import {unwatchFile, watchFile} from 'node:fs';
+import {homedir} from 'node:os';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {execFile, spawn} from 'node:child_process';
@@ -7,6 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
+import {VERSION} from '../worker/index.js';
 import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
 import {preparePiModel} from './pi-model.mjs';
@@ -54,6 +57,10 @@ if (envFile) {
 // --open shows the workspace in the default browser once it is ready.
 const openWhenReady = process.argv.includes('--open') && process.env.OFFICE_OPEN !== '0';
 function openBrowser(url) {
+  if (process.send) {
+    process.send({type: 'open-office', url});
+    return;
+  }
   const [command, args] =
     process.platform === 'darwin'
       ? ['open', [url]]
@@ -71,6 +78,8 @@ const officeHome = path.resolve(process.env.OFFICE_HOME || path.join(root, '.off
 const runtimeDir = path.join(officeHome, 'pi');
 const stateDir = path.resolve(process.env.OFFICE_DATA_DIR || path.join(runtimeDir, 'office'));
 const env = {...process.env, OFFICE_PI_LOCAL: '1'};
+const workspaceRoot = env.OFFICE_WORKSPACE_ROOT ? await fs.realpath(env.OFFICE_WORKSPACE_ROOT) : null;
+if (workspaceRoot) env.OFFICE_WORKSPACE_ROOT = workspaceRoot;
 const shared = process.argv.includes('--shared');
 if (shared && !env.OFFICE_REMOTE_ORIGIN)
   throw new Error('共享模式需要设置 OFFICE_REMOTE_ORIGIN 和 AGENT_OFFICE_TOKEN。');
@@ -99,6 +108,44 @@ let piSettings = envModel || shared ? null : await readPiSettings(piSettingsFile
 
 const controller = new AbortController();
 const {signal} = controller;
+if (workspaceRoot) {
+  const granted = await fs.stat(workspaceRoot, {bigint: true});
+  const stopOnChange = () => {
+    if (signal.aborted) return;
+    console.error('工作区授权已变更，正在停止办公室。请重新打开并选择文件夹。');
+    controller.abort();
+  };
+  const options = {bigint: true, interval: 1000, persistent: false};
+  const location = path.join(homedir(), '.agent-office', 'workspace-location.json');
+  const checkRoot = current => {
+    if (current.dev !== granted.dev || current.ino !== granted.ino) stopOnChange();
+  };
+  const checkPreference = async () => {
+    try {
+      const saved = JSON.parse(await fs.readFile(location, 'utf8'));
+      if (
+        saved.workspaceRoot !== workspaceRoot ||
+        saved.device !== String(granted.dev) ||
+        saved.inode !== String(granted.ino)
+      )
+        stopOnChange();
+    } catch {
+      stopOnChange();
+    }
+  };
+  watchFile(workspaceRoot, options, checkRoot);
+  watchFile(location, options, checkPreference);
+  signal.addEventListener(
+    'abort',
+    () => {
+      unwatchFile(workspaceRoot, checkRoot);
+      unwatchFile(location, checkPreference);
+    },
+    {once: true}
+  );
+  await checkPreference();
+  if (signal.aborted) throw Error('请重新打开 Agent Office 并确认工作区。');
+}
 for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
 
 // A second launch can request a different (or ephemeral) port. Look up the
@@ -107,7 +154,7 @@ const instanceId = randomUUID();
 async function runningOfficeUrl(addressFile) {
   const deadline = Date.now() + 3000;
   do {
-    const url = await activeOfficeUrl(addressFile, signal);
+    const url = await activeOfficeUrl(addressFile, signal, {workspaceRoot, version: VERSION});
     if (url) return url;
     await delay(100, undefined, {signal});
   } while (Date.now() < deadline);
@@ -184,7 +231,7 @@ async function desktopControl(request) {
   if (request.headers.get('x-agent-office-control') !== '1')
     return Response.json({error: '缺少本机控制请求头。'}, {status: 403});
   if (url.pathname === '/api/local/instance' && request.method === 'GET')
-    return Response.json({id: instanceId}, {headers: {'Cache-Control': 'no-store'}});
+    return Response.json({id: instanceId, version: VERSION, workspaceRoot}, {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/activity' && request.method === 'GET')
     return Response.json(await runningWork(url.origin), {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/pi' && request.method === 'GET')
@@ -435,8 +482,9 @@ async function startAgent(profile, connection, onStopped = () => {}) {
               instructions: instructions(),
               env: model.env,
               workspace: useWorkspace ? workspace : undefined,
-              allowHostRead: useWorkspace,
+              allowHostRead: false,
               nativeApps: Boolean(
+                !workspaceRoot &&
                 useWorkspace &&
                 workspace &&
                 /\b(?:TextEdit|Finder|Preview|Mac|macOS)\b|访达|文本编辑|预览(?:应用|程序|中|里|打开|查看)/i.test(
@@ -507,6 +555,7 @@ try {
   if (!shared)
     projects = await openProjectSessions({
       dir: path.join(stateDir, 'projects'),
+      workspaceRoot,
       localAvailable,
       localStatus,
       async resolveMember(id) {

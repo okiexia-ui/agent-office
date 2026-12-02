@@ -219,8 +219,8 @@ export function mountMemberProjects(mount) {
           <button type="button" id="tb-stop" hidden>停止任务</button><button type="submit" id="tb-send" aria-label="发送任务">发送任务</button></div>
       </form></div>
     <dialog id="tb-path-dialog" class="tb-dialog" aria-labelledby="tb-path-title"><form id="tb-path-form">
-      <h3 id="tb-path-title">选择项目文件夹</h3><label for="tb-path">本机文件夹路径</label>
-      <input id="tb-path" required maxlength="4096" spellcheck="false" autocomplete="off" placeholder="/Users/…/Projects/my-app">
+      <h3 id="tb-path-title">选择项目文件夹</h3><label for="tb-path">工作区内的文件夹路径</label>
+      <input id="tb-path" required maxlength="4096" spellcheck="false" autocomplete="off">
       <div id="tb-list-projects"></div><footer><button id="tb-path-cancel" type="button">取消</button><button id="tb-confirm-path" type="submit">使用此文件夹</button></footer>
     </form></dialog>`;
   mountProjectChecks(byId('checks'));
@@ -231,6 +231,7 @@ export function mountMemberProjects(mount) {
     activeId = null,
     session = null,
     folder = '',
+    workspaceRoot = '',
     rows = [],
     revision = 0,
     timer,
@@ -242,7 +243,7 @@ export function mountMemberProjects(mount) {
   const signature = new Map();
   const memberKey = () => agent?.id || '';
   const draftKey = () => 'draft-' + (activeId || (memberKey() === 'pi-local' ? 'new' : memberKey() + '-new'));
-  const folderKey = () => (memberKey() === 'pi-local' ? 'folder' : 'folder-' + memberKey());
+  const folderKey = () => 'folder:' + workspaceRoot + ':' + memberKey();
   const list = () => api('?agentId=' + encodeURIComponent(memberKey()));
   const changed = () => document.dispatchEvent(new Event('office-project-change'));
   function message(text, network = false) {
@@ -386,7 +387,8 @@ export function mountMemberProjects(mount) {
     signature.clear();
     byId('turns').replaceChildren();
     folder =
-      value?.projectPath || (id ? rows.find(r => r.id === id)?.projectPath || '' : storage.read(folderKey()) || '');
+      value?.projectPath ||
+      (id ? rows.find(r => r.id === id)?.projectPath || '' : storage.read(folderKey()) || workspaceRoot);
     prompt.value = savedPrompt ?? storage.read(draftKey()) ?? '';
     if (savedPrompt !== undefined) storage.write(draftKey(), savedPrompt || null);
     storage.write('last-task-' + memberKey(), activeId);
@@ -406,6 +408,10 @@ export function mountMemberProjects(mount) {
         const [catalog, detail] = await Promise.all([list(), activeId ? api('/' + activeId) : null]);
         if (version !== revision || !agent || busy) return;
         capability = catalog.member && {...catalog.member, localStatus: catalog.localStatus};
+        if (workspaceRoot !== (catalog.workspaceRoot || '')) {
+          workspaceRoot = catalog.workspaceRoot || '';
+          if (!activeId) folder = storage.read(folderKey()) || workspaceRoot;
+        }
         rows = catalog.sessions;
         historyList();
         if (retryNetwork) message('');

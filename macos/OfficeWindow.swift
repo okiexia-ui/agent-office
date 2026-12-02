@@ -1,7 +1,14 @@
 import AppKit
 import WebKit
 
-final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandlerWithReply {
+@main
+final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSOpenSavePanelDelegate, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, WKScriptMessageHandlerWithReply {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = OfficeWindow()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
     private var window: NSWindow!
     private var browser: WKWebView!
     private let message = NSTextField(wrappingLabelWithString: "")
@@ -14,6 +21,8 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
     private var base: URL?
     private var borrowedService = false
     private var quitting = false
+    private var workspace: DocumentsWorkspace!
+    private let uploads = FileManager.default.temporaryDirectory.appendingPathComponent("AgentOfficeUploads-" + UUID().uuidString)
     private struct Transfer {
         let download: WKDownload
         let final: URL
@@ -23,10 +32,33 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        do {
+            guard let selected = try DocumentsWorkspace.choose() else { NSApp.terminate(nil); return }
+            try selected.activate()
+            workspace = selected
+        } catch {
+            NSAlert(error: error).runModal()
+            NSApp.terminate(nil)
+            return
+        }
         installMenu()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chooseProjectFolder")
+        // File drops and pasted files do not go through the scoped native upload picker.
+        let directFiles = """
+        for (const name of ['dragenter', 'dragover', 'drop', 'paste']) {
+            window.addEventListener(name, event => {
+                const data = event.dataTransfer || event.clipboardData;
+                if (data && Array.from(data.types).includes('Files')) {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+            }, true);
+        }
+        """
+        config.userContentController.addUserScript(WKUserScript(source: directFiles, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         browser = WKWebView(frame: .zero, configuration: config)
         browser.uiDelegate = self
         browser.navigationDelegate = self
@@ -146,6 +178,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         for transfer in transfers.values {
             try? FileManager.default.removeItem(at: transfer.staged.deletingLastPathComponent())
         }
+        try? FileManager.default.removeItem(at: uploads)
     }
     private func presentStatus(_ text: String, failed: Bool) {
         status.isHidden = false
@@ -212,9 +245,12 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
             return
         }
         process.executableURL = URL(fileURLWithPath: node)
+        process.currentDirectoryURL = workspace.root
         process.arguments = [script.path] + (existing.map { [$0] } ?? [])
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        env["HOME"] = workspace.accountHome
+        env["OFFICE_WORKSPACE_ROOT"] = workspace.root.path
         process.environment = env
         process.standardOutput = out
         process.standardError = err
@@ -278,9 +314,11 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
+        panel.directoryURL = workspace.root
+        panel.delegate = self
         panel.beginSheetModal(for: window) { result in
             // Use explicit JS null on cancellation; undefined is not a project path.
-            if result == .OK, let url = panel.url { replyHandler(url.path, nil) }
+            if result == .OK, let url = panel.url, self.workspace.permits(url) { replyHandler(url.path, nil) }
             else { replyHandler(NSNull(), nil) }
         }
     }
@@ -316,11 +354,26 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
     func webViewWebContentProcessDidTerminate(_ view: WKWebView) { presentStatus("工作台窗口已停止响应，点击重试可重新打开。", failed: true) }
 
     func webView(_ view: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard frame.isMainFrame, let source = frame.request.url, allowed(source), !parameters.allowsDirectories else {
+            completionHandler(nil); return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.directoryURL = workspace.root
+        panel.delegate = self
+        panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.beginSheetModal(for: window) { response in completionHandler(response == .OK ? panel.urls : nil) }
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK else { completionHandler(nil); return }
+            do { completionHandler(try panel.urls.map { try self.workspace.stageUpload($0, in: self.uploads) }) }
+            catch { completionHandler(nil); self.showError(error) }
+        }
+    }
+    func panel(_ sender: Any, validate url: URL) throws {
+        guard workspace.permits(url) else {
+            throw NSError(domain: "AgentOffice.Workspace", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "请在本次选择的工作区内打开或保存文件。"])
+        }
     }
     func webView(_ view: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
     func webView(_ view: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
@@ -328,9 +381,10 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         let save = NSSavePanel()
         save.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
         save.canCreateDirectories = true
-        save.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        save.directoryURL = workspace.root
+        save.delegate = self
         save.beginSheetModal(for: window) { [weak self] result in
-            guard result == .OK, let url = save.url, let self = self else { completionHandler(nil); return }
+            guard result == .OK, let url = save.url, let self = self, self.workspace.permits(url) else { completionHandler(nil); return }
             do {
                 let staging = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
                 let staged = staging.appendingPathComponent(UUID().uuidString)
@@ -345,6 +399,9 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         guard let transfer = transfers.removeValue(forKey: ObjectIdentifier(download)) else { return }
         defer { try? FileManager.default.removeItem(at: transfer.staged.deletingLastPathComponent()) }
         do {
+            guard workspace.permits(transfer.final) else {
+                throw NSError(domain: "AgentOffice.Workspace", code: 2, userInfo: [NSLocalizedDescriptionKey: "工作区或文件位置已经改变。"])
+            }
             if FileManager.default.fileExists(atPath: transfer.final.path) {
                 _ = try FileManager.default.replaceItemAt(transfer.final, withItemAt: transfer.staged)
             } else {
@@ -371,6 +428,16 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
     @objc private func newTask(_ sender: Any?) { projectCommand("new") }
     @objc private func chooseProject(_ sender: Any?) { projectCommand("folder") }
     @objc private func refresh(_ sender: Any?) { if browser.isHidden { connect() } else { browser.reload() } }
+    @objc private func changeWorkspace(_ sender: Any?) {
+        let alert = NSAlert()
+        alert.messageText = "要更换工作区吗？"
+        alert.informativeText = "退出并重新打开 Agent Office 后，选择新的「文稿」子文件夹。办公室成员、对话和成果会保留。"
+        alert.addButton(withTitle: "退出并重新选择")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        DocumentsWorkspace.promptAtNextLaunch()
+        NSApp.terminate(nil)
+    }
     private func installMenu() {
         let main = NSMenu()
         func sub(_ title: String) -> NSMenu {
@@ -380,6 +447,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         let app = sub("Agent Office")
         app.addItem(withTitle: "关于 Agent Office", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
+        app.addItem(withTitle: "更换工作区…", action: #selector(changeWorkspace(_:)), keyEquivalent: "").target = self
         app.addItem(withTitle: "停止办公室服务…", action: #selector(stopOffice(_:)), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 Agent Office", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -401,7 +469,3 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         NSApp.mainMenu = main
     }
 }
-let app = NSApplication.shared
-let delegate = OfficeWindow()
-app.delegate = delegate
-app.run()

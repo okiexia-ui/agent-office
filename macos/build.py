@@ -9,7 +9,6 @@ import shutil
 import struct
 import subprocess
 import tempfile
-import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = ROOT / "macos"
@@ -17,7 +16,7 @@ RUNTIME_TYPES = {
     "bin": {".mjs"},
     "public": {".html", ".js", ".css", ".png", ".svg", ".json", ".txt", ".yaml", ".webmanifest"},
     "worker": {".js", ".mjs"},
-    "scripts": {".js", ".mjs", ".jxa", ".py"},
+    "scripts": {".js", ".mjs", ".jxa", ".py", ".sb"},
     "licenses": {".txt"},
 }
 
@@ -48,23 +47,25 @@ def package_files():
         yield from sorted(file for file in dependency.rglob("*") if file.is_file())
 
 
-def write_runtime(resources, project):
-    archive = resources / "runtime.zip"
-    with zipfile.ZipFile(archive, "w") as out:
-        for file in package_files():
-            # Never follow local symlinks into a user's project or home directory.
-            if file.resolve() != file:
-                raise SystemExit(f"Cannot include symlink in runtime: {file}")
-            info = zipfile.ZipInfo(file.relative_to(ROOT).as_posix())
-            info.create_system = 3
-            info.external_attr = (0o100755 if os.access(file, os.X_OK) else 0o100644) << 16
-            out.writestr(info, file.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+def write_runtime(resources):
+    runtime = resources / "runtime"
+    digest = hashlib.sha256()
+    for file in package_files():
+        if file.resolve() != file:
+            raise SystemExit(f"Cannot include symlink in runtime: {file}")
+        relative = file.relative_to(ROOT)
+        target = runtime / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = file.read_bytes()
+        target.write_bytes(content)
+        target.chmod(0o755 if os.access(file, os.X_OK) else 0o644)
+        digest.update(relative.as_posix().encode() + b"\0" + hashlib.sha256(content).digest())
     (resources / "build.json").write_text(json.dumps({
-        "runtimeSHA256": digest,
-        "configuredProject": str(project) if project else None,
+        "runtimeSHA256": digest.hexdigest(),
+        "configuredProject": None,
     }, ensure_ascii=False))
     shutil.copy2(MACOS / "start-office.cjs", resources / "start-office.cjs")
+    shutil.copy2(ROOT / "scripts/workspace-sandbox.sb", resources / "workspace-sandbox.sb")
 
 
 def write_icon(destination, temp):
@@ -86,10 +87,7 @@ def write_icon(destination, temp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "release/Agent Office.app")
-    parser.add_argument("--project", type=Path, help="Existing Agent Office checkout containing .env.local and .office-local")
     args = parser.parse_args()
-    if args.project and not args.project.is_dir():
-        parser.error("--project must name an existing directory")
     output = args.output.expanduser().absolute()
     if output.exists() or output.is_symlink() or output.suffix != ".app":
         parser.error("Choose an unused .app output path")
@@ -104,7 +102,7 @@ def main():
         resources = contents / "Resources"
         resources.mkdir(parents=True)
         (contents / "MacOS").mkdir()
-        write_runtime(resources, args.project.resolve() if args.project else None)
+        write_runtime(resources)
         write_icon(resources / "AgentOffice.icns", temp)
         package = json.loads((ROOT / "package.json").read_text())
         with (contents / "Info.plist").open("wb") as target:
@@ -116,13 +114,18 @@ def main():
                 "CFBundleVersion": package["version"], "CFBundleDevelopmentRegion": "zh_CN",
                 "LSMinimumSystemVersion": "13.0", "NSHighResolutionCapable": True,
                 "NSPrincipalClass": "NSApplication", "OfficeNodePath": node,
-                "NSDocumentsFolderUsageDescription": "读取你放在「文稿」里的办公室配置、成员记录和选定的项目。",
+                "NSDocumentsFolderUsageDescription": "使用你在「文稿」中选择的专用工作区。",
                 "NSDownloadsFolderUsageDescription": "打开你放在「下载」里的 Agent Office 和选定的项目文件。",
                 "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
             }, target)
         arch = os.uname().machine
-        subprocess.run(["xcrun", "swiftc", "-O", "-target", f"{arch}-apple-macosx13.0",
-                        "-module-cache-path", str(temp / "modules"), str(MACOS / "OfficeWindow.swift"),
+        target = f"{arch}-apple-macosx13.0"
+        subprocess.run(["xcrun", "clang", "-target", target, "-O2", "-c", str(MACOS / "WorkspaceSandbox.c"),
+                        "-o", str(temp / "WorkspaceSandbox.o")], check=True)
+        subprocess.run(["xcrun", "swiftc", "-O", "-target", target,
+                        "-module-cache-path", str(temp / "modules"), "-import-objc-header", str(MACOS / "WorkspaceSandbox.h"),
+                        str(MACOS / "OfficeWindow.swift"),
+                        str(MACOS / "DocumentsWorkspace.swift"), str(temp / "WorkspaceSandbox.o"),
                         "-o", str(contents / "MacOS/OfficeWindow")], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)

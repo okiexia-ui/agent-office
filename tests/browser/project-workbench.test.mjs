@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {access, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile} from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,7 +43,7 @@ test(
       t.skip('requires the optional bundled Pi runtime');
       return;
     }
-    const fixture = await mkdtemp(path.join(os.tmpdir(), 'office-project-ui-'));
+    const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), 'office-project-ui-')));
     const project = path.join(fixture, 'demo');
     const requests = [];
     const model = http.createServer(async (req, res) => {
@@ -95,6 +95,16 @@ test(
       }
     });
     await mkdir(project);
+    const identity = await stat(project, {bigint: true});
+    await mkdir(path.join(fixture, '.agent-office'));
+    await writeFile(
+      path.join(fixture, '.agent-office/workspace-location.json'),
+      JSON.stringify({
+        workspaceRoot: project,
+        device: String(identity.dev),
+        inode: String(identity.ino)
+      })
+    );
     await writeFile(path.join(project, 'greet.cjs'), "// My unsaved-to-git work\nconsole.log('Hello');\n");
     await writeFile(
       path.join(project, 'verify.cjs'),
@@ -113,6 +123,7 @@ test(
         PATH: process.env.PATH,
         HOME: fixture,
         OFFICE_DATA_DIR: path.join(fixture, 'office'),
+        OFFICE_WORKSPACE_ROOT: project,
         OFFICE_PORT: '0',
         OFFICE_PI_BIN: pi,
         OFFICE_MODEL_URL: 'http://127.0.0.1:' + model.address().port + '/v1',

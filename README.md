@@ -10,35 +10,31 @@
 
 ## 快速开始
 
-安装 [Node.js](https://nodejs.org) 22.19 或更新版本。在终端运行以下命令，启动完成后默认浏览器会打开 3D 办公室。
+安装 [Node.js](https://nodejs.org) 22.19 或更新版本，再从 [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest) 下载 Mac App 或命令行安装包。
+
+- **在 Apple 芯片 Mac 上**，打开 `.dmg`，将 `Agent Office.app` 拖到「应用程序」，双击打开。在首次出现的选择器中，选择或新建「文稿」里的一个专用文件夹，点「使用这个工作区」。
+- **通过命令行启动**，下载 `okiexia-ui-agent-office-2.16.0.tgz`，在下载目录运行下面的命令。第一次启动会记住所选工作区，之后直接运行 `agent-office` 即可。
 
 ```sh
-npx --yes @okiexia-ui/agent-office@latest
+npm install --global ./okiexia-ui-agent-office-2.16.0.tgz
+agent-office --workspace "$HOME/Documents/Agent Office"
 ```
 
-浏览器默认打开 <http://127.0.0.1:3080/>。第一次可在「创建 Agent」中添加成员，再点它的工位聊天或派任务。终端按 Ctrl+C 可停止服务。升级时先停止正在运行的版本，再执行同一条命令。全新安装默认将成员、任务、对话及成果保存在用户目录下的 `.agent-office/pi/office/`，从不同工作目录启动或更换 npm 缓存都会打开同一份数据。
+CLI 会打开浏览器。默认地址是 <http://127.0.0.1:3080/>，自定义端口以终端输出为准。按 Ctrl+C 停止服务。第一次使用可以在「创建 Agent」中添加成员，再点工位聊天或派任务。
 
-如果手里是下载的 npm 安装包，也可以用它直接启动：
+### 工作区和办公室数据
 
-```sh
-npx --yes --offline --package="./okiexia-ui-agent-office-2.15.0.tgz" agent-office
-```
+工作区用来放允许成员处理的项目和文件，例如 `Documents/Agent Office/客户报告`。在 macOS 上，App 和本机办公室服务启动后，只能读写「文稿」内选中的子目录及其内容。它们仍需使用「文稿」外的应用配置、模型和运行文件。在其他平台，办公室的项目工具也会校验所选目录，操作系统按当前用户权限运行本机程序。外部 MCP 客户端的文件访问权限由客户端自己管理。
 
-### 继续使用已有办公室
-
-从源码版切换时，先停止旧服务，在原项目目录运行一次：
-
-```sh
-npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/office"
-```
-
-从 2.13 起，CLI 和 Mac App 共用上次选择的办公室。首次发现多份已有数据时，按路径、成员数和最近活动选一次即可。请保留原目录，成员、任务和成果继续原地保存。如果之前自定义过 `OFFICE_DATA_DIR`，请传入实际包含 `state.json` 的目录。
+成员、任务、对话、模型连接和成果保存在独立的办公室数据目录，新安装默认为 `~/.agent-office/pi/office`。Mac App 和 CLI 共用工作区与办公室选择。如果旧办公室在「文稿」里、位于新工作区之外，升级前先停止旧服务，再将含有 `state.json` 的整个办公室目录复制到应用支持目录。[Mac 迁移步骤](docs/APP.md#迁移已有办公室)
 
 | 选项 | 用途 |
 | --- | --- |
+| `--workspace <路径>` | 选择并记住「文稿」里的工作区，可在已有父目录下新建文件夹 |
+| `--use-existing <路径>` | 打开并记住含 `state.json` 的已有办公室 |
+| `--data-dir <路径>` | 仅本次使用指定的办公室数据目录 |
 | `--no-open` | 在终端显示地址，适合手动打开浏览器 |
 | `--port 3090` | 使用指定端口，传 `0` 可自动选择空闲端口 |
-| `--data-dir <路径>` | 仅本次使用指定的办公室数据目录 |
 | `--help`、`--version` | 查看用法或版本 |
 
 ### 派单和晨报
@@ -55,7 +51,7 @@ npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/off
 
 ### 从源码启动
 
-下载或克隆仓库，在项目目录运行 `npm ci`、`npm start`。Mac 用户也可双击「启动 Agent Office.command」，首次启动时会安装依赖。Mac 独立窗口版的构建和使用方法见[应用说明](docs/APP.md)。
+下载或克隆仓库，在项目目录运行 `npm ci`、`npm start`。Mac 上请把源码放在所选工作区内或「文稿」以外，例如 `~/Developer/agent-office`。也可双击「启动 Agent Office.command」，首次启动时会安装依赖。独立窗口版的构建和使用方法见[应用说明](docs/APP.md)。
 
 用压缩包时，macOS 可能提示无法验证开发者：右键点启动文件，选「打开」即可。工作台默认地址是 <http://127.0.0.1:3080/>。
 
@@ -64,7 +60,7 @@ npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/off
 | 方式 | 需要什么 | 内容发往哪里 |
 | --- | --- | --- |
 | **模型 API** | 一个 API Key：OpenAI、Gemini、OpenRouter、OpenCode、Kimi、DeepSeek、通义千问、智谱、豆包、硅基流动，或任何兼容 Chat Completions 的服务；本机的 Ollama、LM Studio 不需要 Key | 你为这位成员选择的模型服务 |
-| **本机 Pi** | 在 Pi 的「设置」里安装一次 Pi 运行环境（或运行 `npm run pi:install`），再选模型：正在运行的 Ollama / LM Studio，或一个 GGUF 文件（需要 llama.cpp 的 `llama-server`） | 本机模型，浏览器可访问你配置的站点 |
+| **本机 Pi** | 在 Pi 的「设置」里安装一次 Pi 运行环境，再选模型：正在运行的 Ollama / LM Studio，或一个 GGUF 文件（需要 llama.cpp 的 `llama-server`） | 本机模型，浏览器可访问你配置的站点 |
 | **你已有的 Agent** | 能连接本机办公室 MCP 的 Agent 客户端 | 由该客户端自己决定 |
 
 - 创建成员，或点已有工作室成员的「设置」，在「模型」旁点「＋ 新连接」。选好服务商、模型并保存，可以在同一处测试和复用该连接。各服务的地址见 [支持的模型服务](docs/LOCAL-PI.md#支持的模型服务)。
@@ -77,11 +73,11 @@ npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/off
 - **在项目里工作**　选成员，在「对话 → 项目任务」里挑文件夹并描述目标。本机 Pi 和支持工具调用的 API 模型可以在目录里读写文本，界面按轮次显示实际操作和逐文件差异。外部 MCP 成员通过自己的客户端认领任务并回报进度和结果。[项目任务说明](docs/WORKSPACE.md#本机项目工作台)
 - **编辑成员**　点工位或成员列表后选「设置」。每位成员都能换到空闲工位，并在「外观」里挑选 3D 形象的头饰、眼镜、颈饰和脸色。Pi 可以改名称、职责和工作指令。工作室成员还可切换模型连接。外部成员可改办公室显示名、职责、颜色、启用状态和办公室说明。
 - **群聊与成果**　在群聊里 @ 负责人，或私聊时指定交付形式。点场景下方的成果即可放大、预览和下载。点「一起群聊」返回公共频道。
-- **成员文件与电脑操作**　本机 Pi 及使用 Pi 的自建成员在「文件」中提供资料上传、浏览和下载。回到「对话」可以让它制作 Office 文档、操作配置好的网页，或用 Mac 原生应用处理指定文件。其他成员的「文件」会列出它发布的成果。[成员文件与电脑操作](docs/LOCAL-PI.md#pi-的成员文件和电脑操作)
+- **成员文件与电脑操作**　本机 Pi 及使用 Pi 的自建成员在「文件」中提供资料上传、浏览和下载。回到「对话」可以让它制作 Office 文档或操作配置好的网页。其他成员的「文件」会列出它发布的成果。[成员文件与电脑操作](docs/LOCAL-PI.md#pi-的成员文件和电脑操作)
 
 ## 数据与隐私
 
-- CLI 默认把数据保存在用户目录下的 `.agent-office/`。源码启动器默认使用项目里的 `.office-local/`。模型密钥保存在所选办公室的工作室配置里，文件只有当前用户可读，界面只显示「已配置」。
+- 本地启动器将工作区选择和默认办公室数据保存在用户目录下的 `.agent-office/`。模型密钥保存在所选办公室的工作室配置里，文件只有当前用户可读，界面只显示「已配置」。
 - 工作台和 MCP 只监听 `127.0.0.1`，同一网络里的其他设备连不进来。
 - API 成员的模型服务会收到当前任务所需的消息。项目工具读到的文件片段、搜索结果等也会随工具调用送到所选模型服务。本机 Pi 在电脑上推理。外部 MCP 成员认领项目时会收到完整目录路径、当前要求和相关会话历史，它自己的客户端需要有权访问该目录。
 - `.office-local/` 已加入 `.gitignore`，不会被提交。
@@ -108,7 +104,7 @@ npm start          # 启动本地版并打开工作台（等同双击启动器�
 | `npm run format` | 按 Prettier 规则格式化代码 |
 | `npm run build` / `npm run preview` | 生成并预览网站版的正式构建（见下文「网站版」） |
 
-两种启动方式都会读取项目根目录的 `.env.local`，比如用 `OFFICE_PORT` 改端口、用 `OFFICE_MODEL_FILE` 指定 Pi 模型；环境变量里已有的设置优先。
+macOS 的本地配置文件是 `~/Library/Application Support/Agent Office/.env.local`。可用 `OFFICE_PORT` 改端口，用 `OFFICE_MODEL_FILE` 指定 Pi 模型文件。
 
 ### 项目结构
 

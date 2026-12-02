@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {access, mkdtemp, mkdir, readFile, rename, rm, writeFile} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {access, mkdtemp, mkdir, readFile, realpath, rename, rm, writeFile} from 'node:fs/promises';
+import {tmpdir, userInfo} from 'node:os';
 import path from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -89,8 +89,17 @@ test('offline npx opens the packaged 3D office and preserves members and tasks a
   const dir = await mkdtemp(path.join(tmpdir(), 'agent-office-npx-'));
   t.after(() => rm(dir, {recursive: true, force: true}));
   const home = path.join(dir, 'office home');
+  // Use a disposable Documents folder except on macOS where the OS policy
+  // always protects the actual account. Do not enumerate existing workspaces.
+  const documents = path.join(process.platform === 'darwin' ? userInfo().homedir : dir, 'Documents');
+  await mkdir(documents, {recursive: true});
+  const inDocuments = (await realpath(root)).startsWith((await realpath(documents)) + path.sep);
+  const workspace = await mkdtemp(path.join(inDocuments ? root : documents, '.office-cli-test-'));
+  t.after(() => rm(workspace, {recursive: true, force: true}));
   const env = {
     PATH: process.env.PATH,
+    HOME: dir,
+    USERPROFILE: dir,
     ...(windows && {SystemRoot: process.env.SystemRoot, TEMP: dir}),
     OFFICE_HOME: home,
     OFFICE_PORT: '0',
@@ -113,7 +122,8 @@ test('offline npx opens the packaged 3D office and preserves members and tasks a
 
   // A real open command is observed without opening a window on the test machine.
   const marker = path.join(dir, 'opened-url');
-  if (windows) env.OFFICE_OPEN = '0';
+  // The Mac launcher uses the fixed system opener, so keep that test headless.
+  if (windows || process.platform === 'darwin') env.OFFICE_OPEN = '0';
   else {
     const bin = path.join(dir, 'bin');
     await mkdir(bin);
@@ -143,7 +153,7 @@ test('offline npx opens the packaged 3D office and preserves members and tasks a
 
     await usingOffice(
       release.file,
-      release === previous ? [] : ['start', '--no-open', '--port', '0'],
+      release === previous ? ['--workspace', workspace] : ['start', '--no-open', '--port', '0'],
       options,
       async origin => {
         if (release === previous) {
@@ -155,7 +165,7 @@ test('offline npx opens the packaged 3D office and preserves members and tasks a
             assert.equal(res.status, 200, resource);
             assert.ok((await res.text()).length > 100, resource);
           }
-          if (!windows) {
+          if (!windows && process.platform !== 'darwin') {
             for (let i = 0; i < 40; i++) {
               if (
                 await access(marker).then(

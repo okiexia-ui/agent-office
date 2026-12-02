@@ -28,7 +28,25 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: npm run test:cli
+      - name: Verify the packaged Mac workspace
+        run: |
+          python3 macos/build.py --output "$RUNNER_TEMP/Agent Office.app"
+          node macos/smoke.mjs "$RUNNER_TEMP/Agent Office.app"
       - name: Browser tests
         run: npm run test:browser
         env:
           CHROMIUM_EXECUTABLE_PATH: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+  packaged-cli:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:cli

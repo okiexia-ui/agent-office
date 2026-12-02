@@ -22,10 +22,16 @@ function requestKey(id, required) {
   return id;
 }
 
-async function projectFolder(value, stateDir) {
+async function projectFolder(value, stateDir, workspace) {
   if (typeof value !== 'string' || value.length > 4096 || value.includes('\u0000') || !path.isAbsolute(value))
     throw new StudioError('请输入已存在的项目文件夹的绝对路径。');
+  if (!workspace || !isInside(path.resolve(value), workspace.root))
+    throw new StudioError('请选择已授权工作区内的文件夹。', 403);
+  const current = await fs.lstat(workspace.root, {bigint: true}).catch(() => null);
+  if (!current?.isDirectory() || current.dev !== workspace.dev || current.ino !== workspace.ino)
+    throw new StudioError('工作区已移动或更换，请重新选择并授权。', 409);
   const canonical = await fs.realpath(value).catch(() => null);
+  if (canonical && !isInside(canonical, workspace.root)) throw new StudioError('这个文件夹位于已授权工作区之外。', 403);
   const stat = canonical && (await fs.stat(canonical, {bigint: true}).catch(() => null));
   if (!stat?.isDirectory()) throw new StudioError('找不到这个项目文件夹，或当前用户无权访问。');
   if (
@@ -84,6 +90,7 @@ async function activity(journal) {
 const STOPPED_WITH_CHANGES = '已停止本轮。已写入的文件改动可在下方查看。';
 export async function openProjectSessions({
   dir,
+  workspaceRoot,
   localAvailable,
   localStatus,
   generate,
@@ -93,6 +100,11 @@ export async function openProjectSessions({
 }) {
   await fs.mkdir(dir, {recursive: true, mode: 0o700});
   const stateDir = await fs.realpath(path.dirname(dir));
+  const root = workspaceRoot && (await fs.realpath(workspaceRoot));
+  const rootStat = root && (await fs.stat(root, {bigint: true}));
+  if (root && !rootStat.isDirectory()) throw new StudioError('已授权工作区必须是文件夹。');
+  const workspace = root ? {root, dev: rootStat.dev, ino: rootStat.ino} : null;
+  const folderFor = value => projectFolder(value, stateDir, workspace);
   const sessions = new Map();
   const running = new Map();
   const checks = createProjectChecks({evidenceDir: path.join(dir, 'test-evidence'), officeDir: stateDir});
@@ -159,6 +171,8 @@ export async function openProjectSessions({
     if (!/^[a-f\d-]{36}\.json$/.test(name)) continue;
     const s = JSON.parse(await fs.readFile(path.join(dir, name), 'utf8'));
     if (s.id + '.json' !== name || !Array.isArray(s.turns)) throw new Error('项目会话文件无效。');
+    // Leave other workspaces' history on disk, without restoring their jobs.
+    if (!(await folderFor(s.projectPath).catch(() => null))) continue;
     s.agentId ??= 'pi-local';
     if (s.status === 'running' && s.turns.at(-1)?.kind !== 'external')
       await finish(s, s.turns.at(-1), {status: 'stopped', error: '上次运行因本地服务退出而中断，可以继续当前会话。'});
@@ -184,7 +198,7 @@ export async function openProjectSessions({
     const agentId = form.agentId ?? 'pi-local';
     if (typeof agentId !== 'string' || !/^[\w-]{1,64}$/.test(agentId) || !(await resolveMember(agentId)))
       throw new StudioError('找不到要分配的成员。', 404);
-    const folder = await projectFolder(form.projectPath, stateDir);
+    const folder = await folderFor(form.projectPath ?? root);
     if (form.title != null && (typeof form.title !== 'string' || form.title.length > 100))
       throw new StudioError('会话标题最多 100 个字符。');
     const title = form.title?.trim() || path.basename(folder.projectPath);
@@ -262,7 +276,7 @@ export async function openProjectSessions({
       throw new StudioError('此成员正在执行另一项项目任务。', 409);
     if (busy(s.projectPath) || checks.isRunning(s.projectPath))
       throw new StudioError('这个项目正在运行任务。请等待完成或先停止。', 409);
-    const folder = await projectFolder(s.projectPath, stateDir);
+    const folder = await folderFor(s.projectPath);
     if (folder.identity !== s.identity || folder.projectPath !== s.projectPath)
       throw new StudioError('原项目文件夹已被替换。请重新选择文件夹。', 409);
     const turn = {
@@ -304,6 +318,8 @@ export async function openProjectSessions({
     // A queued turn is saved before publishing. The same request id recovers a
     // lost create response or a crash without handing out the work twice.
     if (!turn.taskId && !stop) {
+      const folder = await folderFor(s.projectPath);
+      if (folder.identity !== s.identity) throw new StudioError('原项目文件夹已被替换。', 409);
       try {
         ({task} = await officeCall('office_create_task', {
           ...owner,
@@ -418,16 +434,18 @@ export async function openProjectSessions({
         const s = sessions.get(sessionId);
         if (!s || closed) return {passed: false, reason: '本机找不到对应项目会话。'};
         if (busy(s.projectPath)) return {passed: false, reason: '当前项目有工作正在运行。'};
-        const folder = await projectFolder(s.projectPath, stateDir);
+        const folder = await folderFor(s.projectPath);
         if (folder.identity !== s.identity) return {passed: false, reason: '项目文件夹已经更换。'};
         return checks.evidence(summary(s), runId);
       });
     },
-    briefForTask(taskId, agentId) {
+    async briefForTask(taskId, agentId) {
       const session = [...sessions.values()].find(
         s => s.agentId === agentId && externalTask(s) && 'task_' + s.turns.at(-1).id === taskId
       );
       if (!session) return null;
+      const folder = await folderFor(session.projectPath).catch(() => null);
+      if (folder?.identity !== session.identity) return null;
       return {
         directory: session.projectPath,
         request: session.turns.at(-1).prompt,
@@ -455,11 +473,12 @@ export async function openProjectSessions({
         if (action?.startsWith('checks')) {
           return await enqueue(async () => {
             const s = findSession(id);
-            if (request.method === 'POST' && action === 'checks') {
-              const folder = await projectFolder(s.projectPath, stateDir);
+            if (action === 'checks') {
+              const folder = await folderFor(s.projectPath);
               if (folder.projectPath !== s.projectPath || folder.identity !== s.identity)
                 throw new StudioError('项目文件夹已更换，请重新选择。', 409);
-              if (busy(s.projectPath)) throw new StudioError('项目仍在运行任务。请在变更完成后运行检查。', 409);
+              if (request.method === 'POST' && busy(s.projectPath))
+                throw new StudioError('项目仍在运行任务。请在变更完成后运行检查。', 409);
             }
             return checks.fetch(request, summary(s));
           });
@@ -472,6 +491,7 @@ export async function openProjectSessions({
           const visible = [...sessions.values()].filter(s => !selected || s.agentId === selected);
           const rows = await Promise.all(visible.map(overview));
           return json({
+            workspaceRoot: root || null,
             localAvailable: localAvailable(),
             localStatus: localStatus?.() ?? {state: localAvailable() ? 'ready' : 'off'},
             ...(selected && {
