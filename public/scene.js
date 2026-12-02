@@ -4,6 +4,7 @@ import {MODELS} from './data.js';
 import {DESKS, assignSeats, seatOf} from './layout.js';
 import {CAMERA_LIMITS, CAMERA_PRESETS, cameraFrame, boundedZoom, orbitPosition} from './camera.js';
 import {placeLabels} from './labels.js';
+import {appearanceOf, FACE_COLORS} from './appearance.js';
 
 // People, the cat and the vacuum move along these floor lanes so nobody walks through a desk.
 const FLOOR_Y = 0.17,
@@ -56,6 +57,19 @@ const VACUUM_ROUTE = [
 // Parts smaller than this (world units, about 12 cm) cast no shadow.
 const SMALL_PART = 0.12;
 const memberColor = agent => (/^#[0-9a-f]{6}$/i.test(agent.color) ? agent.color : MODELS[agent.model].color);
+// Colour and look together decide how a member is built; a change to either rebuilds the body.
+const lookKey = agent => [memberColor(agent), ...Object.values(appearanceOf(agent.appearance))].join(',');
+// Blend two #rrggbb colours in sRGB, for details that follow the face colour.
+const mix = (a, b, k) =>
+  '#' +
+  [1, 3, 5]
+    .map(i =>
+      Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - k) + parseInt(b.slice(i, i + 2), 16) * k)
+        .toString(16)
+        .padStart(2, '0')
+    )
+    .join('');
+const SVG = 'http://www.w3.org/2000/svg';
 const vec = (x, y, z) => new THREE.Vector3(x, y, z);
 const turn = (from, to) => {
   let d = (to - from) % (Math.PI * 2);
@@ -126,6 +140,15 @@ export class OfficeScene {
     this.effects = {};
     this.container = container;
     this.labels = labels;
+    // Thin lines from a label that had to move back to the head it belongs to.
+    this.leaders = document.createElementNS(SVG, 'svg');
+    this.leaders.setAttribute('class', 'label-leaders');
+    this.leaders.setAttribute('aria-hidden', 'true');
+    this.leaderLines = document.createElementNS(SVG, 'path');
+    this.leaderTips = document.createElementNS(SVG, 'path');
+    this.leaderTips.setAttribute('class', 'tips');
+    this.leaders.append(this.leaderLines, this.leaderTips);
+    labels.prepend(this.leaders);
     this.onSelect = onSelect;
     this.onZoom = onZoom;
     this.characters = new Map();
@@ -214,6 +237,7 @@ export class OfficeScene {
     this.fill.position.set(8, 7, -7);
     this.scene.add(this.fill);
     this.materialCache = new Map();
+    this.swayTime = {value: 0};
     this.meshes = [];
     this.buildOffice();
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -268,9 +292,42 @@ export class OfficeScene {
       this.materialCache.set(key, new THREE.MeshStandardMaterial({vertexColors: true, roughness}));
     return this.materialCache.get(key);
   }
+  // Foliage: a colour like mat(), but bake() gives it swayMaterial(), whose vertices move a
+  // few centimetres in the breeze, all plants in a single draw call. The phase follows the
+  // position, so no two leaves move together. Shadows stay put; at this size nobody can tell.
+  leafMat(color) {
+    const key = 'sway:' + color;
+    if (!this.materialCache.has(key)) {
+      const m = new THREE.MeshStandardMaterial({color, roughness: 0.8});
+      m.userData.bake = m.userData.sway = true;
+      this.materialCache.set(key, m);
+    }
+    return this.materialCache.get(key);
+  }
+  swayMaterial(roughness) {
+    const key = 'swaying:' + roughness;
+    if (!this.materialCache.has(key)) {
+      const m = new THREE.MeshStandardMaterial({vertexColors: true, roughness});
+      m.onBeforeCompile = shader => {
+        shader.uniforms.swayTime = this.swayTime;
+        shader.vertexShader =
+          'uniform float swayTime;\n' +
+          shader.vertexShader.replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            float swayPhase = swayTime * 1.3 + position.x * 0.9 + position.z * 0.6 + position.y * 2.2;
+            transformed.x += sin(swayPhase) * 0.022;
+            transformed.z += sin(swayPhase * 0.8 + 1.7) * 0.016;`
+          );
+      };
+      m.customProgramCacheKey = () => 'office-sway';
+      this.materialCache.set(key, m);
+    }
+    return this.materialCache.get(key);
+  }
   // Draw calls, not triangles, are what made this scene heavy: every plank, key and cushion
   // was its own mesh. bake() folds the meshes under `root` into one vertex-coloured mesh per
-  // roughness and shadow setting. Subtrees marked `userData.dynamic` are left alone so they
+  // roughness and shadow setting (foliage gets its own, swaying one). Subtrees marked `userData.dynamic` are left alone so they
   // can keep moving. The originals stay in the graph, hidden, because clicks are still
   // resolved against them (Raycaster ignores `visible`).
   bake(root) {
@@ -281,7 +338,11 @@ export class OfficeScene {
       if (o !== root && o.userData.dynamic) return;
       if (o.isMesh && o.visible) {
         const m = o.material,
-          kind = m.userData.bake ? 'c:' + m.roughness : m.userData.merge ? 'm:' + m.uuid : null;
+          kind = m.userData.bake
+            ? (m.userData.sway ? 's:' : 'c:') + m.roughness
+            : m.userData.merge
+              ? 'm:' + m.uuid
+              : null;
         if (kind) {
           const key = `${kind}:${+o.castShadow}:${+o.receiveShadow}`;
           if (!buckets.has(key)) buckets.set(key, []);
@@ -297,7 +358,8 @@ export class OfficeScene {
     for (const meshes of buckets.values()) {
       if (meshes.length < 2) continue;
       const first = meshes[0],
-        colored = !!first.material.userData.bake;
+        colored = !!first.material.userData.bake,
+        sway = !!first.material.userData.sway;
       let vertexCount = 0,
         indexCount = 0;
       for (const mesh of meshes) {
@@ -344,7 +406,14 @@ export class OfficeScene {
       geometry.setAttribute('normal', new THREE.BufferAttribute(normal, 3));
       if (color) geometry.setAttribute('color', new THREE.BufferAttribute(color, 3));
       geometry.setIndex(new THREE.BufferAttribute(index, 1));
-      const merged = new THREE.Mesh(geometry, colored ? this.bakedMaterial(first.material.roughness) : first.material);
+      const merged = new THREE.Mesh(
+        geometry,
+        sway
+          ? this.swayMaterial(first.material.roughness)
+          : colored
+            ? this.bakedMaterial(first.material.roughness)
+            : first.material
+      );
       merged.castShadow = first.castShadow;
       merged.receiveShadow = first.receiveShadow;
       merged.raycast = () => {};
@@ -479,6 +548,15 @@ export class OfficeScene {
       side: THREE.DoubleSide
     });
     glass.userData.merge = true;
+    this.glass = glass;
+    // The lanterns, floor lamps and phone booth light share one material, lit at night.
+    this.glow = new THREE.MeshStandardMaterial({
+      color: '#fff4dc',
+      emissive: '#ffc77a',
+      emissiveIntensity: 0,
+      roughness: 0.4
+    });
+    this.glow.userData.merge = true;
     for (let i = 0; i < 12; i++) {
       const x = -11 + i * 2;
       this.box(0.055, 3.1, 0.055, '#e7e9d9', x, 1.7, -6.6);
@@ -510,6 +588,7 @@ export class OfficeScene {
     this.plant(1.6, -6.15, 0.75);
     this.plant(10.5, -0.9, 0.85);
     this.plant(10.5, 5.9, 0.9);
+    this.buildDetails();
     this.wallClock(2.8, 2.6, -6.54);
     DESKS.forEach((desk, i) => this.desk(desk, i));
     for (const [x, z] of PODS) {
@@ -678,6 +757,203 @@ export class OfficeScene {
     if (kind === 'vacuum') this.vacuumState.spinAt = t;
   }
 
+  // The quieter corners of the room. Everything stands clear of the floor lanes (CORRIDOR,
+  // AISLE_X and the cat's and vacuum's routes) and of the desks, and is baked with the room.
+  buildDetails() {
+    const s = this.scene,
+      base = 0.14;
+    // A runner marks the aisle between the pods and the lounge.
+    this.box(0.9, 0.02, 10.4, '#ddcfae', AISLE_X, 0.2, 0, s, 0.01);
+    for (const x of [-0.36, 0.36]) this.box(0.05, 0.022, 10.2, '#cbb68f', AISLE_X + x, 0.205, 0);
+    // Low planters between the pods.
+    for (const z of [2.85, -2.75]) {
+      const g = this.group(-4.5, base, z);
+      this.box(0.46, 0.42, 3, '#dccbaa', 0, 0.21, 0, g, 0.04);
+      this.box(0.38, 0.04, 2.9, '#8e846b', 0, 0.42, 0, g);
+      for (let i = 0; i < 9; i++) {
+        const h = hash(i * 7 + (z > 0 ? 3 : 11));
+        this.leaf(
+          0.17 + (h % 5) * 0.012,
+          i % 2 ? '#9fba88' : '#8fae7e',
+          ((h >>> 4) % 9) * 0.012 - 0.05,
+          0.55 + (h % 3) * 0.04,
+          -1.3 + i * 0.325,
+          g,
+          1,
+          0.8,
+          1
+        );
+      }
+    }
+    this.waterCooler(-9.75, base, -6.05);
+    this.printer(-8.55, base, -6.08);
+    this.kanban(-5.4, base, -6.02);
+    this.credenza(-2, base, -6.2);
+    this.phoneBooth(5.95, base, -5.92);
+    this.plant(8.35, -6.05, 1);
+    // Lamps that glow at night: paper lanterns over the aisle (never between the camera and
+    // someone at a desk or in the lounge) and two floor lamps.
+    for (const z of [-3.4, 0, 3.4]) {
+      this.cylinder(0.012, 0.012, 0.5, '#8a8f86', AISLE_X, 3.06, z, s, 6);
+      this.cylinder(0.045, 0.055, 0.05, '#c9c2ab', AISLE_X, 2.82, z, s, 10);
+      const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 12), this.glow);
+      lantern.position.set(AISLE_X, 2.66, z);
+      lantern.scale.set(1, 0.88, 1);
+      s.add(lantern);
+    }
+    this.floorLamp(8.9, base, -4.75);
+    this.floorLamp(0.35, base, -6.2);
+  }
+  floorLamp(x, y, z) {
+    const g = this.group(x, y, z);
+    this.cylinder(0.2, 0.22, 0.04, '#c9c2ab', 0, 0.02, 0, g, 18);
+    this.cylinder(0.018, 0.018, 1.62, '#b9b29c', 0, 0.85, 0, g, 8);
+    const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.23, 0.3, 18), this.glow);
+    shade.position.y = 1.78;
+    g.add(shade);
+  }
+  // Leaves and other foliage use a material that sways gently in the vertex shader (see bake()).
+  leaf(r, color, x, y, z, parent, sx = 1, sy = 1, sz = 1) {
+    const m = this.sphere(r, color, x, y, z, parent, sx, sy, sz);
+    m.material = this.leafMat(color);
+    return m;
+  }
+  waterCooler(x, y, z) {
+    const g = this.group(x, y, z);
+    this.box(0.5, 0.95, 0.45, '#ebe8dc', 0, 0.475, 0, g, 0.04);
+    this.box(0.3, 0.03, 0.12, '#c6c7b6', 0, 0.6, 0.24, g);
+    this.box(0.05, 0.06, 0.05, '#7fa6c9', -0.07, 0.78, 0.245, g);
+    this.box(0.05, 0.06, 0.05, '#d98a7a', 0.07, 0.78, 0.245, g);
+    this.cylinder(0.12, 0.06, 0.08, '#d9e7e3', 0, 0.99, 0, g, 16);
+    this.cylinder(0.17, 0.17, 0.42, '#c3dcdc', 0, 1.24, 0, g, 18);
+    this.cylinder(0.12, 0.17, 0.08, '#c3dcdc', 0, 1.49, 0, g, 18);
+    this.cylinder(0.04, 0.035, 0.18, '#f4f1e6', 0.31, 0.6, 0.02, g, 10);
+  }
+  printer(x, y, z) {
+    const g = this.group(x, y, z);
+    this.box(1, 0.62, 0.58, '#d6cbb2', 0, 0.31, 0, g, 0.03);
+    for (const dy of [0.2, 0.42]) this.box(0.9, 0.012, 0.01, '#bfb294', 0, dy, 0.3, g);
+    this.box(0.82, 0.3, 0.52, '#efede4', 0, 0.78, 0, g, 0.04);
+    this.box(0.68, 0.04, 0.38, '#cfd2c8', -0.04, 0.94, -0.02, g, 0.015);
+    this.box(0.16, 0.03, 0.1, '#5f6b66', 0.3, 0.94, 0.17, g, 0.01);
+    this.sphere(0.016, '#7fd39b', 0.36, 0.96, 0.2, g);
+    const tray = this.box(0.5, 0.015, 0.2, '#f7f6ef', 0, 0.71, 0.27, g);
+    tray.rotation.x = 0.12;
+    this.box(0.36, 0.006, 0.17, '#ffffff', 0, 0.725, 0.265, g).rotation.x = 0.12;
+  }
+  // A kanban board: to do, doing and done, with a few sticky notes in each column.
+  kanban(x, y, z) {
+    const g = this.group(x, y, z);
+    for (const side of [-1, 1]) {
+      this.box(0.07, 1.62, 0.07, '#bdac86', side * 1.35, 0.81, -0.05, g);
+      this.box(0.08, 0.05, 0.5, '#bdac86', side * 1.35, 0.025, -0.05, g);
+    }
+    this.box(3, 1.36, 0.05, '#c9b48f', 0, 1.55, -0.04, g, 0.05);
+    this.box(2.9, 1.26, 0.06, '#fbf8ee', 0, 1.55, 0, g, 0.04);
+    const notes = ['#f2d98b', '#f4c3a8', '#bfd8b8', '#c6d6e6', '#e9c1cf'];
+    [3, 2, 4].forEach((count, col) => {
+      const cx = (col - 1) * 0.95;
+      this.box(0.82, 0.08, 0.012, ['#d9a27c', '#e6cf8b', '#a9be98'][col], cx, 2.06, 0.056, g);
+      if (col) this.box(0.012, 1.05, 0.01, '#e4dccb', cx - 0.475, 1.5, 0.054, g);
+      for (let i = 0; i < count; i++) {
+        const note = this.box(
+          0.22,
+          0.22,
+          0.012,
+          notes[(col * 2 + i) % notes.length],
+          cx + (i % 2 ? 0.18 : -0.18),
+          1.82 - Math.floor(i / 2) * 0.3 - (i % 2) * 0.05,
+          0.058,
+          g
+        );
+        note.rotation.z = ((hash(col * 5 + i) % 7) - 3) * 0.025;
+      }
+    });
+    this.box(1.2, 0.04, 0.1, '#d6cdb8', 0.6, 0.93, 0.06, g);
+    ['#d9645a', '#4d8078', '#376988'].forEach((c, i) => {
+      this.cylinder(0.014, 0.014, 0.13, c, 0.35 + i * 0.1, 0.965, 0.07, g, 8).rotation.z = Math.PI / 2;
+    });
+  }
+  credenza(x, y, z) {
+    const g = this.group(x, y, z);
+    this.box(2.3, 0.68, 0.46, '#d8c3a0', 0, 0.34, 0, g, 0.03);
+    this.box(2.36, 0.05, 0.5, '#ecdcc0', 0, 0.705, 0, g, 0.015);
+    for (const dx of [-0.75, 0, 0.75]) {
+      this.box(0.7, 0.54, 0.02, '#e3d1b0', dx, 0.34, 0.235, g, 0.01);
+      this.box(0.12, 0.025, 0.025, '#b8a27c', dx, 0.52, 0.25, g);
+    }
+    ['#93afa3', '#d59d7c', '#d7c18b', '#9da2b2', '#b1bd93'].forEach((c, i) => {
+      const binder = this.box(0.08, 0.3, 0.24, c, -0.95 + i * 0.09, 0.88, 0, g, 0.01);
+      if (i === 4) binder.rotation.z = -0.25;
+    });
+    ['#e9dbb6', '#a1b8a4', '#d8a78a'].forEach((c, i) =>
+      this.box(0.34 - i * 0.03, 0.05, 0.24, c, 0.75, 0.755 + i * 0.05, 0, g, 0.01)
+    );
+    this.cylinder(0.11, 0.09, 0.16, '#e9d8b9', 0.1, 0.81, 0, g, 14);
+    for (let i = 0; i < 5; i++) {
+      const a = i * 1.3;
+      this.leaf(
+        0.09,
+        i % 2 ? '#90ae7e' : '#a1bc88',
+        Math.cos(a) * 0.06,
+        0.95 + (i % 2) * 0.05,
+        Math.sin(a) * 0.06,
+        g,
+        0.8,
+        1.3,
+        0.6
+      );
+    }
+  }
+  // A one-person phone booth: felt walls, a glass front and side, and a light that is on at night.
+  phoneBooth(x, y, z) {
+    const g = this.group(x, y, z),
+      felt = '#9db5a6';
+    this.box(1.2, 0.08, 1.1, '#c9b48f', 0, 0.04, 0, g, 0.02);
+    this.box(1.2, 2.2, 0.07, felt, 0, 1.18, -0.515, g, 0.02);
+    this.box(0.07, 2.2, 1.1, felt, -0.565, 1.18, 0, g, 0.02);
+    for (const dx of [-0.3, 0, 0.3]) this.box(0.2, 1.5, 0.02, '#b2c6b8', dx, 1.25, -0.47, g, 0.01);
+    this.box(1.26, 0.1, 1.16, '#a9bfb1', 0, 2.33, 0, g, 0.03);
+    for (const [px, pz] of [
+      [0.57, 0.52],
+      [-0.57, 0.52],
+      [0.57, -0.52]
+    ])
+      this.box(0.045, 2.2, 0.045, '#e7e9d9', px, 1.18, pz, g);
+    for (const [w, d, px, pz] of [
+      [1.1, 0.01, 0, 0.53],
+      [0.01, 1.0, 0.58, 0]
+    ]) {
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(w, 2.1, d), this.glass);
+      pane.position.set(px, 1.18, pz);
+      g.add(pane);
+    }
+    this.box(0.03, 0.32, 0.04, '#c9c2ab', 0.42, 1.15, 0.56, g);
+    this.box(0.8, 0.05, 0.34, '#e8dcc0', 0, 1.02, -0.3, g, 0.015);
+    this.cylinder(0.17, 0.17, 0.07, '#d4b47e', 0.05, 0.6, 0.12, g, 16);
+    this.cylinder(0.035, 0.05, 0.5, '#c5b289', 0.05, 0.33, 0.12, g, 8);
+    const light = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.025, 0.5), this.glow);
+    light.position.set(0, 2.26, 0);
+    g.add(light);
+  }
+  // A tiny succulent for some of the desks.
+  succulent(x, y, z, parent) {
+    this.cylinder(0.065, 0.05, 0.1, '#e6d4b4', x, y + 0.05, z, parent, 10);
+    for (let i = 0; i < 5; i++) {
+      const a = i * 1.26;
+      this.leaf(
+        0.045,
+        i % 2 ? '#8fb08a' : '#a6c39a',
+        x + Math.cos(a) * 0.03,
+        y + 0.13,
+        z + Math.sin(a) * 0.03,
+        parent,
+        0.8,
+        1.3,
+        0.8
+      );
+    }
+  }
   tree(x, z, scale) {
     const g = this.group(x, -0.2, z);
     g.userData.dynamic = true;
@@ -697,7 +973,7 @@ export class OfficeScene {
     this.cylinder(0.045, 0.06, 0.85, '#9eae80', 0, 0.9, 0, g);
     for (let i = 0; i < 7; i++) {
       const a = i * 2.4;
-      const leaf = this.sphere(
+      const leaf = this.leaf(
         0.3,
         i % 2 ? '#90ae7e' : '#a1bc88',
         Math.cos(a) * 0.22,
@@ -766,6 +1042,7 @@ export class OfficeScene {
     this.sphere(0.07, '#e0e3d7', 0.34, 1.3, 0.2, g, 0.7, 0.4, 1);
     this.cup(0.6, 1.28, -0.02, ['#98b5a0', '#d9b279', '#8dacc8', '#c6adca', '#b7bc8e', '#c6a086'][i % 6], g);
     this.box(0.26, 0.015, 0.3, '#e5ddbd', 0.68, 1.28, 0.3, g);
+    if (i % 3 === 1) this.succulent(-0.85, 1.265, -0.3, g);
     // Desk lamp: its bulb lights up at night while someone owns the desk.
     const lamp = this.group(0.82, 1.27, -0.32, g);
     this.cylinder(0.08, 0.09, 0.03, '#d8d2bf', 0, 0.015, 0, lamp, 16);
@@ -1016,35 +1293,7 @@ export class OfficeScene {
 
   createCharacter(agent, index) {
     const group = new THREE.Group();
-    const body = new THREE.Group();
-    group.add(body);
     this.scene.add(group);
-    const color = memberColor(agent);
-    // Soft, toy-like robots, each with an individual color and a tiny antenna.
-    this.sphere(0.29, color, 0, 0.45, 0, body, 0.95, 1.2, 0.8);
-    this.sphere(0.31, '#f8f5e9', 0, 0.96, 0, body, 1, 1.02, 0.93);
-    this.sphere(0.095, color, -0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
-    this.sphere(0.095, color, 0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
-    this.sphere(0.024, '#46584d', -0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
-    this.sphere(0.024, '#46584d', 0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
-    this.sphere(0.029, '#e7b6a2', -0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
-    this.sphere(0.029, '#e7b6a2', 0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
-    this.box(0.055, 0.012, 0.01, '#b8b9a5', 0, 0.9, 0.291, body, 0.005);
-    this.sphere(0.29, color, 0, 1.13, -0.012, body, 1, 0.43, 0.95);
-    this.cylinder(0.023, 0.023, 0.14, color, 0, 1.32, -0.03, body);
-    this.sphere(0.05, '#e8d6a0', 0, 1.41, -0.03, body);
-    const leftArm = this.sphere(0.09, color, -0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
-    leftArm.rotation.z = -0.28;
-    const rightArm = this.sphere(0.09, color, 0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
-    rightArm.rotation.z = 0.25;
-    leftArm.userData.dynamic = rightArm.userData.dynamic = true;
-    this.sphere(0.075, '#f7f2e7', -0.32, 0.29, 0.1, body);
-    this.sphere(0.075, '#f7f2e7', 0.32, 0.29, 0.1, body);
-    this.sphere(0.1, color, -0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
-    this.sphere(0.1, color, 0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
-    this.sphere(0.09, '#f4efe1', -0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
-    this.sphere(0.09, '#f4efe1', 0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
-    this.sphere(0.055, '#e6d9b6', 0, 0.52, 0.23, body, 1, 1, 0.35);
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.47, 0.51, 40),
       new THREE.MeshBasicMaterial({color: '#dbad6e', transparent: true, opacity: 0.8, side: THREE.DoubleSide})
@@ -1052,6 +1301,7 @@ export class OfficeScene {
     ring.rotation.x = -Math.PI / 2;
     ring.position.y = 0.01;
     ring.visible = false;
+    ring.userData.agentId = agent.id;
     group.add(ring);
     const label = document.createElement('button');
     label.className = 'agent-label';
@@ -1064,20 +1314,14 @@ export class OfficeScene {
       this.onSelect(agent.id);
     });
     this.labels.appendChild(label);
-    group.traverse(o => {
-      if (o.isMesh) o.userData.agentId = agent.id;
-    });
-    this.bake(body);
     const obj = {
       id: agent.id,
-      color,
       group,
-      body,
+      body: null,
       ring,
       label,
+      labelPriority: 0,
       phase: index * 1.7,
-      leftArm,
-      rightArm,
       pos: new THREE.Vector3(),
       yaw: 0,
       targetYaw: 0,
@@ -1088,8 +1332,157 @@ export class OfficeScene {
       completed: agent.completed || 0,
       status: agent.status
     };
+    this.dress(obj, agent);
     this.characters.set(agent.id, obj);
     return obj;
+  }
+  // Soft, toy-like robots in the member's colour, wearing the look chosen in their settings.
+  // Everything here moves with the body (breathing, hops, turns), so it is baked into a few
+  // meshes; only the arms stay separate to swing. A new colour or look rebuilds the body in
+  // place, so the member keeps their seat, walk and label.
+  dress(obj, agent) {
+    if (obj.body) {
+      obj.group.remove(obj.body);
+      obj.body.traverse(o => {
+        if (o.isMesh) o.geometry.dispose();
+      });
+    }
+    const body = new THREE.Group(),
+      color = memberColor(agent),
+      look = appearanceOf(agent.appearance),
+      face = FACE_COLORS[look.face],
+      cream = look.face === 'cream';
+    obj.group.add(body);
+    this.sphere(0.29, color, 0, 0.45, 0, body, 0.95, 1.2, 0.8);
+    this.sphere(0.31, face, 0, 0.96, 0, body, 1, 1.02, 0.93);
+    this.sphere(0.095, color, -0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
+    this.sphere(0.095, color, 0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
+    this.sphere(0.024, '#46584d', -0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
+    this.sphere(0.024, '#46584d', 0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
+    const cheek = cream ? '#e7b6a2' : mix(face, '#d77f6e', 0.45);
+    this.sphere(0.029, cheek, -0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
+    this.sphere(0.029, cheek, 0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
+    this.box(0.055, 0.012, 0.01, cream ? '#b8b9a5' : mix(face, '#5b4636', 0.45), 0, 0.9, 0.291, body, 0.005);
+    this.sphere(0.29, color, 0, 1.13, -0.012, body, 1, 0.43, 0.95);
+    const leftArm = this.sphere(0.09, color, -0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
+    leftArm.rotation.z = -0.28;
+    const rightArm = this.sphere(0.09, color, 0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
+    rightArm.rotation.z = 0.25;
+    leftArm.userData.dynamic = rightArm.userData.dynamic = true;
+    this.sphere(0.075, '#f7f2e7', -0.32, 0.29, 0.1, body);
+    this.sphere(0.075, '#f7f2e7', 0.32, 0.29, 0.1, body);
+    this.sphere(0.1, color, -0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
+    this.sphere(0.1, color, 0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
+    this.sphere(0.09, '#f4efe1', -0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
+    this.sphere(0.09, '#f4efe1', 0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
+    // The chest light sits behind a tie or a badge.
+    if (look.neckwear === 'none' || look.neckwear === 'scarf')
+      this.sphere(0.055, '#e6d9b6', 0, 0.52, 0.23, body, 1, 1, 0.35);
+    this.headwear(look.headwear, color, body);
+    this.eyewear(look.eyewear, body);
+    this.neckwear(look.neckwear, color, body);
+    body.traverse(o => {
+      if (o.isMesh) o.userData.agentId = agent.id;
+    });
+    this.bake(body);
+    Object.assign(obj, {body, leftArm, rightArm, look: lookKey(agent)});
+  }
+  // A small mesh in the scene's shared materials, so bake() folds it in with the rest.
+  part(geometry, color, x, y, z, parent, roughness = 0.8) {
+    const m = new THREE.Mesh(geometry, this.mat(color, roughness));
+    geometry.computeBoundingSphere();
+    m.position.set(x, y, z);
+    m.castShadow = geometry.boundingSphere.radius * 2 >= SMALL_PART;
+    m.receiveShadow = true;
+    parent.add(m);
+    return m;
+  }
+  dome(r, color, x, y, z, parent, sx = 1, sy = 1, sz = 1) {
+    const m = this.part(new THREE.SphereGeometry(r, 16, 6, 0, Math.PI * 2, 0, Math.PI / 2), color, x, y, z, parent);
+    m.scale.set(sx, sy, sz);
+    return m;
+  }
+  // The head is about 0.62 wide, centred 0.96 above the floor; the hair cap tops out at 1.26.
+  headwear(kind, color, body) {
+    if (kind === 'antenna') {
+      this.cylinder(0.023, 0.023, 0.14, color, 0, 1.32, -0.03, body);
+      this.sphere(0.05, '#e8d6a0', 0, 1.41, -0.03, body);
+    } else if (kind === 'beanie') {
+      this.dome(0.3, '#d98f6f', 0, 1.075, -0.01, body, 1, 0.86, 0.96);
+      const rim = this.part(new THREE.TorusGeometry(0.29, 0.05, 8, 24), '#ecd9b4', 0, 1.08, -0.01, body);
+      rim.rotation.x = Math.PI / 2;
+      rim.scale.set(1, 0.93, 1);
+      this.sphere(0.07, '#f3e6c8', 0, 1.39, -0.01, body);
+    } else if (kind === 'cap') {
+      this.dome(0.3, '#6f8fae', 0, 1.09, 0, body, 1.02, 0.78, 0.97);
+      const brim = this.cylinder(0.17, 0.17, 0.03, '#6f8fae', 0, 1.1, 0.2, body);
+      brim.rotation.x = 0.12;
+      brim.scale.set(1.05, 1, 0.95);
+      this.sphere(0.03, '#e8d6a0', 0, 1.325, 0, body);
+    } else if (kind === 'headphones') {
+      this.part(new THREE.TorusGeometry(0.335, 0.028, 6, 20, Math.PI), '#5f6b66', 0, 0.97, -0.02, body);
+      for (const side of [-1, 1]) {
+        this.cylinder(0.1, 0.1, 0.08, '#5f6b66', side * 0.335, 0.96, -0.01, body).rotation.z = Math.PI / 2;
+        this.cylinder(0.065, 0.065, 0.02, '#e3b65f', side * 0.385, 0.96, -0.01, body).rotation.z = Math.PI / 2;
+      }
+    } else if (kind === 'bow') {
+      const bow = this.group(0.2, 1.24, 0.04, body);
+      bow.rotation.set(0, 0.25, -0.5);
+      for (const side of [-1, 1])
+        this.part(new THREE.ConeGeometry(0.075, 0.15, 10), '#e58f9c', side * 0.075, 0, 0, bow).rotation.z =
+          (side * Math.PI) / 2;
+      this.sphere(0.04, '#d46f80', 0, 0, 0, bow);
+    } else if (kind === 'crown') {
+      const crown = this.group(0, 1.27, -0.01, body);
+      crown.rotation.z = 0.12;
+      this.cylinder(0.15, 0.13, 0.08, '#e6c15d', 0, 0, 0, crown);
+      for (let i = 0; i < 5; i++) {
+        const a = (i / 5) * Math.PI * 2 + 0.3,
+          x = Math.cos(a) * 0.125,
+          z = Math.sin(a) * 0.125;
+        this.part(new THREE.ConeGeometry(0.035, 0.09, 6), '#e6c15d', x, 0.08, z, crown);
+        this.sphere(0.02, i % 2 ? '#e58f9c' : '#93b8bc', x, 0.135, z, crown);
+      }
+    }
+  }
+  eyewear(kind, body) {
+    if (kind === 'round') {
+      for (const x of [-0.105, 0.105])
+        this.part(new THREE.TorusGeometry(0.062, 0.012, 6, 18), '#5b4f45', x, 0.99, 0.3, body);
+      this.box(0.08, 0.014, 0.014, '#5b4f45', 0, 1, 0.302, body);
+    } else if (kind === 'sunglasses') {
+      for (const x of [-0.105, 0.105]) this.sphere(0.07, '#2f3834', x, 0.985, 0.288, body, 1.15, 0.8, 0.35);
+      this.box(0.36, 0.02, 0.02, '#2f3834', 0, 1.04, 0.29, body);
+    }
+  }
+  // The neck is about 0.38 wide at 0.7 above the floor; the chest faces +z at about 0.23.
+  neckwear(kind, color, body) {
+    if (kind === 'scarf') {
+      const loop = this.part(new THREE.TorusGeometry(0.19, 0.065, 8, 20), '#d9775f', 0, 0.7, 0, body);
+      loop.rotation.x = Math.PI / 2;
+      loop.scale.set(1.04, 0.9, 1);
+      const tail = this.box(0.1, 0.22, 0.05, '#d9775f', 0.1, 0.57, 0.2, body, 0.02);
+      tail.rotation.set(-0.15, 0, 0.12);
+      const stripe = this.box(0.104, 0.025, 0.052, '#f1d9a7', 0.112, 0.5, 0.21, body);
+      stripe.rotation.set(-0.15, 0, 0.12);
+    } else if (kind === 'tie') {
+      this.box(0.075, 0.055, 0.04, '#5d7ea0', 0, 0.665, 0.205, body, 0.015);
+      const blade = new THREE.CylinderGeometry(0.03, 0.058, 0.2, 4).rotateY(Math.PI / 4).scale(1, 1, 0.3);
+      this.part(blade, '#5d7ea0', 0, 0.53, 0.232, body, 0.75).rotation.x = -0.1;
+      const tip = new THREE.ConeGeometry(0.058, 0.06, 4)
+        .rotateY(Math.PI / 4)
+        .rotateX(Math.PI)
+        .scale(1, 1, 0.3);
+      this.part(tip, '#5d7ea0', 0, 0.4, 0.245, body, 0.75).rotation.x = -0.1;
+    } else if (kind === 'badge') {
+      const strap = this.part(new THREE.TorusGeometry(0.215, 0.012, 4, 24), '#6f98cb', 0, 0.68, 0.03, body);
+      strap.rotation.x = Math.PI / 2 + 0.6;
+      this.box(0.03, 0.045, 0.02, '#c9c2ab', 0, 0.535, 0.215, body);
+      const card = this.box(0.13, 0.16, 0.02, '#f7f3e7', 0, 0.44, 0.245, body, 0.01);
+      card.rotation.x = -0.05;
+      this.box(0.13, 0.04, 0.022, color, 0, 0.495, 0.247, body);
+      this.box(0.07, 0.012, 0.022, '#b8b9a5', 0, 0.43, 0.257, body);
+    }
   }
   updateAgents(agents) {
     this.agents = assignSeats(agents);
@@ -1101,7 +1494,7 @@ export class OfficeScene {
         a.model,
         a.status,
         a.seatId,
-        memberColor(a),
+        lookKey(a),
         a.officeActivity,
         a.completed || 0,
         isOffline(a),
@@ -1111,9 +1504,9 @@ export class OfficeScene {
     );
     if (signature === this.agentSignature) return;
     this.agentSignature = signature;
-    const colors = new Map(agents.map(a => [a.id, memberColor(a)]));
+    // Members who left take their character and label with them.
     for (const [id, obj] of this.characters) {
-      if (colors.get(id) !== obj.color) {
+      if (!this.agents.some(a => a.id === id)) {
         obj.label.remove();
         this.scene.remove(obj.group);
         obj.group.traverse(o => {
@@ -1166,6 +1559,7 @@ export class OfficeScene {
       const fresh = !this.characters.has(a.id),
         obj = this.characters.get(a.id) || this.createCharacter(a, i),
         desk = DESKS.find(d => d.id === a.seatId);
+      if (obj.look !== lookKey(a)) this.dress(obj, a);
       let spot = null;
       if (!this.embedded && !a.managedDisabled && a.status === 'resting') {
         const keep =
@@ -1226,6 +1620,11 @@ export class OfficeScene {
         suffix.textContent = stateLabel;
       }
       obj.label.replaceChildren(dot, name, suffix);
+      // Members at work keep their labels right above their heads; resting and offline
+      // members get a quieter label that collapses to a dot when the room is crowded.
+      obj.labelPriority =
+        a.managedDisabled || offline ? 0 : working ? 3 : a.status === 'working' ? 2.5 : a.status === 'thinking' ? 2 : 0;
+      obj.label.classList.toggle('quiet', !obj.labelPriority);
       obj.label.classList.toggle('has-activity', working);
       if (working) {
         const detail = document.createElement('span');
@@ -1262,6 +1661,7 @@ export class OfficeScene {
       pod.light.intensity = this.night && lit ? 26 : 0;
       pod.light.visible = this.night;
     }
+    this.glow.emissiveIntensity = this.night ? 2.4 : 0;
     this.loungeLight.intensity = this.night ? 18 : 0;
     this.loungeLight.visible = this.night;
   }
@@ -1372,50 +1772,75 @@ export class OfficeScene {
     } else if (data.deskId) this.onDesk?.(data.deskId);
     else this.onActivity?.(data.hotspot);
   }
-  // Project every label, then let the ones further back step upward until nothing overlaps.
+  // Project every label above its head and let placeLabels give each one a free spot: the
+  // selected member first, then members at work; crowded resting members collapse to a dot,
+  // and a label that had to move gets a thin leader line back to its head. Nothing is laid
+  // out again until a label, the camera or the stage size actually changes.
   layoutLabels() {
     const w = this.container.clientWidth,
       h = this.container.clientHeight,
+      {labelTop, labelBottom} = this.insets,
       items = [];
+    let key = w + 'x' + h,
+      index = 0;
     const setVisible = (label, visible) => {
       if (label.labelVisible !== visible) {
         label.labelVisible = visible;
         label.style.visibility = visible ? 'visible' : 'hidden';
       }
     };
-    const add = (label, x3, y3, z3) => {
-      const p = this.labelAnchor.set(x3, y3, z3).project(this.camera),
-        x = (p.x * 0.5 + 0.5) * w,
-        y = (-p.y * 0.5 + 0.5) * h,
-        visible = !(
-          p.z > 1 ||
-          p.z < -1 ||
-          x < 10 ||
-          x > w - 10 ||
-          y < this.insets.labelTop ||
-          y > h - this.insets.labelBottom
-        );
-      if (!visible) {
+    const project = (x, y, z) => {
+      const p = this.labelAnchor.set(x, y, z).project(this.camera);
+      return [(p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h, p.z];
+    };
+    const add = (label, position, lift, priority, tipLift = lift) => {
+      index++;
+      const [x, y, z] = project(position.x, position.y + lift, position.z);
+      if (z > 1 || z < -1 || x < 10 || x > w - 10 || y < labelTop || y > h - labelBottom) {
         setVisible(label, false);
         return;
       }
       if (!label.labelWidth) {
+        // Measure both forms: the full label, and the collapsed one of a label that can fold
+        // up when crowded (a resting member's dot, a working member's label without its step).
+        const collapsed = label.classList.contains('collapsed'),
+          folds = label.classList.contains('quiet') || label.classList.contains('has-activity');
+        label.classList.remove('collapsed');
         label.labelWidth = label.offsetWidth || 60;
         label.labelHeight = label.offsetHeight || 26;
+        label.labelCompact = null;
+        if (folds) {
+          label.classList.add('collapsed');
+          label.labelCompact = {width: label.offsetWidth || 18, height: label.offsetHeight || 18};
+        }
+        label.classList.toggle('collapsed', collapsed);
       }
-      items.push({label, x, y, z: p.z, width: label.labelWidth, height: label.labelHeight});
+      const [tipX, tipY] = tipLift === lift ? [x, y] : project(position.x, position.y + tipLift, position.z),
+        width = label.labelWidth,
+        height = label.labelHeight,
+        compact = priority < 10 ? label.labelCompact : null;
+      items.push({label, x: Math.round(x), y: Math.round(y), z, width, height, priority, compact, tipX, tipY});
+      key += `|${index}:${Math.round(x)},${Math.round(y)},${width},${height},${priority}`;
     };
     for (const obj of this.characters.values())
-      add(obj.label, obj.group.position.x, obj.group.position.y + 1.72, obj.group.position.z);
+      add(obj.label, obj.group.position, 1.72, obj.wasSelected ? 10 : obj.labelPriority, 1.42);
     for (const spot of this.hotspots) {
       if (spot.follow) spot.position.set(spot.follow.position.x, 1.45, spot.follow.position.z);
-      add(spot.label, spot.position.x, spot.position.y, spot.position.z);
+      add(spot.label, spot.position, 0, -1);
     }
-    for (const item of placeLabels(items, {width: w, top: this.insets.labelTop, bottom: h - this.insets.labelBottom})) {
-      setVisible(item.label, !item.hidden);
+    if (key === this.labelKey) return;
+    this.labelKey = key;
+    let lines = '',
+      tips = '';
+    for (const item of placeLabels(items, {width: w, top: labelTop, bottom: h - labelBottom})) {
+      const label = item.label;
+      setVisible(label, !item.hidden);
       if (item.hidden) continue;
-      const label = item.label,
-        transform = `translate3d(${item.x.toFixed(1)}px,${item.y.toFixed(1)}px,0) translate(-50%,-100%)`,
+      if (label.labelCollapsed !== item.collapsed) {
+        label.labelCollapsed = item.collapsed;
+        label.classList.toggle('collapsed', item.collapsed);
+      }
+      const transform = `translate3d(${item.x.toFixed(1)}px,${item.y.toFixed(1)}px,0) translate(-50%,-100%)`,
         depth = Math.round(100 - item.z * 50);
       if (label.labelTransform !== transform) {
         label.labelTransform = transform;
@@ -1425,6 +1850,26 @@ export class OfficeScene {
         label.labelDepth = depth;
         label.style.zIndex = String(depth);
       }
+      if (!item.leader) continue;
+      // From the edge of the label nearest the head to the top of the head.
+      const left = item.x - item.width / 2,
+        right = item.x + item.width / 2,
+        top = item.y - item.height,
+        {tipX, tipY} = item;
+      if (tipX > left && tipX < right && tipY > top && tipY < item.y) continue;
+      const along = (v, a, b) => Math.min(Math.max(v, a), b),
+        [x, y] =
+          tipY >= item.y
+            ? [along(tipX, left + 6, right - 6), item.y]
+            : tipY <= top
+              ? [along(tipX, left + 6, right - 6), top]
+              : [tipX < left ? left : right, along(tipY, top + 4, item.y - 4)];
+      lines += `M${x.toFixed(1)} ${y.toFixed(1)}L${tipX.toFixed(1)} ${tipY.toFixed(1)}`;
+      tips += `M${tipX.toFixed(1)} ${tipY.toFixed(1)}h0`;
+    }
+    if (this.leaderLines.getAttribute('d') !== lines) {
+      this.leaderLines.setAttribute('d', lines);
+      this.leaderTips.setAttribute('d', tips);
     }
   }
 
@@ -1689,7 +2134,10 @@ export class OfficeScene {
       for (const station of this.workstations.values())
         if (station.screen.mode !== 'off' && t - station.screen.drawnAt > station.screen.every)
           this.drawScreen(station.screen, t);
-    if (!this.reducedMotion) this.trees.forEach((tree, i) => (tree.rotation.z = Math.sin(t * 0.6 + i * 1.3) * 0.02));
+    if (!this.reducedMotion) {
+      this.trees.forEach((tree, i) => (tree.rotation.z = Math.sin(t * 0.6 + i * 1.3) * 0.02));
+      this.swayTime.value = t;
+    }
     const now = new Date(),
       minutes = now.getMinutes() + now.getSeconds() / 60;
     this.clockHands.hour.rotation.z = (-((now.getHours() % 12) + minutes / 60) / 12) * Math.PI * 2;
@@ -1702,7 +2150,8 @@ export class OfficeScene {
     this.steam.children.forEach(p => {
       const q = this.reducedMotion ? p.userData.phase : (t * 0.5 + p.userData.phase) % 1;
       p.position.set(Math.sin(q * 5) * 0.12, q * 0.85, 0);
-      p.material.opacity = coffeeAge < 6 ? (1 - q) * 0.6 : 0;
+      // A wisp of steam always rises from the coffee bar; a fresh cup sends up more.
+      p.material.opacity = (1 - q) * (coffeeAge < 6 ? 0.6 : 0.14);
     });
     if (partyAge < 4.5) {
       this.confetti.children.forEach(piece => {
