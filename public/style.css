@@ -415,24 +415,13 @@ svg {
   align-items: center;
   gap: 8px;
   height: 32px;
-  padding: 0 4px 0 11px;
+  padding: 0 11px;
   margin-right: 4px;
   border: 1px solid var(--line);
   border-radius: 16px;
   font-size: 12.5px;
   color: var(--ink-2);
   white-space: nowrap;
-}
-.sync-pill a {
-  padding: 3px 9px;
-  border-radius: 12px;
-  background: var(--paper-2);
-  color: var(--ink);
-  font-weight: 500;
-  transition: background-color 0.18s var(--ease);
-}
-.sync-pill a:hover {
-  background: var(--line);
 }
 .pulse-dot {
   width: 8px;
@@ -444,9 +433,6 @@ svg {
 .sync-pill.live .pulse-dot {
   background: var(--ok);
   animation: pulse 2.4s ease-out infinite;
-}
-.sync-pill.demo .pulse-dot {
-  background: var(--accent);
 }
 .sync-pill.busy .pulse-dot {
   background: var(--warn);
@@ -1584,12 +1570,6 @@ textarea.form-input {
   .views .view-link svg {
     display: none;
   }
-  .sync-pill a {
-    display: none;
-  }
-  .sync-pill {
-    padding-right: 11px;
-  }
 }
 
 /* Small screens: one column, tab bar at the bottom, panes become sheets */
@@ -1645,14 +1625,8 @@ textarea.form-input {
     background: none;
     color: var(--accent);
   }
-  .sync-pill a {
-    display: inline;
-  }
-  .sync-pill {
-    padding-right: 4px;
-  }
   .new-task-trigger.compact span,
-  #simulation-toggle {
+  #refresh-btn {
     display: none;
   }
   .topbar .new-task-trigger.compact {
@@ -1739,9 +1713,6 @@ textarea.form-input {
     padding: 0 8px;
     font-size: 11.5px;
     gap: 6px;
-  }
-  .sync-pill a {
-    display: none;
   }
 }
 

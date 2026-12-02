@@ -1,17 +1,13 @@
-import {openTask} from './task-board.js';
-import {TASK_STAGES} from './data.js';
-
 const $ = selector => document.querySelector(selector);
 const escape = value =>
   String(value ?? '').replace(
     /[&<>"']/g,
     char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[char]
   );
-const DEMO_KEY = 'agent-office-demo-chat-v1';
 
 export class AgentChat {
-  constructor({demo, getState, avatar, presence, onSelect, onRender, onConnect, onChange, toast}) {
-    Object.assign(this, {demo, getState, avatar, presence, onSelect, onRender, onConnect, onChange, toast});
+  constructor({getState, avatar, presence, onSelect, onRender, onConnect, onChange}) {
+    Object.assign(this, {getState, avatar, presence, onSelect, onRender, onConnect, onChange});
     this.dialog = $('#chat-dialog');
     this.cache = new Map();
     this.drafts = new Map();
@@ -20,23 +16,6 @@ export class AgentChat {
     this.errors = new Map();
     this.current = null;
     this.signature = '';
-    if (demo) {
-      try {
-        const saved = JSON.parse(localStorage.getItem(DEMO_KEY) || '{}');
-        for (const [id, list] of Object.entries(saved)) {
-          if (Array.isArray(list))
-            this.cache.set(
-              id,
-              list
-                .filter(
-                  m =>
-                    m && ['user', 'agent'].includes(m.role) && typeof m.content === 'string' && typeof m.id === 'string'
-                )
-                .slice(-100)
-            );
-        }
-      } catch {}
-    }
     $('#chat-close').onclick = () => this.dialog.close();
     this.dialog.addEventListener('close', () => {
       this.saveDraft();
@@ -73,7 +52,7 @@ export class AgentChat {
       if (message) this.deliver(message);
     };
     setInterval(() => {
-      if (this.dialog.open && !document.hidden && !this.demo) this.load(this.current);
+      if (this.dialog.open && !document.hidden) this.load(this.current);
     }, 3000);
   }
   saveDraft() {
@@ -94,7 +73,7 @@ export class AgentChat {
     this.render();
     this.onSelect(id);
     if (!this.dialog.open) this.dialog.show();
-    if (!this.demo) this.load(id, true);
+    this.load(id, true);
     $('#chat-input').focus();
   }
   refresh() {
@@ -120,12 +99,10 @@ export class AgentChat {
     if (select.innerHTML !== options) select.innerHTML = options;
     select.value = agent.id;
     $('#chat-status').textContent = `${this.presence(agent)} · ${agent.role}`;
-    const away = !this.demo && (!agent.lastSeen || Date.now() - agent.lastSeen > 300000);
-    $('#chat-connection').textContent = this.demo
-      ? '演示对话：回复是本地示例，没有调用模型。'
-      : away
-        ? 'TA 现在不在线。可以先留言，连接后由它读取并回复。'
-        : '留言保存在办公室，TA 读取后回复，这里会自动更新。';
+    const away = !agent.lastSeen || Date.now() - agent.lastSeen > 300000;
+    $('#chat-connection').textContent = away
+      ? 'TA 现在不在线。可以先留言，连接后由它读取并回复。'
+      : '留言保存在办公室，TA 读取后回复，这里会自动更新。';
     $('#chat-connect').hidden = !away;
     $('#chat-error').textContent = this.errors.get(agent.id) || '';
     $('#chat-error').hidden = !this.errors.has(agent.id);
@@ -147,9 +124,7 @@ export class AgentChat {
                       ? m.replyId
                         ? '已回复'
                         : '已保存 · 等待回复'
-                      : this.demo
-                        ? '演示回复'
-                        : 'Agent 回复';
+                      : 'Agent 回复';
               const time = Number.isFinite(m.createdAt)
                 ? new Date(m.createdAt).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})
                 : '';
@@ -160,12 +135,12 @@ export class AgentChat {
       if (nearBottom) log.scrollTop = log.scrollHeight;
     }
     $('#chat-pending').hidden = !messages.some(m => m.role === 'user' && !m.replyId && !m.localStatus);
-    $('#chat-pending').textContent = this.demo ? '正在生成演示回复' : '等待 TA 回复，可以先去做别的';
+    $('#chat-pending').textContent = '等待 TA 回复，可以先去做别的';
     this.updateComposer();
     this.onRender?.(agent);
   }
   async load(id, explicit = false) {
-    if (this.demo || !id || this.loading.has(id)) return;
+    if (!id || this.loading.has(id)) return;
     this.loading.add(id);
     if (this.current === id && explicit) this.render();
     try {
@@ -211,48 +186,20 @@ export class AgentChat {
     message.localStatus = 'sending';
     if (this.current === id) this.render();
     try {
-      if (this.demo) {
-        delete message.localStatus;
-        const agent = this.getState().agents.find(a => a.id === id);
-        const task = openTask(this.getState(), id);
-        const content = /进展|任务/.test(message.content)
-          ? task
-            ? `演示进展：「${task.title}」${TASK_STAGES[task.status]}，当前进度 ${Math.round(task.progress)}%。你可以在任务看板里继续查看。`
-            : '演示状态：目前没有待办任务，可以通过「分配任务」安排下一件事。'
-          : /工位|座位/.test(message.content)
-            ? `我的固定工位是 ${agent.seatId?.slice(-2) || '待分配'} 号。你可以在「工位管理」里帮我换个位置。`
-            : `收到你的想法：「${message.content.slice(0, 120)}」。这是一条演示回复。切换到实时办公室并连接 ${agent.name} 后，这里会显示它的真实回答。`;
-        const reply = {
-          id: crypto.randomUUID(),
-          agentId: id,
-          role: 'agent',
-          content,
-          createdAt: Date.now(),
-          replyTo: message.id
-        };
-        message.replyId = reply.id;
-        this.cache.set(id, [...this.messages(id), reply].slice(-100));
-        try {
-          localStorage.setItem(DEMO_KEY, JSON.stringify(Object.fromEntries(this.cache)));
-        } catch {
-          this.toast('聊天记录仅保留在当前会话，浏览器存储不可用');
-        }
-      } else {
-        const response = await fetch('/api/chat', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({agentId: id, requestId: message.requestId, content: message.content}),
-          signal: AbortSignal.timeout(12000)
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || '消息发送失败');
-        this.cache.set(
-          id,
-          this.messages(id).map(m => (m.requestId === message.requestId ? data.message : m))
-        );
-        this.errors.delete(id);
-        this.onChange();
-      }
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({agentId: id, requestId: message.requestId, content: message.content}),
+        signal: AbortSignal.timeout(12000)
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '消息发送失败');
+      this.cache.set(
+        id,
+        this.messages(id).map(m => (m.requestId === message.requestId ? data.message : m))
+      );
+      this.errors.delete(id);
+      this.onChange();
     } catch (error) {
       // A poll can confirm the send even if its POST response was lost.
       const current = this.messages(id).find(m => m.requestId === message.requestId);

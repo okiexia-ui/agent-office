@@ -28,7 +28,7 @@ function section(label) {
   details.append(el('summary', label));
   return details;
 }
-export function createBriefingPanel({api, agents, demo}) {
+export function createBriefingPanel({api, agents}) {
   const get = id => document.getElementById(id);
   const form = get('briefing-form'),
     list = get('briefing-list'),
@@ -146,11 +146,6 @@ export function createBriefingPanel({api, agents, demo}) {
     return article;
   }
   async function refresh(force = false, officeRevision) {
-    if (demo) {
-      add.disabled = true;
-      list.textContent = '在本地或已连接的办公室中可以排期并查看晨报。';
-      return;
-    }
     if (
       !force &&
       officeRevision != null &&

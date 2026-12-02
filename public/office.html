@@ -20,7 +20,7 @@
   <script type="importmap">{"imports":{"three":"./vendor/three.module.js"}}</script>
 </head>
 <body data-view="office">
-  <script>try{var d=new URLSearchParams(location.search).get('demo')==='1',s=d?JSON.parse(localStorage.getItem('agent-office-state-v1')||'null'):null,v=d?(s?s.night:null):localStorage.getItem('agent-office-night');if(v===true||v==='1'||(v==null&&matchMedia('(prefers-color-scheme: dark)').matches))document.body.classList.add('night')}catch(e){}</script>
+  <script>try{var v=localStorage.getItem('agent-office-night');if(v==='1'||(v==null&&matchMedia('(prefers-color-scheme: dark)').matches))document.body.classList.add('night')}catch(e){}</script>
   <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <symbol id="i-office" viewBox="0 0 24 24"><path d="m3 8 9-5 9 5v9l-9 5-9-5Z M3 8l9 5 9-5 M12 13v9 M7.5 5.5l9 5v5"/></symbol>
     <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></symbol>
@@ -41,8 +41,6 @@
     <symbol id="i-coffee" viewBox="0 0 24 24"><path d="M4 8h12v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5Z M16 9h2a3 3 0 0 1 0 6h-2 M7 2v3 M12 2v3"/></symbol>
     <symbol id="i-bolt" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-13h-8Z"/></symbol>
     <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z M20 2v4 M18 4h4"/></symbol>
-    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14 M16 5v14"/></symbol>
-    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 4 12 8-12 8Z"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11a8 8 0 0 1-8 8H7l-5 3V7a5 5 0 0 1 5-5h6a8 8 0 0 1 8 9Z M7 8h10 M7 12h7"/></symbol>
     <symbol id="i-cat" viewBox="0 0 24 24"><path d="M4 12V3l5 4h6l5-4v9a8 8 0 0 1-16 0Z M8 12h.01 M16 12h.01 M10 16l2 1 2-1"/></symbol>
@@ -66,8 +64,8 @@
       <button class="view-link only-sm" id="chat-nav"><svg><use href="#i-hash"/></svg><span>频道</span></button>
     </nav>
     <div class="topbar-right">
-      <div class="sync-pill" id="sync-pill"><i class="pulse-dot"></i><span id="sync-text" role="status">正在连接</span><a id="mode-link" href="?demo=1">体验演示</a></div>
-      <button class="icon-button" id="simulation-toggle" aria-label="暂停模拟" title="暂停模拟"><svg><use href="#i-pause"/></svg></button>
+      <div class="sync-pill" id="sync-pill"><i class="pulse-dot"></i><span id="sync-text" role="status">正在连接</span></div>
+      <button class="icon-button" id="refresh-btn" aria-label="刷新状态" title="刷新状态"><svg><use href="#i-reset"/></svg></button>
       <button class="icon-button" id="theme-btn" aria-label="切换到夜晚模式" title="切换日夜"><svg><use href="#i-sun"/></svg></button>
       <button class="icon-button" id="help-btn" aria-label="使用指南" title="使用指南"><svg><use href="#i-help"/></svg></button>
       <button class="button secondary compact" id="connect-btn" aria-label="连接 Hermes" title="连接 Hermes"><svg><use href="#i-link"/></svg><span>连接 Hermes</span></button>
@@ -242,7 +240,7 @@
         <div><label class="field-label" for="agent-role">职责</label><span class="select-wrap"><select class="form-input" id="agent-role"><option>通用助手</option><option>代码开发</option><option>内容创作</option><option>资料研究</option><option>设计创意</option><option>数据分析</option></select><svg><use href="#i-down"/></svg></span></div>
         <div><label class="field-label" for="agent-seat">工位</label><span class="select-wrap"><select id="agent-seat" class="form-input"></select><svg><use href="#i-down"/></svg></span></div>
       </div>
-      <p class="form-note">新成员加入演示办公室后，可以立刻分配模拟任务。</p>
+      <p class="form-note">添加成员档案后，让 Agent 用相同的 Agent ID 连接并上报状态。</p>
       <button class="button primary full" type="submit"><svg><use href="#i-plus"/></svg>加入办公室</button>
     </form>
   </dialog>
@@ -260,7 +258,7 @@
         <div><label class="field-label" for="task-agent">交给谁</label><span class="select-wrap"><select class="form-input" id="task-agent" required></select><svg><use href="#i-down"/></svg></span></div>
         <div><label class="field-label" for="task-priority">优先级</label><span class="select-wrap"><select class="form-input" id="task-priority"><option value="normal">常规</option><option value="high">优先</option></select><svg><use href="#i-down"/></svg></span></div>
       </div>
-      <p class="form-note">这里的任务是本地模拟，不会调用模型，也不消耗 Token。</p>
+      <p class="form-note">任务保存到办公室，等待 Agent 领取和执行。</p>
       <button class="button primary full" type="submit"><svg><use href="#i-bolt"/></svg>派发任务</button>
     </form>
   </dialog>
@@ -272,7 +270,7 @@
     <div class="help-item"><span>02</span><div><h3>找一位伙伴</h3><p>点场景里的机器人，或右侧名单里的名字，打开它的对话。同一栏里可以看当前任务、派任务、让它休息、换工位。</p></div></div>
     <div class="help-item"><span>03</span><div><h3>一起讨论</h3><p>名单顶部的「公共频道」是所有成员共享的讨论区，可以 @ 伙伴、引用回复、关联任务。</p></div></div>
     <div class="help-item"><span>04</span><div><h3>看任务走到哪</h3><p>在「任务」页点选阶段，可以查看待领取、待验收、被阻塞或已结束的任务。</p></div></div>
-    <p class="help-note">这是演示空间，没有连接真实 Agent。任务进度和回复都是本地模拟。</p>
+    <p class="help-note">实时办公室每 4 秒同步一次。留言保存在办公室，由 Agent 读取后回复；咖啡、小猫和庆祝不会改变任务进度。</p>
     <button class="button primary full" data-close="help-dialog">知道了</button>
   </dialog>
 

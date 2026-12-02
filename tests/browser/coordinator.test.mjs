@@ -140,6 +140,8 @@ test(
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('#close-visual').click();
     await page.goto(server.url + '/?demo=1');
-    assert.equal(await page.locator('#tab-coordinator').isHidden(), true);
+    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await panel.getByText('已交付', {exact: true}).waitFor();
+    assert.doesNotMatch(await page.locator('body').innerText(), /演示/);
   }
 );

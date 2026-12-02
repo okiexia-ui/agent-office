@@ -57,7 +57,7 @@ npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/off
 
 下载或克隆仓库，在项目目录运行 `npm ci`、`npm start`。Mac 用户也可双击「启动 Agent Office.command」，首次启动时会安装依赖。Mac 独立窗口版的构建和使用方法见[应用说明](docs/APP.md)。
 
-用压缩包时，macOS 可能提示无法验证开发者：右键点启动文件，选「打开」即可。工作台默认地址是 <http://127.0.0.1:3080/>；想先看看效果，可以打开 <http://127.0.0.1:3080/?demo=1>，那里用的全是示例数据。
+用压缩包时，macOS 可能提示无法验证开发者：右键点启动文件，选「打开」即可。工作台默认地址是 <http://127.0.0.1:3080/>。
 
 ## 让成员工作的三种方式
 

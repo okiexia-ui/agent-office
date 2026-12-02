@@ -140,9 +140,6 @@ summary:focus-visible {
   color: var(--muted);
   font-size: 10px;
 }
-.studio-actions #mode-switch {
-  color: var(--green);
-}
 #theme-toggle {
   font-size: 20px;
 }
@@ -687,10 +684,6 @@ summary:focus-visible {
   color: var(--green);
   padding: 3px 6px;
   border-radius: 4px;
-}
-.demo-mark {
-  font-size: 9px;
-  color: var(--muted);
 }
 .message-body {
   font-size: 13px;
@@ -1516,9 +1509,6 @@ summary:focus-visible {
   .studio-actions #sync-status,
   .studio-actions #theme-toggle {
     display: none;
-  }
-  .studio-actions #mode-switch {
-    font-size: 9px;
   }
   .connect-trigger {
     font-size: 10px;

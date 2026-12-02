@@ -10,7 +10,7 @@ import {
   taskActions,
   taskResult
 } from './task-board.js';
-import {MODELS, STATUS, TASK_STAGES, taskFinished, initialState, validState} from './data.js';
+import {MODELS, STATUS, TASK_STAGES, taskFinished, validState} from './data.js';
 import {onLoopback as LOCAL, readLocalConfig} from './local-mode.js';
 import {DESKS, assignSeats} from './layout.js';
 import {AgentChat} from './chat.js';
@@ -25,9 +25,7 @@ const esc = value =>
     char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[char]
   );
 const icon = name => `<svg aria-hidden="true"><use href="#i-${name}"/></svg>`;
-const STORAGE_KEY = 'agent-office-state-v1';
-const DEMO = new URLSearchParams(window.location.search).get('demo') === '1';
-const localConfig = DEMO ? null : await readLocalConfig();
+const localConfig = await readLocalConfig();
 const localMode = localConfig?.mode;
 const MCP_URL = LOCAL ? window.location.origin + '/mcp' : window.location.origin + '/api/hermes/mcp';
 const AWAY_AFTER = 300000;
@@ -48,38 +46,28 @@ let stateTag = null,
   cloudReady = false,
   syncFailures = 0,
   saving = false,
-  activePoll = null,
-  storageAvailable = true;
-const systemDark = matchMedia('(prefers-color-scheme: dark)').matches;
-let state = DEMO
-  ? {...initialState(), night: systemDark}
-  : {
-      version: 1,
-      revision: 0,
-      night: systemDark,
-      paused: false,
-      agents: [
-        {
-          id: 'hermes',
-          name: 'Hermes',
-          model: 'Hermes',
-          role: '等待 Hermes 连接',
-          status: 'resting',
-          completed: 0,
-          lastSeen: null
-        }
-      ],
-      tasks: [],
-      activities: []
-    };
+  activePoll = null;
+let state = {
+  version: 1,
+  revision: 0,
+  night: matchMedia('(prefers-color-scheme: dark)').matches,
+  agents: [
+    {
+      id: 'hermes',
+      name: 'Hermes',
+      model: 'Hermes',
+      role: '等待 Hermes 连接',
+      status: 'resting',
+      completed: 0,
+      lastSeen: null
+    }
+  ],
+  tasks: [],
+  activities: []
+};
 try {
-  if (DEMO) {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    if (validState(saved)) state = saved;
-  } else {
-    const stored = localStorage.getItem('agent-office-night');
-    if (stored !== null) state.night = stored === '1';
-  }
+  const stored = localStorage.getItem('agent-office-night');
+  if (stored !== null) state.night = stored === '1';
 } catch {}
 let scene = null,
   view = 'office',
@@ -88,7 +76,7 @@ let scene = null,
   taskFilter = 'all',
   selectedAgent = null,
   lastAgent = null,
-  selectedModel = 'ChatGPT',
+  selectedModel = 'Hermes',
   toastTimer;
 let chat = null,
   channel = null,
@@ -98,20 +86,9 @@ state.agents = assignSeats(state.agents);
 // ---- State and sync -------------------------------------------------------
 
 function persist() {
-  if (!DEMO) {
-    try {
-      localStorage.setItem('agent-office-night', state.night ? '1' : '0');
-    } catch {}
-    return;
-  }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    if (storageAvailable) {
-      storageAvailable = false;
-      toast('浏览器无法保存数据，本次更改只在当前页面有效');
-    }
-  }
+    localStorage.setItem('agent-office-night', state.night ? '1' : '0');
+  } catch {}
 }
 function toast(message) {
   clearTimeout(toastTimer);
@@ -147,13 +124,10 @@ function activity(name, text) {
 function displayState(positions = true) {
   state.agents = assignSeats(state.agents);
   render();
-  if (positions && scene) {
-    scene.updateAgents(state.agents);
-    scene.setPaused(state.paused);
-  }
+  if (positions && scene) scene.updateAgents(state.agents);
 }
 function restoreConfirmedState() {
-  state = {...structuredClone(confirmedState), night: state.night, paused: false};
+  state = {...structuredClone(confirmedState), night: state.night};
 }
 function acceptCloud(data, etag = null) {
   if (!validState(data) || !Number.isInteger(data.revision)) throw new Error('服务器返回了无效数据');
@@ -165,7 +139,7 @@ function acceptCloud(data, etag = null) {
   displayState();
 }
 async function syncCloud() {
-  if (DEMO || activePoll || saving) return;
+  if (activePoll || saving) return;
   const poll = Symbol();
   activePoll = poll;
   try {
@@ -197,7 +171,7 @@ async function syncCloud() {
 async function updateState({positions = true, localOnly = false} = {}) {
   state.agents = assignSeats(state.agents);
   persist();
-  if (DEMO || localOnly) {
+  if (localOnly) {
     displayState(positions);
     return true;
   }
@@ -266,7 +240,6 @@ function avatar(a) {
 // What the person sees: live status only counts while the Agent keeps reporting in.
 function kind(a) {
   if (a.managedDisabled) return 'disabled';
-  if (DEMO) return a.status;
   if (!a.lastSeen) return 'pending';
   return Date.now() - a.lastSeen > AWAY_AFTER ? 'offline' : a.status;
 }
@@ -315,10 +288,7 @@ function render() {
 }
 function renderChrome() {
   let text, tone;
-  if (DEMO) {
-    text = (state.paused ? '演示 · 已暂停' : '演示空间') + (storageAvailable ? '' : ' · 仅当前会话');
-    tone = 'demo';
-  } else if (saving) {
+  if (saving) {
     text = '正在保存';
     tone = 'busy';
   } else if (cloudReady) {
@@ -333,14 +303,6 @@ function renderChrome() {
   }
   $('#sync-pill').className = 'sync-pill ' + tone;
   $('#sync-text').textContent = text;
-  $('#mode-link').textContent = DEMO ? (LOCAL ? '本机实时' : '返回实时') : '体验演示';
-  $('#mode-link').href = DEMO ? './office.html' : './office.html?demo=1';
-  const toggle = $('#simulation-toggle'),
-    toggleLabel = DEMO ? (state.paused ? '继续模拟' : '暂停模拟') : '刷新状态';
-  setHTML(toggle, icon(DEMO ? (state.paused ? 'play' : 'pause') : 'reset'));
-  toggle.setAttribute('aria-label', toggleLabel);
-  toggle.title = toggleLabel;
-  if (DEMO) toggle.setAttribute('aria-pressed', String(state.paused));
   document.body.classList.toggle('night', state.night);
   setHTML($('#theme-btn'), icon(state.night ? 'moon' : 'sun'));
   $('#theme-btn').setAttribute('aria-label', state.night ? '切换到白天模式' : '切换到夜晚模式');
@@ -370,8 +332,7 @@ function renderTeam() {
         ? '<li class="empty-state"><strong>这个状态下没有伙伴</strong>换一个筛选看看。</li>'
         : `<li class="empty-state"><strong>办公室还没有成员</strong>招募第一位伙伴，给它安排一个工位。<br><button class="button secondary compact" data-open-recruit>${icon('plus')}招募</button></li>`
   );
-  const waiting =
-    !DEMO && cloudReady && state.agents.length > 0 && !state.agents.some(a => a.lastSeen || a.managedDisabled);
+  const waiting = cloudReady && state.agents.length > 0 && !state.agents.some(a => a.lastSeen || a.managedDisabled);
   $('#team-onboard').hidden = !waiting;
   if (waiting)
     setHTML(
@@ -641,7 +602,7 @@ function suggestedName(model) {
   return count ? `${model} · ${count + 1}` : model;
 }
 function openRecruit(seatId) {
-  if (!DEMO && !cloudReady) {
+  if (!cloudReady) {
     toast('请等待云端连接');
     return;
   }
@@ -649,7 +610,7 @@ function openRecruit(seatId) {
     toast('办公室已满员，最多容纳 16 位伙伴');
     return;
   }
-  selectedModel = DEMO ? 'ChatGPT' : 'Hermes';
+  selectedModel = 'Hermes';
   renderModelOptions();
   $('#recruit-form').reset();
   $('#agent-name').value = suggestedName(selectedModel);
@@ -659,7 +620,7 @@ function openRecruit(seatId) {
   openDialog('recruit-dialog');
 }
 function openTask(agentId) {
-  if (!DEMO && !cloudReady) {
+  if (!cloudReady) {
     toast('请等待云端连接');
     return;
   }
@@ -674,25 +635,6 @@ function openTask(agentId) {
   $('#task-agent').value = available.some(a => a.id === agentId) ? agentId : available[0].id;
   openDialog('task-dialog');
 }
-function completeTask(t) {
-  const next = changeTask(state, t.id, 'complete');
-  if (next) state = next;
-}
-
-// A demo has no connected worker to claim the next queued task.
-function claimDemoTask(agentId) {
-  const work = memberWork(state, agentId);
-  if (
-    work.active ||
-    !work.queued.length ||
-    work.queued[0].briefingDate ||
-    state.agents.find(a => a.id === agentId)?.managedDisabled
-  )
-    return false;
-  state = changeTask(state, work.queued[0].id, 'resume');
-  return true;
-}
-
 // ---- Events ---------------------------------------------------------------
 
 document.addEventListener('click', event => {
@@ -798,7 +740,7 @@ $('.brand').onclick = event => {
 $('#member-search').addEventListener('input', renderMembers);
 $('#recruit-form').addEventListener('submit', event => {
   event.preventDefault();
-  if (!DEMO && (!cloudReady || saving)) return;
+  if (!cloudReady || saving) return;
   const name = $('#agent-name').value.trim();
   if (!name) {
     $('#agent-name').setCustomValidity('请为新伙伴起个名字');
@@ -824,7 +766,7 @@ $('#agent-name').addEventListener('input', event => event.target.setCustomValidi
 $('#task-title').addEventListener('input', event => event.target.setCustomValidity(''));
 $('#task-form').addEventListener('submit', event => {
   event.preventDefault();
-  if (!DEMO && (!cloudReady || saving)) return;
+  if (!cloudReady || saving) return;
   const title = $('#task-title').value.trim();
   if (!title) {
     $('#task-title').setCustomValidity('请填写任务名称');
@@ -842,10 +784,9 @@ $('#task-form').addEventListener('submit', event => {
   } catch (error) {
     return toast(error.message);
   }
-  if (DEMO) claimDemoTask(a.id);
   closeDialog('task-dialog');
   updateState();
-  toast(DEMO ? `已交给 ${a.name}` : `任务已排队，等待 ${a.name} 领取`);
+  toast(`任务已排队，等待 ${a.name} 领取`);
 });
 $$('[data-orbit]').forEach(
   button =>
@@ -877,16 +818,7 @@ document.addEventListener('keydown', event => {
   if (pane) pane.close();
   else expand(false);
 });
-$('#simulation-toggle').onclick = () => {
-  if (!DEMO) {
-    syncCloud();
-    return;
-  }
-  state.paused = !state.paused;
-  scene?.setPaused(state.paused);
-  updateState({positions: false});
-  toast(state.paused ? '办公室模拟已暂停' : '模拟继续');
-};
+$('#refresh-btn').onclick = () => syncCloud();
 $('#theme-btn').onclick = () => {
   state.night = !state.night;
   scene?.setNight(state.night);
@@ -908,36 +840,7 @@ $$('dialog.dialog').forEach(dialog =>
   })
 );
 
-// Demo only: simulated progress. Live offices show what Agents actually report.
-setInterval(() => {
-  if (!DEMO || state.paused || document.hidden) return;
-  let changed = false,
-    positions = false;
-  for (const agent of state.agents) {
-    if (claimDemoTask(agent.id)) changed = positions = true;
-  }
-  for (const id of state.tasks.filter(t => t.status === 'active').map(t => t.id)) {
-    const t = state.tasks.find(task => task.id === id);
-    const a = state.agents.find(agent => agent.id === t.agentId);
-    if (!a || a.status === 'resting') continue;
-    t.progress = Math.min(100, t.progress + (a.status === 'thinking' ? 1 : 2));
-    changed = true;
-    if (a.status === 'thinking' && t.progress >= 22) {
-      a.status = 'working';
-      activity(a.name, '想清楚了方向，开始动手实现');
-      positions = true;
-    }
-    if (t.progress >= 100) {
-      completeTask(t);
-      positions = true;
-    }
-  }
-  if (changed) updateState({positions});
-  else renderActivities();
-}, 10000);
-
 chat = new AgentChat({
-  demo: DEMO,
   getState: () => state,
   avatar,
   presence,
@@ -949,20 +852,18 @@ chat = new AgentChat({
   },
   onRender: renderAgentCard,
   onConnect: () => openDialog('connect-dialog'),
-  onChange: syncCloud,
-  toast
+  onChange: syncCloud
 });
 officeLife = new OfficeLife({
   getState: () => state,
   getScene: () => scene,
   save: updateState,
-  canEdit: () => DEMO || (cloudReady && !saving),
+  canEdit: () => cloudReady && !saving,
   recruit: openRecruit,
   assign: openTask,
   toast
 });
 channel = new ChannelChat({
-  demo: DEMO,
   getState: () => state,
   avatar,
   presence,
@@ -972,8 +873,7 @@ channel = new ChannelChat({
     else toast('先招募一位伙伴，再开始私聊');
   },
   onConnect: () => openDialog('connect-dialog'),
-  onChange: syncCloud,
-  toast
+  onChange: syncCloud
 });
 $('#chat-dialog').addEventListener('close', () =>
   restoreOpener(lastAgent ? `[data-chat="${CSS.escape(lastAgent)}"]` : '#channel-entry')
@@ -983,7 +883,7 @@ $('#chat-nav').onclick = openChannel;
 $('#channel-entry').onclick = openChannel;
 render();
 playEnter($('#team-list'));
-if (!DEMO) await syncCloud();
+await syncCloud();
 try {
   const {OfficeScene} = await import('./scene.js');
   scene = new OfficeScene(
@@ -997,7 +897,6 @@ try {
   );
   scene.updateAgents(state.agents);
   scene.setNight(state.night);
-  scene.setPaused(state.paused);
   scene.select(selectedAgent);
   $('#scene-loading').hidden = true;
 } catch (error) {
@@ -1006,11 +905,10 @@ try {
     `<div class="scene-error">${icon('office')}<p>这台设备暂时打不开 3D 空间，成员和任务仍然可以正常使用。</p><button class="button secondary compact" data-view="members">查看成员 ${icon('arrow')}</button></div>`;
 }
 
-// Agent data is shared through the authenticated MCP service; ?demo=1 stays local.
-if (!DEMO)
-  setInterval(() => {
-    if (!document.hidden) syncCloud();
-  }, 4000);
+// Agent data is shared through the authenticated MCP service.
+setInterval(() => {
+  if (!document.hidden) syncCloud();
+}, 4000);
 $('#connect-btn').onclick = () => openDialog('connect-dialog');
 $('#connect-code').textContent =
   'mcp_servers:\n  agent_office:\n    url: "' +
@@ -1024,17 +922,10 @@ $('#copy-config').onclick = async () => {
     toast('请手动选中并复制配置');
   }
 };
-if (!DEMO) {
-  $('#task-dialog .form-note').textContent = '任务保存到办公室，等待 Agent 领取和执行。';
-  $('#recruit-dialog .form-note').textContent = '添加成员档案后，让 Agent 用相同的 Agent ID 连接并上报状态。';
-  $('.help-note').textContent =
-    '实时办公室每 4 秒同步一次。留言保存在办公室，由 Agent 读取后回复；咖啡、小猫和庆祝不会改变任务进度。';
-}
-// In a live office, hold mutating clicks until the office is connected and idle.
+// Hold mutating clicks until the office is connected and idle.
 document.addEventListener(
   'click',
   event => {
-    if (DEMO) return;
     const mutating = event.target.closest(
       '#recruit-btn,[data-open-recruit],.new-task-trigger,[data-task-action],#detail-rest,#recruit-form button[type=submit],#task-form button[type=submit],#desk-save,#desk-recruit'
     );
@@ -1047,7 +938,7 @@ document.addEventListener(
   true
 );
 
-export {state, completeTask, taskFor, activeTaskFor};
+export {state, taskFor, activeTaskFor};
 
 if (localConfig?.studio === true) $('#studio-recruit-link').hidden = false;
 if (LOCAL) {
@@ -1068,5 +959,4 @@ if (LOCAL) {
   $('#connect-dialog .form-note').textContent = '进入工作台后点成员头像开始私聊，或在任务页选择成员并派发任务。';
 }
 
-if ($('#workspace-link')) $('#workspace-link').href = DEMO ? './?demo=1' : './';
 if (new URLSearchParams(location.search).get('connect') === '1') openDialog('connect-dialog');
