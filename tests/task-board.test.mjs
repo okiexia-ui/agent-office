@@ -1,6 +1,14 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {addTask, changeTask, openTask, taskCards, taskFilters} from '../public/task-board.js';
+import {
+  addTask,
+  changeTask,
+  memberTaskSummary,
+  memberWork,
+  openTask,
+  taskCards,
+  taskFilters
+} from '../public/task-board.js';
 
 const esc = value => String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const avatar = a => `<i>${esc(a.name)}</i>`;
@@ -15,7 +23,7 @@ const office = () => ({
   activities: []
 });
 
-test('a task goes to one free member and leaves the original state untouched', () => {
+test('a task joins the selected member’s queue and leaves the original state untouched', () => {
   const state = office();
   const next = addTask(state, {title: '整理发布说明', description: '三条', agentId: 'writer', priority: 'high'});
   assert.equal(state.tasks.length, 0, 'changes are made on a copy');
@@ -27,9 +35,53 @@ test('a task goes to one free member and leaves the original state untouched', (
   );
   assert.match(next.activities[0].text, /收到新任务/);
   assert.equal(openTask(next, 'writer'), task);
-  assert.throws(() => addTask(next, {title: '再来一项', agentId: 'writer'}), /已有未完成的任务/);
+  assert.equal(addTask(next, {title: '再来一项', agentId: 'writer'}).tasks[1].status, 'queued');
   assert.throws(() => addTask(next, {title: 'x', agentId: 'off'}), /已停用/);
   assert.throws(() => addTask(next, {title: 'x', agentId: 'nobody'}), /请选择/);
+});
+
+test('desk, board and worker claim order agree while one member runs work and awaits review', () => {
+  const state = office();
+  const tasks = [
+    ['普通', 'queued', 'normal', 1],
+    ['稍晚的优先单', 'queued', 'high', 10],
+    ['<优先>', 'queued', 'high', 5],
+    ['同时间第二单', 'queued', 'high', 5],
+    ['审稿', 'reviewing', 'normal', 2],
+    ['复核', 'reviewing', 'normal', 3],
+    ['执行', 'active', 'normal', 4],
+    ['稍后继续', 'paused', 'normal', 4]
+  ];
+  state.tasks = tasks.map(([title, status, priority, created]) => ({
+    id: title,
+    title,
+    status,
+    priority,
+    created,
+    agentId: 'writer'
+  }));
+  state.agents[1].status = 'working';
+  const next = addTask(state, {title: '继续派单', agentId: 'writer'});
+  const work = memberWork(next, 'writer');
+  assert.equal(work.active.title, '执行');
+  assert.deepEqual(
+    work.queued.map(t => t.title),
+    ['<优先>', '同时间第二单', '稍晚的优先单', '普通', '继续派单']
+  );
+  assert.deepEqual(
+    work.reviews.map(t => t.title),
+    ['审稿', '复核']
+  );
+  const summary = memberTaskSummary(work, esc);
+  assert.match(summary, /&#60;优先&#62;/);
+  assert.doesNotMatch(summary, /<优先>/);
+  const board = taskCards(next, {filter: 'queued', esc, avatar});
+  assert.ok(board.indexOf('&#60;优先&#62;') < board.indexOf('稍晚的优先单'));
+  assert.ok(board.indexOf('稍晚的优先单') < board.indexOf('普通'));
+  assert.equal(changeTask(next, '稍后继续', 'resume'), null);
+  assert.doesNotMatch(taskCards(next, {filter: 'reviewing', esc, avatar}), /退回执行/);
+  assert.equal(changeTask(next, '审稿', 'complete').agents[1].status, 'working');
+  assert.equal(changeTask(next, '普通', 'pause').agents[1].status, 'working');
 });
 
 test('pause, resume and complete follow the office page, and finished tasks stay finished', () => {
@@ -47,6 +99,47 @@ test('pause, resume and complete follow the office page, and finished tasks stay
   assert.equal(changeTask(state, id, 'resume'), null, 'a finished task does not reopen');
   assert.equal(changeTask(state, 'missing', 'pause'), null);
   assert.equal(changeTask(addTask(office(), {title: 'x', agentId: 'writer'}), id, 'explode'), null);
+});
+
+test('failed tasks free the assignee and only a review offers sign-off', () => {
+  const state = office();
+  const task = {
+    id: 'attempt',
+    title: '晨报',
+    agentId: 'writer',
+    status: 'failed',
+    failedAt: Date.now(),
+    result: 'HTTP 403'
+  };
+  state.tasks.push(task);
+  const failed = taskCards(state, {filter: 'failed', avatar, esc});
+  assert.match(failed, /已失败/);
+  assert.match(failed, /失败于/);
+  assert.match(failed, /HTTP 403/);
+  assert.doesNotMatch(failed, /data-task-action/);
+  assert.equal(changeTask(state, task.id, 'complete'), null);
+  assert.equal(addTask(state, {title: '修复订阅', agentId: 'writer'}).tasks.length, 2);
+  task.status = 'blocked';
+  assert.equal(openTask(state, 'writer'), task);
+  assert.match(taskFilters(state, 'blocked'), /aria-pressed="true">已阻塞 <b>1/);
+  assert.match(taskCards(state, {avatar, esc}), /解除阻塞/);
+  task.status = 'reviewing';
+  assert.match(taskCards(state, {avatar, esc}), /验收通过/);
+  assert.equal(changeTask(state, task.id, 'complete').agents[1].completed, 1);
+});
+
+test('briefing tasks always route to the edition and preserve its managed status and failure reason', () => {
+  const state = office();
+  const task = {id: 'brief', title: '审核晨报', agentId: 'writer', briefingDate: '2026-12-02'};
+  state.tasks = [task];
+  for (const status of ['queued', 'active', 'paused', 'reviewing', 'failed', 'done']) {
+    Object.assign(task, {status, result: status === 'failed' ? 'HTTP 403 <订阅>' : ''});
+    const html = taskCards(state, {avatar, esc});
+    assert.match(html, /href="\.\/\?briefing=2026-12-02"/);
+    assert.doesNotMatch(html, /data-task-action/);
+    if (status === 'failed') assert.match(html, /失败原因.*HTTP 403 &#60;订阅&#62;/);
+    for (const action of ['pause', 'complete', 'resume']) assert.equal(changeTask(state, task.id, action), null);
+  }
 });
 
 test('cards are ordered by stage, filtered, escaped, and offer only the actions that apply', () => {

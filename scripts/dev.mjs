@@ -25,11 +25,20 @@ export async function startOfficeServer({
   studioFetch,
   memberFiles,
   projects,
+  coordinator,
   // Optional handler for /api/local/* (activity and shutdown for the desktop app).
   control
 } = {}) {
   const port = Number(env.OFFICE_PORT || 3080);
-  const backend = await localBackend(createWorker(), path.resolve(stateDir), env, studioFetch, memberFiles, projects);
+  const backend = await localBackend(
+    createWorker(),
+    path.resolve(stateDir),
+    env,
+    studioFetch,
+    memberFiles,
+    projects,
+    coordinator
+  );
   const server = http.createServer(async (req, res) => {
     try {
       const request = localRequest(req, server.address().port);

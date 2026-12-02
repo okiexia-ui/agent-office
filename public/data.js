@@ -47,6 +47,16 @@ export const MODELS = {
     skills: ['逻辑推理', '数据分析', '技术研究']
   }
 };
+export const TASK_STAGES = {
+  queued: '待领取',
+  active: '执行中',
+  reviewing: '待验收',
+  blocked: '已阻塞',
+  paused: '已暂停',
+  failed: '已失败',
+  done: '已完成'
+};
+export const taskFinished = t => t.status === 'done' || t.status === 'failed';
 export const STATUS = {working: '工作中', thinking: '思考中', resting: '休息中'};
 export function initialState() {
   const now = Date.now();
@@ -149,7 +159,7 @@ export function validState(s) {
         Number.isFinite(t.progress) &&
         t.progress >= 0 &&
         t.progress <= 100 &&
-        ['queued', 'active', 'paused', 'done'].includes(t.status)
+        Object.hasOwn(TASK_STAGES, t.status)
     ) &&
     Array.isArray(s.activities) &&
     s.activities.every(e => typeof e.name === 'string' && typeof e.text === 'string' && Number.isFinite(e.time))

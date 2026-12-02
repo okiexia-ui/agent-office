@@ -98,7 +98,7 @@ test('The built Worker keeps every API route working', async () => {
     }),
     env
   );
-  assert.equal((await tools.json()).result.tools.length, 17);
+  assert.equal((await tools.json()).result.tools.length, 19);
 });
 
 test('Download size stays within budget', () => {

@@ -994,8 +994,12 @@ body.night .avatar {
 .task-card.is-active .task-stage::before {
   background: var(--ok);
 }
+.task-card.is-blocked .task-stage::before,
 .task-card.is-paused .task-stage::before {
   background: var(--warn);
+}
+.task-card.is-failed .task-stage::before {
+  background: var(--danger);
 }
 .task-card.is-done .task-stage::before {
   background: var(--ink);

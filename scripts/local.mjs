@@ -1,17 +1,22 @@
 // One foreground process owns the office server, Pi inbox loop and optional GGUF server.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {createHash} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {execFile, spawn} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
 import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
+import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
 import {preparePiModel} from './pi-model.mjs';
 import {runOfficePi} from './pi-office.mjs';
 import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
+import {openCoordinator} from './coordinator-engine.mjs';
+import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
+import {coordinatorService} from './coordinator-service.mjs';
 import {createPiFiles} from './pi-files.mjs';
 import {
   PiSetupError,
@@ -60,7 +65,10 @@ function openBrowser(url) {
     .unref();
 }
 
-const runtimeDir = path.join(root, '.office-local', 'pi');
+// Source checkouts keep their original layout. The packaged CLI supplies a home
+// that is independent of npm's cache, the package version and the working directory.
+const officeHome = path.resolve(process.env.OFFICE_HOME || path.join(root, '.office-local'));
+const runtimeDir = path.join(officeHome, 'pi');
 const stateDir = path.resolve(process.env.OFFICE_DATA_DIR || path.join(runtimeDir, 'office'));
 const env = {...process.env, OFFICE_PI_LOCAL: '1'};
 const shared = process.argv.includes('--shared');
@@ -72,7 +80,7 @@ if (!shared) {
 }
 // Where `npm run pi:install` (or the workbench's install button) puts the Pi CLI. The Mac app
 // points this at its configured office so an install survives app updates.
-const piRuntimeDir = path.resolve(env.OFFICE_PI_RUNTIME_DIR || path.join(root, '.office-local', 'pi-runtime'));
+const piRuntimeDir = path.resolve(env.OFFICE_PI_RUNTIME_DIR || path.join(officeHome, 'pi-runtime'));
 const piRuntimeBin = path.join(piRuntimeDir, 'node_modules', '.bin', 'pi');
 if (!env.OFFICE_PI_BIN) {
   const bundled = piRuntimeBin;
@@ -92,6 +100,19 @@ let piSettings = envModel || shared ? null : await readPiSettings(piSettingsFile
 const controller = new AbortController();
 const {signal} = controller;
 for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
+
+// A second launch can request a different (or ephemeral) port. Look up the
+// port held by this data directory's lock owner and confirm that process is live.
+const instanceId = randomUUID();
+async function runningOfficeUrl(addressFile) {
+  const deadline = Date.now() + 3000;
+  do {
+    const url = await activeOfficeUrl(addressFile, signal);
+    if (url) return url;
+    await delay(100, undefined, {signal});
+  } while (Date.now() < deadline);
+  throw new Error('这个办公室已有运行中的进程。请查看原终端的地址，或停止原进程后再启动。');
+}
 
 function mcpClient(url) {
   let requestId = 0;
@@ -116,12 +137,14 @@ let office,
   model,
   studio,
   projects,
+  coordinator,
   files,
   stopPi,
   unlock,
   call,
   modelTypes,
   guardTaskUpdates,
+  taskStatuses,
   guardVisualTasks,
   visualsEnabled,
   reportVisualSteps;
@@ -150,7 +173,8 @@ async function runningWork(origin) {
     const {tasks: active = []} = await call('office_list_tasks', {status: 'active'});
     tasks = active.filter(t => t.agentId === 'pi-local' || String(t.agentId).startsWith('agent-')).length;
   }
-  return {running: sessions + tasks, sessions, tasks};
+  const goals = coordinator ? await coordinator.activeCount() : 0;
+  return {running: sessions + tasks + goals, sessions, tasks, ...(goals && {goals})};
 }
 // /api/local/* lets the Mac app ask what is still running and stop this office (and the
 // local model) when it quits. The server already rejects other origins; the custom
@@ -159,6 +183,8 @@ async function desktopControl(request) {
   const url = new URL(request.url);
   if (request.headers.get('x-agent-office-control') !== '1')
     return Response.json({error: '缺少本机控制请求头。'}, {status: 403});
+  if (url.pathname === '/api/local/instance' && request.method === 'GET')
+    return Response.json({id: instanceId}, {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/activity' && request.method === 'GET')
     return Response.json(await runningWork(url.origin), {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/pi' && request.method === 'GET')
@@ -390,6 +416,7 @@ async function startAgent(profile, connection, onStopped = () => {}) {
     model: modelTypes.includes(avatar) ? avatar : modelTypes[0],
     signal: agentSignal,
     guardTaskUpdates,
+    taskStatuses,
     guardVisualTasks,
     visualsEnabled,
     reportVisualSteps,
@@ -440,19 +467,20 @@ async function startAgent(profile, connection, onStopped = () => {}) {
 }
 
 try {
-  await fs.mkdir(runtimeDir, {recursive: true});
-  if (!shared) await fs.mkdir(stateDir, {recursive: true});
+  await fs.mkdir(runtimeDir, {recursive: true, mode: 0o700});
+  if (!shared) await fs.mkdir(stateDir, {recursive: true, mode: 0o700});
   const lockDir = shared ? runtimeDir : stateDir;
   const target = shared ? new URL(env.OFFICE_REMOTE_ORIGIN).origin : await fs.realpath(stateDir);
-  const lockId = createHash('sha256').update(target).digest('hex').slice(0, 24);
-  const runnerDir = path.join(lockDir, '.pi-runner-' + lockId);
+  const runnerDir = officeRunnerDir(lockDir, target);
   await fs.mkdir(runnerDir, {recursive: true});
-  unlock = await lockfile.lock(runnerDir).catch(error => {
+  const addressFile = path.join(runnerDir, 'instance.json');
+  unlock = await lockfile.lock(runnerDir).catch(async error => {
     if (error.code !== 'ELOCKED') throw error;
     // Started twice (for example a second double-click): show the office already running.
-    if (openWhenReady) {
-      openBrowser(`http://127.0.0.1:${Number(env.OFFICE_PORT || 3080)}/`);
-      console.log('Agent Office 已经在运行，已打开工作台。');
+    if (openWhenReady || process.argv.includes('--reuse-running')) {
+      const url = await runningOfficeUrl(addressFile);
+      if (openWhenReady) openBrowser(url);
+      console.log('Agent Office 已经在运行：' + url);
       process.exit(0);
     }
     throw new Error('这个办公室已经在运行。请打开已启动的工作台。');
@@ -528,7 +556,19 @@ try {
         });
       }
     });
+  if (studio) {
+    const callbacks = createCoordinatorRuntime({
+      profiles: () => studio.coordinatorProfiles(),
+      localModel: () => (localAvailable() ? model : null),
+      recordUsage: (id, used) => studio.recordUsage(id, used),
+      projectTest: (sessionId, runId) => projects.testEvidence(sessionId, runId),
+      signal
+    });
+    const engine = await openCoordinator({dir: path.join(stateDir, 'coordinator'), ...callbacks, signal});
+    coordinator = coordinatorService({engine, members: callbacks.members});
+  }
   office = await startOfficeServer({
+    coordinator,
     stateDir,
     env,
     memberFiles: files,
@@ -537,7 +577,13 @@ try {
     studioFetch:
       studio && (req => (call ? studio.fetch(req) : Response.json({error: '办公室正在启动。'}, {status: 503})))
   });
+  await fs.writeFile(addressFile, JSON.stringify({id: instanceId, port: Number(new URL(office.url).port || 80)}), {
+    mode: 0o600
+  });
   console.log('本机工作台 ' + office.url + '/');
+  // An old desktop startup record identifies a legacy binding during migration.
+  // Keep new launches (including temporary directory overrides) out of that discovery.
+  if (!shared) console.log((env.OFFICE_DESKTOP_RUNTIME ? '当前桌面办公室数据 ' : '办公室数据 ') + stateDir);
   if (openWhenReady) openBrowser(office.url + '/');
   const rpc = mcpClient(office.url);
   const {tools} = await rpc('tools/list');
@@ -545,6 +591,7 @@ try {
   modelTypes = schema('office_register_agent')?.model?.enum;
   if (!modelTypes?.length) throw new Error('办公室未提供成员登记工具。');
   guardTaskUpdates = !!schema('office_update_task')?.expected_status;
+  taskStatuses = schema('office_update_task')?.status?.enum ?? ['done', 'paused'];
   guardVisualTasks = !!schema('office_publish_visual')?.require_active_task;
   visualsEnabled = Boolean(schema('office_publish_visual') && schema('office_list_visuals'));
   reportVisualSteps = Boolean(schema('office_report_step'));
@@ -560,6 +607,7 @@ try {
   await studio?.restore({deferLocal: true});
   if (piConfigured()) await bootPi();
   await studio?.restore();
+  coordinator?.start();
   console.log(shared ? '正在使用远程共享办公室。' : '可以在本地工作台创建 Agent。');
   if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
 } catch (error) {
@@ -570,6 +618,7 @@ try {
 } finally {
   controller.abort();
   try {
+    await coordinator?.close();
     await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.()]);
     await model?.close();
   } finally {

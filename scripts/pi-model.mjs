@@ -155,6 +155,7 @@ export async function preparePiModel({env = process.env, runtimeDir, signal = ne
     return {
       env: {...env, PI_CODING_AGENT_DIR: dir, OFFICE_PI_PROVIDER: provider, OFFICE_PI_MODEL: model},
       modelName,
+      coordinatorConnection: {baseUrl, model, modelName, apiKey: key, contextWindow},
       close,
       stopped: server?.stopped
     };

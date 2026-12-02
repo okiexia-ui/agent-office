@@ -13,6 +13,7 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Agent Office">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="stylesheet" href="./member-tasks.css">
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="./office.css">
   <link rel="stylesheet" href="./channel.css">
@@ -270,7 +271,7 @@
     <div class="help-item"><span>01</span><div><h3>逛办公室</h3><p>拖动旋转，滚轮或双指缩放，也可以直接使用底部的旋转、俯仰按钮和缩放滑杆。开启「平移」后拖动画面；「复位」回到全景。点展开可铺满屏幕。画布获得焦点后，方向键调角度，+/− 缩放，0 复位。</p></div></div>
     <div class="help-item"><span>02</span><div><h3>找一位伙伴</h3><p>点场景里的机器人，或右侧名单里的名字，打开它的对话。同一栏里可以看当前任务、派任务、让它休息、换工位。</p></div></div>
     <div class="help-item"><span>03</span><div><h3>一起讨论</h3><p>名单顶部的「公共频道」是所有成员共享的讨论区，可以 @ 伙伴、引用回复、关联任务。</p></div></div>
-    <div class="help-item"><span>04</span><div><h3>看任务走到哪</h3><p>「任务」页按派发、领取、执行、完成四步展示每个任务的位置，点阶段可以筛选。</p></div></div>
+    <div class="help-item"><span>04</span><div><h3>看任务走到哪</h3><p>在「任务」页点选阶段，可以查看待领取、待验收、被阻塞或已结束的任务。</p></div></div>
     <p class="help-note">这是演示空间，没有连接真实 Agent。任务进度和回复都是本地模拟。</p>
     <button class="button primary full" data-close="help-dialog">知道了</button>
   </dialog>
@@ -295,6 +296,7 @@
     <div id="desk-map" class="desk-map" aria-label="16 个工位"></div>
     <div class="desk-selection">
       <strong id="desk-selected">01 号工位</strong><p id="desk-current"></p>
+      <div id="desk-task-summary"></div><button class="button secondary compact" id="desk-assign" type="button" hidden>派任务</button>
       <label class="field-label" for="desk-agent">安排哪位伙伴</label>
       <span class="select-wrap"><select id="desk-agent" class="form-input"></select><svg><use href="#i-down"/></svg></span>
       <div class="dialog-actions"><button class="button secondary" id="desk-recruit">招募到这里</button><button class="button primary" id="desk-save">安排入座</button></div>

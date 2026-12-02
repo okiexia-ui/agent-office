@@ -48,7 +48,7 @@ async function readJson(response, limit) {
   }
 }
 
-async function providerRequest(connection, route, {signal, send, body, timeout, limit = 1024 * 1024}) {
+export async function providerRequest(connection, route, {signal, send, body, timeout, limit = 1024 * 1024}) {
   const url = validateBaseUrl(connection.baseUrl) + route;
   const deadline = AbortSignal.timeout(timeout);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;

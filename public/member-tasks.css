@@ -1,0 +1,27 @@
+.member-task-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 8em;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.member-task-summary dt {
+  color: var(--muted, var(--ink-3));
+  font-weight: 500;
+}
+.member-task-summary dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+#member-task-summary:not(:empty) {
+  padding-inline: 16px;
+}
+.task-briefing-link {
+  color: var(--green, var(--accent-ink));
+  font-size: 12px;
+  text-underline-offset: 3px;
+}

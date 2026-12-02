@@ -84,6 +84,59 @@ test('An idle office reconnects after a failed poll and can dispatch a task', as
   await page.locator('#task-dialog[open]').waitFor();
 });
 
+test('an occupied legacy desk shows the queue and dispatches to its owner', async t => {
+  const {page, origin, env} = await office(t);
+  const agent = {agent_id: 'hermes'};
+  const create = async (request_id, title, priority = 'normal') =>
+    (await callTool('office_create_task', {...agent, request_id, title, priority}, env)).task;
+  const review = await create('review-me', '检查首稿');
+  await callTool('office_claim_task', agent, env);
+  await callTool('office_update_task', {...agent, task_id: review.id, status: 'reviewing'}, env);
+  await create('current', '撰写续稿');
+  await callTool('office_claim_task', agent, env);
+  await create('later', '常规任务');
+  await create('urgent', '紧急任务', 'high');
+  await openLiveOffice(page, origin);
+  await page.locator('#desks-btn').click();
+  await page.locator('#desk-map button').filter({hasText: 'Hermes'}).click();
+  const summary = page.locator('#desk-task-summary');
+  for (const title of ['撰写续稿', '紧急任务', '检查首稿']) await summary.getByText(title).waitFor();
+  await page.locator('#desk-assign').click();
+  assert.equal(await page.locator('#task-agent').inputValue(), 'hermes');
+  await page.locator('#task-title').fill('下一次排队');
+  await Promise.all([stateResponse(page, 'PUT', 200), page.locator('#task-form button[type=submit]').click()]);
+  const state = JSON.parse(env.BUCKET.value);
+  assert.equal(state.tasks.find(t => t.title === '下一次排队').status, 'queued');
+  assert.equal(state.tasks.filter(t => t.status === 'active').length, 1);
+});
+
+test('a managed delivery task opens its briefing from the legacy board', async t => {
+  const {page, origin, env} = await office(t);
+  await callTool('office_register_agent', {agent_id: 'reviewer', name: '审校'}, env);
+  const date = '2026-12-02';
+  const {briefing} = await callTool(
+    'office_update_briefing',
+    {
+      date,
+      action: 'create',
+      agent_id: 'hermes',
+      request_id: 'create-edition',
+      deadline: Date.now() + 60000,
+      roles: {researcher: 'hermes', writer: 'hermes', reviewer: 'reviewer', dispatcher: 'hermes'}
+    },
+    env
+  );
+  await openLiveOffice(page, origin);
+  await page.locator('.view-link[data-view=tasks]').click();
+  const card = page.locator(`[data-task-card="${briefing.taskId}"]`);
+  const link = card.getByRole('link', {name: '查看本期晨报'});
+  await link.waitFor();
+  assert.equal(await card.locator('[data-task-action]').count(), 0);
+  await link.click();
+  await page.getByRole('tab', {name: '晨报', selected: true}).waitFor();
+  await page.locator('#briefing-list details[open][data-date="2026-12-02"]').waitFor();
+});
+
 test('A rejected recruit rolls back while offline and stays out of the next successful save', async t => {
   const {page, origin, env} = await office(t);
   await openLiveOffice(page, origin);

@@ -27,6 +27,7 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - run: npm run test:cli
       - name: Browser tests
         run: npm run test:browser
         env:

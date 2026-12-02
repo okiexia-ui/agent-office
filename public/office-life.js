@@ -1,3 +1,4 @@
+import {memberTaskSummary, memberWork, openTask} from './task-board.js';
 import {DESKS} from './layout.js';
 const $ = selector => document.querySelector(selector);
 const escape = value =>
@@ -16,8 +17,8 @@ export const MOMENTS = {
 };
 
 export class OfficeLife {
-  constructor({getState, getScene, save, canEdit, recruit, toast}) {
-    Object.assign(this, {getState, getScene, save, canEdit, recruit, toast});
+  constructor({getState, getScene, save, canEdit, recruit, assign, toast}) {
+    Object.assign(this, {getState, getScene, save, canEdit, recruit, assign, toast});
     this.selected = DESKS[0].id;
     $('#desks-btn').onclick = () => this.open();
     $('#desk-map').onclick = event => {
@@ -29,6 +30,12 @@ export class OfficeLife {
     };
     $('#desk-agent').onchange = () => this.updateMoveButton();
     $('#desk-save').onclick = () => this.move();
+    $('#desk-assign').onclick = () => {
+      const owner = this.getState().agents.find(a => a.seatId === this.selected);
+      if (!owner || owner.managedDisabled || !this.canEdit()) return;
+      $('#desks-dialog').close();
+      this.assign(owner.id);
+    };
     $('#desk-recruit').onclick = () => {
       const seat = this.selected;
       $('#desks-dialog').close();
@@ -65,7 +72,8 @@ export class OfficeLife {
     if ($('#desks-dialog').open) this.renderPicker(true);
   }
   renderPicker(preserve = false) {
-    const agents = this.getState().agents,
+    const state = this.getState(),
+      agents = state.agents,
       selected = DESKS.find(d => d.id === this.selected),
       owner = agents.find(a => a.seatId === this.selected);
     // Laid out like the room seen from above: window row first, four pods of four.
@@ -80,6 +88,10 @@ export class OfficeLife {
     $('#desk-current').textContent = owner
       ? `当前属于 ${owner.name}，选择其他成员可交换工位。`
       : '这张桌子还空着，安排一位伙伴入座吧。';
+    $('#desk-task-summary').innerHTML = owner ? memberTaskSummary(memberWork(state, owner.id), escape) : '';
+    $('#desk-assign').hidden = !owner || Boolean(owner.managedDisabled);
+    $('#desk-assign').disabled = !this.canEdit();
+    $('#desk-assign').textContent = owner && openTask(state, owner.id) ? '继续派单' : '派任务';
     const previous = $('#desk-agent').value;
     $('#desk-agent').innerHTML =
       '<option value="">选择入座成员</option>' +

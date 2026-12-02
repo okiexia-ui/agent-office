@@ -4,6 +4,7 @@ const {createHash} = require('node:crypto');
 const {spawn, execFile} = require('node:child_process');
 const {promisify, parseEnv} = require('node:util');
 const {homedir} = require('node:os');
+const {pathToFileURL} = require('node:url');
 const path = require('node:path');
 const {setTimeout: delay} = require('node:timers/promises');
 const run = promisify(execFile);
@@ -44,7 +45,7 @@ async function materialize(support) {
   return dest;
 }
 
-async function health(base, identity) {
+async function health(base, identity, cliVersion) {
   let r;
   try {
     r = await fetch(base + '/api/local-mode', {redirect: 'manual', signal: AbortSignal.timeout(1000)});
@@ -54,6 +55,10 @@ async function health(base, identity) {
   const info = await r.json().catch(() => null);
   if (!r.ok || info?.mode !== 'local' || info?.studio !== true || info?.fileTools !== true)
     throw Error('工作台端口已被其他服务占用，请检查 OFFICE_PORT。');
+  if (cliVersion && !info.desktopRuntime) {
+    const r = await fetch(base + '/api/health', {redirect: 'error', signal: AbortSignal.timeout(1000)});
+    if (r.ok && (await r.json()).version === cliVersion) return 'borrowed';
+  }
   if (info.desktopRuntime !== identity)
     throw Error('这个端口已有另一个办公室或版本在运行。请等当前任务完成，停止原办公室服务，再点「重试」。');
   return true;
@@ -61,44 +66,67 @@ async function health(base, identity) {
 
 async function launchOffice({
   project = build.configuredProject,
-  support = path.join(homedir(), 'Library', 'Application Support', 'Agent Office')
+  support = path.join(homedir(), 'Library', 'Application Support', 'Agent Office'),
+  existing
 } = {}) {
-  if (project && !(await exists(project)))
-    throw Error('找不到原来的办公室项目：' + project + '。请恢复该目录，或重新打包选择新的办公室。');
+  const runtime = await materialize(support);
+  const {defaultHome, macLegacyOffices, selectOffice, activeOfficeUrl, officeRunnerDir} = await import(
+    pathToFileURL(path.join(runtime, 'scripts', 'office-location.mjs'))
+  );
   const configRoot = project || support;
   const conf = path.join(configRoot, '.env.local');
   const fileSettings = (await exists(conf)) ? parseEnv(await fs.readFile(conf, 'utf8')) : {};
+  const oldDefault = project ? path.join(project, '.office-local', 'pi', 'office') : path.join(support, 'Office');
+  const configuredDir = path.resolve(configRoot, fileSettings.OFFICE_DATA_DIR || oldDefault);
   const env = {...process.env};
-  for (const [k, v] of Object.entries(fileSettings))
-    if ((k.startsWith('OFFICE_') || k === 'CHROMIUM_EXECUTABLE_PATH') && !(k in env)) env[k] = v;
+  const home = path.resolve(env.OFFICE_HOME || defaultHome());
+  env.OFFICE_DATA_DIR = await selectOffice({
+    home,
+    existing,
+    environment: env.OFFICE_DATA_DIR && path.resolve(configRoot, env.OFFICE_DATA_DIR),
+    legacy: async () => [configuredDir, oldDefault, ...(await macLegacyOffices(support))],
+    choose(offices) {
+      throw Object.assign(new Error('请选择要打开的办公室。'), {offices});
+    }
+  });
+  if (project && !(await exists(project)) && !(await exists(path.join(env.OFFICE_DATA_DIR, 'state.json'))))
+    throw Error('找不到原来的办公室项目：' + project + '。请恢复该目录，或用 CLI 的 --use-existing 选择已有办公室。');
+  const selected = await fs.realpath(env.OFFICE_DATA_DIR).catch(() => path.resolve(env.OFFICE_DATA_DIR));
+  const configured = await fs.realpath(configuredDir).catch(() => configuredDir);
+  const defaultDir = path.join(home, 'pi', 'office');
+  const primary = await fs.realpath(defaultDir).catch(() => defaultDir);
+  // Settings still apply to a fresh install using the shared default. An established
+  // project office keeps its own model paths when the user selects a different one.
+  if (selected === configured || (selected === primary && !(await exists(path.join(configured, 'state.json'))))) {
+    for (const [k, v] of Object.entries(fileSettings))
+      if ((k.startsWith('OFFICE_') || k === 'CHROMIUM_EXECUTABLE_PATH') && !(k in env)) env[k] = v;
+    const legacyPi = path.join(configRoot, '.office-local', 'pi-runtime');
+    if (!env.OFFICE_PI_RUNTIME_DIR && (selected === configured || (await exists(legacyPi)))) {
+      env.OFFICE_PI_RUNTIME_DIR = legacyPi;
+    }
+  }
+  env.OFFICE_HOME = home;
   for (const k of ['AGENT_OFFICE_TOKEN', 'HERMES_SITE_ACCESS_TOKEN', 'OFFICE_REMOTE_ORIGIN']) delete env[k];
-  const port = Number(env.OFFICE_PORT || 3080);
+  const port = Number(env.OFFICE_PORT || fileSettings.OFFICE_PORT || 3080);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('本机 OFFICE_PORT 需要是有效的固定端口。');
   const base = 'http://127.0.0.1:' + port;
   env.OFFICE_PORT = String(port);
-  env.OFFICE_DATA_DIR = env.OFFICE_DATA_DIR
-    ? path.resolve(configRoot, env.OFFICE_DATA_DIR)
-    : project
-      ? path.join(project, '.office-local', 'pi', 'office')
-      : path.join(support, 'Office');
   await fs.mkdir(env.OFFICE_DATA_DIR, {recursive: true, mode: 0o700});
-  const identity = createHash('sha256')
-    .update(build.runtimeSHA256)
-    .update('\0')
-    .update(await fs.realpath(env.OFFICE_DATA_DIR))
-    .digest('hex');
+  const realDir = await fs.realpath(env.OFFICE_DATA_DIR);
+  const identity = createHash('sha256').update(build.runtimeSHA256).update('\0').update(realDir).digest('hex');
   env.OFFICE_DESKTOP_RUNTIME = identity;
+  const addressFile = path.join(officeRunnerDir(realDir, realDir), 'instance.json');
+  const active = await activeOfficeUrl(addressFile);
+  if (active) {
+    const version = JSON.parse(await fs.readFile(path.join(runtime, 'package.json'), 'utf8')).version;
+    const owner = await health(new URL(active).origin, identity, version);
+    if (owner) return owner === 'borrowed' ? {url: active, borrowed: true} : {url: active};
+  }
   if (await health(base, identity)) return {url: base + '/'};
-  await fs.mkdir(support, {recursive: true, mode: 0o700});
-  const runtime = await materialize(support);
   if (env.OFFICE_MODEL_FILE) env.OFFICE_MODEL_FILE = path.resolve(configRoot, env.OFFICE_MODEL_FILE);
   for (const key of ['OFFICE_PI_BIN', 'OFFICE_LLAMA_BIN', 'CHROMIUM_EXECUTABLE_PATH']) {
     if (env[key]?.includes('/')) env[key] = path.resolve(configRoot, env[key]);
   }
-  // Pi installed from the workbench goes next to the configured office, not into the versioned runtime.
-  if (!env.OFFICE_PI_RUNTIME_DIR) env.OFFICE_PI_RUNTIME_DIR = path.join(configRoot, '.office-local', 'pi-runtime');
-  const pi = path.join(configRoot, '.office-local', 'pi-runtime', 'node_modules', '.bin', 'pi');
-  if (!env.OFFICE_PI_BIN && (await exists(pi))) env.OFFICE_PI_BIN = pi;
   env.PATH = [path.dirname(process.execPath), '/opt/homebrew/bin', '/usr/local/bin', env.PATH || '/usr/bin:/bin'].join(
     ':'
   );
@@ -135,10 +163,11 @@ async function launchOffice({
 }
 module.exports = {launchOffice};
 if (require.main === module)
-  launchOffice().then(
-    v => console.log(v.url),
+  launchOffice({existing: process.argv[2]}).then(
+    v => console.log(JSON.stringify(v)),
     e => {
-      console.error(e.message);
+      if (e.offices) console.log(JSON.stringify({offices: e.offices}));
+      else console.error(e.message);
       process.exitCode = 1;
     }
   );

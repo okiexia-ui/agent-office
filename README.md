@@ -10,12 +10,52 @@
 
 ## 快速开始
 
-1. 安装 [Node.js](https://nodejs.org) 22.19 或更新版本（长期支持版即可，Mac 上也可以用 `brew install node`）。
-2. 获取代码：`git clone https://github.com/okiexia-ui/agent-office.git`，或在 GitHub 页面下载压缩包后解压。
-3. 启动：
-   - **Mac**：双击项目里的「启动 Agent Office.command」。第一次会自动安装依赖，之后浏览器会打开工作台。关闭这个终端窗口即可停止；再次双击时，如果已经在运行，会直接打开工作台。
-   - **命令行**：在项目目录运行 `npm ci`，再运行 `npm start`。
-4. 首页默认打开群聊。选中一位成员，点「对话 → 项目任务」，选择已有目录并输入要求。空办公室可以先用「创建 Agent」添加成员。Mac 独立窗口版的构建和使用方法见 [应用说明](docs/APP.md)。
+安装 [Node.js](https://nodejs.org) 22.19 或更新版本。在终端运行以下命令，启动完成后默认浏览器会打开 3D 办公室。
+
+```sh
+npx --yes @okiexia-ui/agent-office@latest
+```
+
+浏览器默认打开 <http://127.0.0.1:3080/>。第一次可在「创建 Agent」中添加成员，再点它的工位聊天或派任务。终端按 Ctrl+C 可停止服务。升级时先停止正在运行的版本，再执行同一条命令。全新安装默认将成员、任务、对话及成果保存在用户目录下的 `.agent-office/pi/office/`，从不同工作目录启动或更换 npm 缓存都会打开同一份数据。
+
+如果手里是下载的 npm 安装包，也可以用它直接启动：
+
+```sh
+npx --yes --offline --package="./okiexia-ui-agent-office-2.14.0.tgz" agent-office
+```
+
+### 继续使用已有办公室
+
+从源码版切换时，先停止旧服务，在原项目目录运行一次：
+
+```sh
+npx --yes @okiexia-ui/agent-office@latest --use-existing "./.office-local/pi/office"
+```
+
+从 2.13 起，CLI 和 Mac App 共用上次选择的办公室。首次发现多份已有数据时，按路径、成员数和最近活动选一次即可。请保留原目录，成员、任务和成果继续原地保存。如果之前自定义过 `OFFICE_DATA_DIR`，请传入实际包含 `state.json` 的目录。
+
+| 选项 | 用途 |
+| --- | --- |
+| `--no-open` | 在终端显示地址，适合手动打开浏览器 |
+| `--port 3090` | 使用指定端口，传 `0` 可自动选择空闲端口 |
+| `--data-dir <路径>` | 仅本次使用指定的办公室数据目录 |
+| `--help`、`--version` | 查看用法或版本 |
+
+### 派单和晨报
+
+点 3D 工位可查看成员正在执行、排队和待验收的任务。点「继续派单」可以再安排工作，成员会先领取高优先级任务，同级按派发顺序领取。
+
+在场景下方点「查看全部 → 晨报」，点「排一期晨报」，选择本期截止时间以及选题、编排、审核和投递成员。每次审核都对应一个稿件版本。投递失败可以单独重新分派，取得渠道回执后才计为送达。[晨报接入与重试](docs/WORKSPACE.md#晨报)
+
+### 用 Coordinator 运行一个目标
+
+在本机工作台点「目标」，用一句话说明交付物并设置本次总 token 预算。Coordinator 会列出任务图，显示每项任务的执行成员、依赖、验收标准、尝试上限和预算。点「批准计划并执行」后，成员按依赖接力。程序先检查产出，另一种模型再做独立验收。全部通过后，你可以查看最终稿，点「验收并交付」并下载 Markdown。
+
+办公室需要至少两种实际可用的模型。自带 Coordinator 使用现有成员的模型连接进行规划、执行和验收。每分钟的恢复扫描和可执行任务的选择均在本机完成。[Coordinator 运行与接口](docs/WORKSPACE.md#coordinator-目标)
+
+### 从源码启动
+
+下载或克隆仓库，在项目目录运行 `npm ci`、`npm start`。Mac 用户也可双击「启动 Agent Office.command」，首次启动时会安装依赖。Mac 独立窗口版的构建和使用方法见[应用说明](docs/APP.md)。
 
 用压缩包时，macOS 可能提示无法验证开发者：右键点启动文件，选「打开」即可。工作台默认地址是 <http://127.0.0.1:3080/>；想先看看效果，可以打开 <http://127.0.0.1:3080/?demo=1>，那里用的全是示例数据。
 
@@ -29,7 +69,8 @@
 
 - 创建成员，或点已有工作室成员的「设置」，在「模型」旁点「＋ 新连接」。选好服务商、模型并保存，可以在同一处测试和复用该连接。各服务的地址见 [支持的模型服务](docs/LOCAL-PI.md#支持的模型服务)。
 - 本机 Pi 的配置见 [本机配置与使用](docs/LOCAL-PI.md)。
-- 已有的 Agent 连接 `http://127.0.0.1:3080/mcp` 即可加入办公室，不需要令牌，因为这个地址只接受本机连接。可用的 17 个工具见 [工作台与 MCP](docs/WORKSPACE.md) 和 [Agent Chat 接入](docs/CHAT.md)。
+- 已有的 Agent 连接 `http://127.0.0.1:3080/mcp` 即可加入办公室，不需要令牌，因为这个地址只接受本机连接。可用的 19 个工具见 [工作台与 MCP](docs/WORKSPACE.md) 和 [Agent Chat 接入](docs/CHAT.md)。
+- 需要从脚本查询任务或成员时，可使用 Paperclip 风格的只读 HTTP 接口。支持的路径、状态映射和调用示例见 [Paperclip 接口对照](docs/PAPERCLIP.md)。
 
 ## 你可以做什么
 
@@ -40,7 +81,7 @@
 
 ## 数据与隐私
 
-- 办公室数据、对话、成员文件和成果默认保存在项目里的 `.office-local/`。模型密钥保存在同一目录的工作室配置里，文件只有当前用户可读，界面只显示「已配置」。
+- CLI 默认把数据保存在用户目录下的 `.agent-office/`。源码启动器默认使用项目里的 `.office-local/`。模型密钥保存在所选办公室的工作室配置里，文件只有当前用户可读，界面只显示「已配置」。
 - 工作台和 MCP 只监听 `127.0.0.1`，同一网络里的其他设备连不进来。
 - API 成员的模型服务会收到当前任务所需的消息。项目工具读到的文件片段、搜索结果等也会随工具调用送到所选模型服务。本机 Pi 在电脑上推理。外部 MCP 成员认领项目时会收到完整目录路径、当前要求和相关会话历史，它自己的客户端需要有权访问该目录。
 - `.office-local/` 已加入 `.gitignore`，不会被提交。
@@ -61,6 +102,8 @@ npm start          # 启动本地版并打开工作台（等同双击启动器�
 | `npm run local` | 启动本地版，不自动打开浏览器 |
 | `npm run dev` | 开发预览：直接使用未打包的源文件，修改后刷新即可 |
 | `npm run test:browser` | 用 Chromium 跑浏览器测试；先执行 `npx playwright-core install --only-shell chromium`，或设置 `CHROMIUM_EXECUTABLE_PATH` 指向已有的 Chrome |
+| `npm run test:cli` | 在隔离目录用实际 npm 安装包验证启动与升级后的数据保留 |
+| `npm pack` | 在当前目录生成可通过 npx 使用的 CLI 安装包 |
 | `npm run pi:install` | 安装本机 Pi 命令行工具（只需一次） |
 | `npm run format` | 按 Prettier 规则格式化代码 |
 | `npm run build` / `npm run preview` | 生成并预览网站版的正式构建（见下文「网站版」） |
@@ -78,7 +121,7 @@ npm start          # 启动本地版并打开工作台（等同双击启动器�
 | `public/index.html` / `public/workspace.js` / `public/agent-studio.js` | 统一办公室、群聊与私聊、成员设置和成果 |
 | `public/office.html` / `public/app.js` | 旧版完整办公室页面（网站版仍在使用；本地版会跳转到首页） |
 | `public/scene.js` / `public/embed.js` | 3D 办公室 |
-| `worker/` | 办公室 API 与 17 个 MCP 工具；本地版和网站版共用 |
+| `worker/` | 办公室 API 与 19 个 MCP 工具；本地版和网站版共用 |
 | `tests/` | 单元、集成与浏览器测试 |
 | `docs/` | 使用与接入说明 |
 

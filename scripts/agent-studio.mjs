@@ -345,6 +345,11 @@ export async function openAgentStudio({
     syncBuiltin({starting = false} = {}) {
       return enqueue(() => publishBuiltin(builtin(), starting));
     },
+    coordinatorProfiles() {
+      return [builtin(), ...data.agents.map(agent => this.projectAgent(agent.id))].filter(
+        agent => agent.enabled && agent.status === 'running'
+      );
+    },
     projectAgent(id) {
       if (id === 'pi-local') return builtin();
       const agent = data.agents.find(a => a.id === id);

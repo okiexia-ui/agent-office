@@ -95,7 +95,7 @@ export async function openProjectSessions({
   const stateDir = await fs.realpath(path.dirname(dir));
   const sessions = new Map();
   const running = new Map();
-  const checks = createProjectChecks();
+  const checks = createProjectChecks({evidenceDir: path.join(dir, 'test-evidence'), officeDir: stateDir});
   let tail = Promise.resolve(),
     closed = false;
   function enqueue(fn) {
@@ -328,7 +328,7 @@ export async function openProjectSessions({
       task = list.tasks.find(t => (turn.taskId ? t.id === turn.taskId : t.requestId === turn.id));
     }
     const taskId = task?.id || turn.taskId;
-    if (stop && task && ['queued', 'active'].includes(task.status)) {
+    if (stop && task && ['queued', 'active', 'reviewing', 'blocked'].includes(task.status)) {
       ({task} = await officeCall('office_update_task', {
         ...owner,
         task_id: task.id,
@@ -338,15 +338,26 @@ export async function openProjectSessions({
     }
     const {steps} = task ? await officeCall('office_get_steps', {...owner, task_id: taskId}) : {steps: []};
     const activity = steps.map(step => ({operation: 'report', path: step.title, status: step.status}));
-    const status = task?.status === 'done' ? 'done' : !task || task.status === 'paused' ? 'stopped' : 'running';
+    const status =
+      !task || task.status === 'paused'
+        ? 'stopped'
+        : ['done', 'failed'].includes(task.status)
+          ? task.status
+          : 'running';
+    const waiting = ['reviewing', 'blocked'].includes(task?.status);
     const updatedTurn = {
       ...turn,
       taskId,
       status,
       dispatchStatus: task?.status || 'removed',
       activity,
-      reply: status === 'done' ? task.result || '外部成员已标记完成。' : '',
-      error: status === 'stopped' ? task?.result || '办公室任务已暂停或移除。外部程序管理自己的执行过程。' : '',
+      reply: status === 'done' ? task.result || '外部成员已标记完成。' : waiting ? task.result || '' : '',
+      error:
+        status === 'failed'
+          ? task.result || '外部成员执行失败。'
+          : status === 'stopped'
+            ? task?.result || '办公室任务已暂停或移除。外部程序管理自己的执行过程。'
+            : '',
       finishedAt: status === 'running' ? null : now()
     };
     if (JSON.stringify(updatedTurn) !== JSON.stringify(turn))
@@ -382,10 +393,12 @@ export async function openProjectSessions({
       ...result,
       progress: {
         step: events.length,
-        ...(events.at(-1) ?? {
-          operation: externalTask(s) ? (turn.dispatchStatus === 'active' ? 'claimed' : 'queued') : 'thinking',
-          path: ''
-        })
+        ...(['reviewing', 'blocked'].includes(turn.dispatchStatus)
+          ? {operation: turn.dispatchStatus, path: ''}
+          : (events.at(-1) ?? {
+              operation: externalTask(s) ? (turn.dispatchStatus === 'active' ? 'claimed' : 'queued') : 'thinking',
+              path: ''
+            }))
       }
     };
   }
@@ -400,6 +413,16 @@ export async function openProjectSessions({
     await job?.promise;
   }
   return {
+    async testEvidence(sessionId, runId) {
+      return enqueue(async () => {
+        const s = sessions.get(sessionId);
+        if (!s || closed) return {passed: false, reason: '本机找不到对应项目会话。'};
+        if (busy(s.projectPath)) return {passed: false, reason: '当前项目有工作正在运行。'};
+        const folder = await projectFolder(s.projectPath, stateDir);
+        if (folder.identity !== s.identity) return {passed: false, reason: '项目文件夹已经更换。'};
+        return checks.evidence(summary(s), runId);
+      });
+    },
     briefForTask(taskId, agentId) {
       const session = [...sessions.values()].find(
         s => s.agentId === agentId && externalTask(s) && 'task_' + s.turns.at(-1).id === taskId

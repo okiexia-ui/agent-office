@@ -1,11 +1,22 @@
-import {MODELS, initialState, validState} from './data.js';
+import {MODELS, TASK_STAGES, taskFinished, initialState, validState} from './data.js';
 import {resultsForMessage, highlightedMessage} from './collaboration-view.js';
 import {mentionedAgents} from './channel.js';
 import {escapeHTML as esc, VISUAL_KINDS, visualBody, isolatedDocument, visualDownload} from './visual-renderer.js';
+import {createBriefingPanel} from './briefings.js';
+import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
 import {readPiSetup, savePiSetup} from './pi-model-setup.js';
-import {addTask, changeTask, openTask, taskCards, taskFilters} from './task-board.js';
+import {
+  addTask,
+  assigneeOptions,
+  changeTask,
+  memberTaskSummary,
+  memberWork,
+  openTask,
+  taskCards,
+  taskFilters
+} from './task-board.js';
 const $ = selector => document.querySelector(selector);
 const demo = new URLSearchParams(location.search).get('demo') === '1';
 const localConfig = demo ? null : await readLocalConfig();
@@ -41,6 +52,7 @@ const frame = $('#office-frame');
 const initialLink = new URL(location.href);
 let profiles = [],
   projectRuns = [],
+  coordinatorRuns = [],
   projectRead = false,
   refreshAgain = false;
 const people = () => [...state.agents, ...profiles.filter(p => !state.agents.some(a => a.id === p.id))];
@@ -93,6 +105,8 @@ const operationNames = {
   thinking: '分析任务',
   queued: '等待领取',
   claimed: '已领取',
+  reviewing: TASK_STAGES.reviewing,
+  blocked: TASK_STAGES.blocked,
   report: '汇报进度',
   list: '查看目录',
   read: '读取文件',
@@ -102,6 +116,8 @@ const operationNames = {
   test: '运行测试'
 };
 function activityFor(a) {
+  const coordinated = coordinatorRuns.find(r => r.agentId === a.id);
+  if (coordinated) return {title: coordinated.title, step: coordinated.step, detail: coordinated.detail};
   const run = projectRuns.find(r => r.agentId === a.id);
   if (run) {
     const p = run.progress || {};
@@ -111,7 +127,7 @@ function activityFor(a) {
       title: project,
       step: p.step || 0,
       detail: p.operation === 'report' && p.path ? p.path : operationNames[p.operation] || '处理任务',
-      waiting: p.operation === 'queued'
+      waiting: ['queued', 'reviewing', 'blocked'].includes(p.operation)
     };
   }
   const task = state.tasks.find(t => t.agentId === a.id && t.status === 'active');
@@ -120,17 +136,22 @@ function activityFor(a) {
   return {title: task.title, step: activity.length, detail: activity.at(-1)?.title || '执行中'};
 }
 async function loadProjectRuns() {
-  if (!localConfig?.workbench || document.hidden) return;
+  if ((!localConfig?.workbench && !coordinatorPanel) || document.hidden) return;
   if (projectRead) {
     refreshAgain = true;
     return;
   }
   projectRead = true;
   try {
-    const data = await api('/api/studio/projects');
-    projectRuns = data.sessions.filter(s => s.progress || s.status === 'running');
-  } catch {
-    projectRuns = [];
+    const [projects, coordinator] = await Promise.allSettled([
+      localConfig.workbench ? api('/api/studio/projects') : null,
+      coordinatorPanel ? api('/api/coordinator/activity') : null
+    ]);
+    projectRuns =
+      projects.status === 'fulfilled'
+        ? (projects.value?.sessions || []).filter(s => s.progress || s.status === 'running')
+        : [];
+    coordinatorRuns = coordinator.status === 'fulfilled' ? coordinator.value?.activities || [] : [];
   } finally {
     projectRead = false;
     sendOfficeState();
@@ -157,7 +178,7 @@ function status(a) {
   if (a.profileOnly) return a.status === 'error' ? '需要配置' : '尚未连接';
   if (demo) return '演示伙伴';
   const activity = activityFor(a);
-  if (activity) return activity.waiting ? '等待领取' : '工作中';
+  if (activity) return activity.waiting ? activity.detail : '工作中';
   return isOnline(a) ? statusLabels[a.status] : '等待连接';
 }
 const avatar = a => {
@@ -709,14 +730,18 @@ function render() {
   renderVisuals();
 }
 function renderTasks() {
-  const open = state.tasks.filter(t => t.status !== 'done').length;
+  const open = state.tasks.filter(t => !taskFinished(t)).length;
   $('#task-tab-count').textContent = open || '';
   $('#task-chip-count').textContent = open || '';
   setHTML($('#task-filters'), taskFilters(state, taskFilter));
   setHTML($('#task-list'), taskCards(state, {filter: taskFilter, avatar, esc}));
   $('#new-task').disabled = savingTasks;
   const member = state.agents.find(a => a.id === current);
-  $('#assign-task').textContent = member && openTask(state, member.id) ? '查看任务' : '派任务';
+  const hasWork = member && openTask(state, member.id);
+  $('#assign-task').textContent = hasWork ? '继续派单' : '派任务';
+  $('#assign-task').disabled = savingTasks || Boolean(member?.managedDisabled);
+  $('#member-view-tasks').hidden = !hasWork;
+  setHTML($('#member-task-summary'), member ? memberTaskSummary(memberWork(state, member.id), esc) : '');
 }
 // Tasks are saved with the whole office state; the revision guards against a concurrent change.
 async function saveTasks(next, done) {
@@ -758,18 +783,11 @@ async function saveTasks(next, done) {
 function openTaskDialog(agentId) {
   const members = state.agents;
   if (!members.length) return toast(studioMode() ? '先创建一位成员，再给它派任务。' : '成员连接办公室后才能派任务。');
-  const free = members.filter(a => !a.managedDisabled && !openTask(state, a.id));
-  if (!free.length) return toast('每位成员都有未完成的任务，先完成或暂停其中一项。');
+  const available = members.filter(a => !a.managedDisabled);
+  if (!available.length) return toast('请先在成员设置中启用一位成员。');
   $('#task-form').reset();
-  $('#task-agent').replaceChildren(
-    ...members.map(a => {
-      const busy = a.managedDisabled ? '已停用' : openTask(state, a.id) ? '已有任务' : a.role;
-      const option = new Option(a.name + (busy ? ' · ' + busy : ''), a.id);
-      option.disabled = a.managedDisabled || Boolean(openTask(state, a.id));
-      return option;
-    })
-  );
-  $('#task-agent').value = free.some(a => a.id === agentId) ? agentId : free[0].id;
+  $('#task-agent').replaceChildren(...assigneeOptions(state));
+  $('#task-agent').value = available.some(a => a.id === agentId) ? agentId : available[0].id;
   $('#task-dialog').showModal();
   $('#task-title').focus();
 }
@@ -812,6 +830,7 @@ async function poll() {
   }
   polling = true;
   const scope = current;
+  if (selectedTab === 'coordinator') void coordinatorPanel.refresh();
   try {
     const response = await fetch('/api/sync?scope=' + encodeURIComponent(scope), {
       cache: 'no-store',
@@ -831,6 +850,7 @@ async function poll() {
       if (!data.conversation.missing) applyConversation(data.conversation);
     }
     fileScope = response.headers.get('X-Office-Member-Files') === '1' ? scope : null;
+    if (selectedTab === 'briefings') void briefingPanel.refresh(false, state.revision);
     // Presence ages even when nothing changed (an Agent goes quiet), so refresh the scene.
     sendOfficeState();
     hasConnected = true;
@@ -944,13 +964,39 @@ async function deliver(message, scope) {
     render();
   }
 }
+const officeTabs = ['results', 'tasks', 'steps', 'briefings'];
+const coordinatorPanel = localMode === 'local' && localConfig.coordinator === true ? createCoordinatorPanel(api) : null;
+if (coordinatorPanel) {
+  officeTabs.push('coordinator');
+  $('#tab-coordinator').hidden = false;
+  $('#open-coordinator').hidden = false;
+  $('#open-coordinator').onclick = () => {
+    toggleVisual(true);
+    void selectTab('coordinator');
+    $('#tab-coordinator').focus();
+  };
+}
+const briefingPanel = createBriefingPanel({api, agents: () => state.agents, demo});
 function selectTab(tab) {
   selectedTab = tab;
-  for (const key of ['results', 'tasks', 'steps']) {
+  for (const key of officeTabs) {
     const on = key === tab;
     $('#tab-' + key).setAttribute('aria-selected', String(on));
     $('#tab-' + key).tabIndex = on ? 0 : -1;
     $('#panel-' + key).hidden = !on;
+  }
+  if (tab === 'briefings') return briefingPanel.refresh();
+  if (tab === 'coordinator') return coordinatorPanel.refresh();
+}
+async function showBriefing(date) {
+  toggleVisual(true);
+  await selectTab('briefings');
+  if (selectedTab !== 'briefings') return;
+  const record = $('#briefing-list').querySelector('details[data-date="' + CSS.escape(date) + '"]');
+  if (record) {
+    record.open = true;
+    record.closest('article').scrollIntoView({block: 'nearest'});
+    record.querySelector('summary').focus({preventScroll: true});
   }
 }
 async function copyText(text, message) {
@@ -1359,7 +1405,7 @@ $('.visual-tabs').onclick = e => {
 $('.visual-tabs').onkeydown = e => {
   if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
   e.preventDefault();
-  const tabs = ['results', 'tasks', 'steps'],
+  const tabs = officeTabs,
     i = tabs.indexOf(selectedTab),
     n = tabs.length,
     next = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : (i + (e.key === 'ArrowLeft' ? n - 1 : 1)) % n;
@@ -1367,6 +1413,12 @@ $('.visual-tabs').onkeydown = e => {
   $('#tab-' + tabs[next]).focus();
 };
 $('#panel-tasks').onclick = e => {
+  const briefing = e.target.closest('[data-briefing-date]');
+  if (briefing && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
+    e.preventDefault();
+    void showBriefing(briefing.dataset.briefingDate);
+    return;
+  }
   const filter = e.target.closest('[data-task-filter]');
   if (filter) {
     taskFilter = filter.dataset.taskFilter;
@@ -1394,7 +1446,8 @@ function showTasks() {
   renderTasks();
 }
 $('#open-tasks').onclick = showTasks;
-$('#assign-task').onclick = () => (openTask(state, current) ? showTasks() : openTaskDialog(current));
+$('#assign-task').onclick = () => openTaskDialog(current);
+$('#member-view-tasks').onclick = showTasks;
 $('#task-dialog-close').onclick = () => $('#task-dialog').close();
 $('#task-form').onsubmit = async e => {
   e.preventDefault();
@@ -1556,7 +1609,8 @@ async function enterOffice() {
     if (currentAgent() && !query.has('create')) panel.settings();
     else openStudio();
   } else if (query.get('panel') === 'settings') panel.settings();
-  if (query.has('tasks')) showTasks();
+  if (query.has('briefing')) await showBriefing(query.get('briefing'));
+  else if (query.has('tasks')) showTasks();
   else if (query.get('panel') === 'files') panel.files();
   if (query.get('connect') === '1') $('#connect-dialog').showModal();
   const url = new URL(location.href);

@@ -22,7 +22,7 @@ test('MCP discovery, legacy handshake and tool annotations', async () => {
   const i = await (await w.fetch(rpc('initialize', {protocolVersion: '2025-06-18'}), e)).json();
   assert.equal(i.result.protocolVersion, '2025-06-18');
   const list = await (await w.fetch(rpc('tools/list'), e)).json();
-  assert.equal(list.result.tools.length, 17);
+  assert.equal(list.result.tools.length, 19);
   assert.equal(TOOLS.find(t => t.name === 'office_get_state').annotations.readOnlyHint, true);
   assert.equal(TOOLS.find(t => t.name === 'office_register_agent').annotations.readOnlyHint, false);
   const head = await w.fetch(new Request(origin + '/mcp', {method: 'HEAD'}), e);
@@ -96,6 +96,102 @@ test('Priority claim, one active task and assignee enforcement', async () => {
     callTool('office_update_task', {agent_id: 'hermes', task_id: high.task.id, progress: 101}, e),
     /between 0 and 100/
   );
+});
+test('Review, block, resume and report an unsuccessful terminal outcome', async () => {
+  const e = env();
+  const {task} = await create(e);
+  const args = {agent_id: 'hermes', task_id: task.id};
+  const update = fields => callTool('office_update_task', {...args, ...fields}, e);
+  await callTool('office_claim_task', args, e);
+  await update({status: 'reviewing', progress: 90, result: 'Draft delivered'});
+  assert.equal((await callTool('office_list_tasks', {status: 'reviewing'}, e)).tasks[0].id, task.id);
+  await update({status: 'blocked', expected_status: 'reviewing', result: 'Waiting for access'});
+  assert.equal((await callTool('office_claim_task', {agent_id: 'hermes'}, e)).task, null);
+  assert.equal((await callTool('office_claim_task', args, e)).task.status, 'active');
+  const failed = await update({status: 'failed', expected_status: 'active', result: 'Access denied'});
+  assert.equal(failed.task.progress, 90);
+  assert.ok(failed.task.failedAt);
+  assert.equal(failed.task.completedAt, undefined);
+  assert.deepEqual((await update({status: 'failed', expected_status: 'active'})).task, failed.task);
+  await assert.rejects(update({status: 'done'}), /cannot be reopened/);
+  assert.equal((await callTool('office_list_tasks', {status: 'failed'}, e)).tasks.length, 1);
+  assert.equal((await callTool('office_get_state', {}, e)).agents[0].completed, 0);
+});
+test('Legacy failed cron results correct reads, counters and subsequent writes exactly once', async () => {
+  const e = env();
+  const state = seedState();
+  state.agents[0].completed = 348;
+  state.tasks = [
+    '06:31 失败：RuntimeError: HTTP 403: An active OpenCode Go subscription is required',
+    '07:01 失败：未知错误',
+    '已交付；重试前曾失败：HTTP 403'
+  ].map((result, i) => ({
+    id: 'cron_' + i,
+    agentId: 'hermes',
+    title: '定时任务',
+    status: 'done',
+    priority: 'normal',
+    progress: 100,
+    result,
+    created: 10,
+    completedAt: 100
+  }));
+  e.BUCKET.value = JSON.stringify(state);
+  const w = createWorker();
+  const fresh = await w.fetch(req('/api/state', null, {'If-None-Match': `"${e.BUCKET.etag}.state"`}), e);
+  assert.equal(fresh.status, 200, 'the pre-upgrade view tag cannot suppress corrected results');
+  const old = await fresh.json();
+  assert.deepEqual(
+    old.tasks.map(t => t.status),
+    ['failed', 'failed', 'done']
+  );
+  assert.equal(old.tasks[0].failedAt, 100);
+  assert.equal(old.tasks[0].completedAt, undefined);
+  assert.equal(old.agents[0].completed, 346);
+  assert.equal(e.BUCKET.calls.put, 0);
+  assert.equal((await callTool('office_list_tasks', {status: 'failed'}, e)).tasks.length, 2);
+  const {task} = await create(e);
+  const args = {agent_id: 'hermes', task_id: task.id, status: 'done', result: '07:01 失败：未知错误'};
+  const [a, b] = await Promise.all([callTool('office_update_task', args, e), callTool('office_update_task', args, e)]);
+  assert.equal(a.task.status, 'failed');
+  assert.equal(b.task.failedAt, a.task.failedAt);
+  const stored = JSON.parse(e.BUCKET.value);
+  assert.deepEqual(
+    stored.tasks.map(t => t.status),
+    ['failed', 'failed', 'done', 'failed']
+  );
+  assert.equal(stored.agents[0].completed, 346);
+  assert.equal((await callTool('office_get_state', {}, e)).agents[0].completed, 346);
+});
+test('REST state writes distinguish accepted, reviewing and failed tasks and guard terminal states', async () => {
+  const e = env(),
+    w = createWorker();
+  await create(e, 'success');
+  await create(e, 'failure');
+  const read = async () => (await w.fetch(req('/api/state'), e)).json();
+  const write = body =>
+    w.fetch(
+      new Request(origin + '/api/state', {
+        method: 'PUT',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body)
+      }),
+      e
+    );
+  let state = await read();
+  state.tasks[0].status = 'reviewing';
+  Object.assign(state.tasks[1], {status: 'done', result: '06:31 失败：未交付'});
+  assert.equal((await write(state)).status, 200);
+  state = await read();
+  assert.equal(state.agents[0].completed, 0);
+  assert.equal(state.tasks[1].status, 'failed');
+  assert.ok(state.tasks[1].failedAt);
+  state.tasks[0].status = 'done';
+  const accepted = await (await write(state)).json();
+  assert.equal(accepted.agents[0].completed, 1);
+  assert.ok(accepted.tasks[0].completedAt);
+  accepted.tasks[1].status = 'active';
+  assert.equal((await write(accepted)).status, 409);
 });
 test('Concurrent updates use compare-and-swap and preserve both agents', async () => {
   const e = env();
@@ -186,7 +282,7 @@ test('Hermes service endpoint supports MCP and credential download requires brow
   const w = createWorker(),
     e = {...env(), HERMES_SITE_ACCESS_TOKEN: 'fixture-secret-not-real'};
   const response = await w.fetch(req('/api/hermes/mcp', {jsonrpc: '2.0', id: 1, method: 'tools/list'}), e);
-  assert.equal((await response.json()).result.tools.length, 17);
+  assert.equal((await response.json()).result.tools.length, 19);
   const denied = await w.fetch(req('/api/hermes/credentials'), e);
   assert.equal(denied.status, 403);
   const allowed = await w.fetch(

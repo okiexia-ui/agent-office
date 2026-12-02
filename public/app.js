@@ -1,4 +1,16 @@
-import {MODELS, STATUS, initialState, validState} from './data.js';
+import {
+  addTask,
+  assigneeOptions,
+  boardOrder,
+  briefingLink,
+  changeTask,
+  memberTaskSummary,
+  memberWork,
+  openTask as assignedTask,
+  taskActions,
+  taskResult
+} from './task-board.js';
+import {MODELS, STATUS, TASK_STAGES, taskFinished, initialState, validState} from './data.js';
 import {onLoopback as LOCAL, readLocalConfig} from './local-mode.js';
 import {DESKS, assignSeats} from './layout.js';
 import {AgentChat} from './chat.js';
@@ -20,7 +32,6 @@ const localMode = localConfig?.mode;
 const MCP_URL = LOCAL ? window.location.origin + '/mcp' : window.location.origin + '/api/hermes/mcp';
 const AWAY_AFTER = 300000;
 const SMALL = matchMedia('(max-width: 860px)');
-const STAGES = {queued: '待领取', active: '执行中', paused: '已暂停', done: '已完成'};
 const KINDS = {...STATUS, pending: '待连接', offline: '离线', disabled: '已停用'};
 const enableHint = '在成员的「设置」中启用后可继续处理任务和留言。';
 const FILTERS = [
@@ -109,10 +120,12 @@ function toast(message) {
   toastTimer = setTimeout(() => $('#toast').classList.remove('show'), 3400);
 }
 function taskFor(id) {
-  return (
-    state.tasks.find(t => t.agentId === id && t.status === 'active') ||
-    state.tasks.find(t => t.agentId === id && t.status !== 'done')
-  );
+  return assignedTask(state, id);
+}
+function resumeCandidate(id) {
+  const task = taskFor(id);
+  if (task && !task.briefingDate && task.status !== 'reviewing') return task;
+  return state.tasks.find(t => t.agentId === id && t.status === 'paused' && !t.briefingDate);
 }
 function activeTaskFor(id) {
   return state.tasks.find(t => t.agentId === id && t.status === 'active');
@@ -275,13 +288,13 @@ function chips(current, attribute) {
     return `<button class="chip" data-${attribute}="${key}" aria-pressed="${key === current}">${label}<b>${count}</b></button>`;
   }).join('');
 }
-// The chain every task walks: dispatched → claimed → running → done.
 function chain(t, labels = true) {
   const status = t.status,
     percent = Math.round(t.progress),
     claimed = status !== 'queued',
     done = status === 'done';
-  const summary = `派发于 ${relativeTime(t.created)}，${STAGES[status]}${claimed && !done ? ` ${percent}%` : ''}`;
+  if (['reviewing', 'blocked', 'failed'].includes(status)) return '';
+  const summary = `派发于 ${relativeTime(t.created)}，${TASK_STAGES[status]}${claimed && !done ? ` ${percent}%` : ''}`;
   const names = labels
     ? `<span>派发</span><span class="${claimed ? '' : 'on'}">${claimed ? '领取' : '待领取'}</span><span class="${claimed && !done ? 'on' : ''}">${status === 'paused' ? `暂停 ${percent}%` : status === 'active' ? `执行 ${percent}%` : '执行'}</span><span class="${done ? 'on' : ''}">完成</span>`
     : '';
@@ -332,13 +345,13 @@ function renderChrome() {
   setHTML($('#theme-btn'), icon(state.night ? 'moon' : 'sun'));
   $('#theme-btn').setAttribute('aria-label', state.night ? '切换到白天模式' : '切换到夜晚模式');
   $('meta[name="theme-color"]').content = state.night ? '#141714' : '#f0eee7';
-  $('#nav-task-count').textContent = state.tasks.filter(t => t.status !== 'done').length || '';
+  $('#nav-task-count').textContent = state.tasks.filter(t => !taskFinished(t)).length || '';
   $('#nav-member-count').textContent = state.agents.length || '';
 }
 function rosterRow(a, index) {
   const t = taskFor(a.id),
     inbox = state.chatPending?.[a.id] || 0;
-  const detail = t ? `<em>${STAGES[t.status]}</em> · ${esc(t.title)}` : esc(a.role);
+  const detail = t ? `<em>${TASK_STAGES[t.status]}</em> · ${esc(t.title)}` : esc(a.role);
   const bar =
     t && t.status !== 'queued'
       ? `<span class="mini-progress ${t.status === 'paused' ? 'paused' : ''}" style="--p:${Math.round(t.progress)}"><i></i></span>`
@@ -391,7 +404,7 @@ function memberCard(a, index) {
       ? `<span class="mini-progress ${t.status === 'paused' ? 'paused' : ''}" style="--p:${Math.round(t.progress)}"><i></i></span>`
       : '';
   const taskLine = t
-    ? `<em>${STAGES[t.status]}</em> · ${esc(t.title)}`
+    ? `<em>${TASK_STAGES[t.status]}</em> · ${esc(t.title)}`
     : a.managedDisabled
       ? enableHint
       : '<em>空闲，等待下一个任务</em>';
@@ -415,16 +428,24 @@ function renderMembers() {
 function taskCard(t, index) {
   const a = state.agents.find(agent => agent.id === t.agentId);
   const when =
-    t.status === 'done' && t.completedAt
-      ? `完成于 ${relativeTime(t.completedAt)}`
-      : `派发于 ${relativeTime(t.created)}`;
-  const actions =
-    t.status === 'done'
+    t.status === 'failed' && t.failedAt
+      ? `失败于 ${relativeTime(t.failedAt)}`
+      : t.status === 'done' && t.completedAt
+        ? `完成于 ${relativeTime(t.completedAt)}`
+        : `派发于 ${relativeTime(t.created)}`;
+  const actions = t.briefingDate
+    ? briefingLink(t, esc)
+    : taskFinished(t)
       ? ''
       : a?.managedDisabled
         ? '<span class="task-disabled-note">成员已停用。请先在成员的「设置」中启用。</span>'
-        : `<button class="button ghost compact" data-task-action="${t.status === 'paused' ? 'resume' : 'pause'}" data-task-id="${esc(t.id)}">${t.status === 'paused' ? '继续' : '暂停'}</button><button class="button secondary compact" data-task-action="complete" data-task-id="${esc(t.id)}">${icon('check')}标记完成</button>`;
-  return `<article class="task-card is-${t.status}" data-task-card="${esc(t.id)}" style="--i:${index}"><div class="task-card-top"><span class="task-stage">${STAGES[t.status]}</span>${t.priority === 'high' ? '<span class="task-priority">优先</span>' : ''}<time>${when}</time></div><h3>${esc(t.title)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ''}${chain(t)}${t.result ? `<blockquote class="task-result"><strong>结果</strong>${esc(t.result)}</blockquote>` : ''}<div class="task-card-bottom">${a ? `<button class="task-assignee" data-chat="${esc(a.id)}" aria-label="打开 ${esc(a.name)} 的对话">${avatar(a)}<span>${esc(a.name)}</span></button>` : '<span class="task-assignee">未分配</span>'}${actions}</div></article>`;
+        : taskActions(t.status, Boolean(activeTaskFor(t.agentId)))
+            .map(
+              ([action, label]) =>
+                `<button class="button ${action === 'complete' ? 'secondary' : 'ghost'} compact" data-task-action="${action}" data-task-id="${esc(t.id)}">${action === 'complete' ? icon('check') : ''}${label}</button>`
+            )
+            .join('');
+  return `<article class="task-card is-${t.status}" data-task-card="${esc(t.id)}" style="--i:${index}"><div class="task-card-top"><span class="task-stage">${TASK_STAGES[t.status]}</span>${t.priority === 'high' ? '<span class="task-priority">优先</span>' : ''}<time>${when}</time></div><h3>${esc(t.title)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ''}${chain(t)}${taskResult(t, esc)}<div class="task-card-bottom">${a ? `<button class="task-assignee" data-chat="${esc(a.id)}" aria-label="打开 ${esc(a.name)} 的对话">${avatar(a)}<span>${esc(a.name)}</span></button>` : '<span class="task-assignee">未分配</span>'}${actions}</div></article>`;
 }
 function renderTasks() {
   const count = status => state.tasks.filter(t => t.status === status).length;
@@ -437,13 +458,14 @@ function renderTasks() {
       '<i class="pipe-arrow"></i>' +
       stage('active', '执行中') +
       '<i class="pipe-arrow"></i>' +
-      stage('done', '已完成') +
+      stage('reviewing', TASK_STAGES.reviewing) +
+      '<i class="pipe-arrow"></i>' +
+      stage('done', TASK_STAGES.done) +
+      stage('failed', TASK_STAGES.failed, 'aside') +
+      stage('blocked', TASK_STAGES.blocked, 'aside') +
       stage('paused', '已暂停', 'aside')
   );
-  const order = {active: 0, queued: 1, paused: 2, done: 3};
-  const tasks = state.tasks
-    .filter(t => taskFilter === 'all' || t.status === taskFilter)
-    .sort((a, b) => order[a.status] - order[b.status] || b.created - a.created);
+  const tasks = state.tasks.filter(t => taskFilter === 'all' || t.status === taskFilter).sort(boardOrder);
   setHTML(
     $('#task-board'),
     tasks.length
@@ -466,14 +488,31 @@ function renderAgentCard(a) {
     $('#chat-connect').hidden = true;
     $('#chat-pending').textContent = '留言已保存，等待重新启用该成员。';
   }
-  const restLabel = a.managedDisabled ? '' : a.status === 'resting' ? (t ? '继续任务' : '') : '让 TA 休息';
-  const taskHeading = t ? STAGES[t.status] : a.managedDisabled ? '已停用' : '空闲';
+  const work = memberWork(state, a.id);
+  const resumable = resumeCandidate(a.id);
+  const restLabel =
+    a.managedDisabled || work.active?.briefingDate
+      ? ''
+      : a.status === 'resting'
+        ? resumable
+          ? '继续任务'
+          : ''
+        : '让 TA 休息';
+  const taskHeading = t ? TASK_STAGES[t.status] : a.managedDisabled ? '已停用' : '空闲';
   const taskTitle = t ? esc(t.title) : a.managedDisabled ? enableHint : '现在没有任务，可以派一件事给 TA。';
-  const assignAction =
-    t || !a.managedDisabled
-      ? `<button class="button primary compact" id="detail-assign">${icon(t ? 'task' : 'plus')}${t ? '查看任务' : '派任务'}</button>`
+  const assignAction = a.managedDisabled
+    ? ''
+    : `<button class="button primary compact" id="detail-assign">${icon('plus')}${t ? '继续派单' : '派任务'}</button>`;
+  const viewAction = t?.briefingDate
+    ? briefingLink(t, esc)
+    : t
+      ? `<button class="button secondary compact" id="detail-view">${icon('task')}查看任务</button>`
       : '';
-  const html = `<div class="agent-task ${t ? '' : 'idle'}"><div class="agent-task-head"><span>${taskHeading}</span>${t && t.status !== 'queued' ? `<span class="num">${Math.round(t.progress)}%</span>` : ''}</div><p class="agent-task-title">${taskTitle}</p>${t ? chain(t, false) : ''}</div>${notes ? `<p class="agent-inbox">${notes}</p>` : ''}<div class="agent-actions">${assignAction}${restLabel ? `<button class="button secondary compact" id="detail-rest">${icon(a.status === 'resting' ? 'bolt' : 'coffee')}${restLabel}</button>` : ''}</div><details class="agent-more"><summary>档案</summary><dl class="agent-facts"><dt>模型</dt><dd>${esc(a.model)}</dd><dt>专长</dt><dd class="skill-chips">${MODELS[a.model].skills.map(skill => `<span class="skill-chip">${skill}</span>`).join('')}</dd><dt>工位</dt><dd>${seat ? seat.id.slice(-2) + ' 号' : '未入座'} <button class="link-button" id="detail-seat">换座</button></dd><dt>已完成</dt><dd>${a.completed || 0} 项任务</dd><dt>Agent ID</dt><dd><code>${esc(a.id)}</code></dd></dl></details>`;
+  const summary = memberTaskSummary(work, esc);
+  const taskInfo =
+    summary ||
+    `<div class="agent-task ${t ? '' : 'idle'}"><div class="agent-task-head">${taskHeading}</div><p class="agent-task-title">${taskTitle}</p></div>`;
+  const html = `${taskInfo}${t && t.status !== 'queued' ? chain(t, false) : ''}${notes ? `<p class="agent-inbox">${notes}</p>` : ''}<div class="agent-actions">${assignAction}${viewAction}${restLabel ? `<button class="button secondary compact" id="detail-rest">${icon(a.status === 'resting' ? 'bolt' : 'coffee')}${restLabel}</button>` : ''}</div><details class="agent-more"><summary>档案</summary><dl class="agent-facts"><dt>模型</dt><dd>${esc(a.model)}</dd><dt>专长</dt><dd class="skill-chips">${MODELS[a.model].skills.map(skill => `<span class="skill-chip">${skill}</span>`).join('')}</dd><dt>工位</dt><dd>${seat ? seat.id.slice(-2) + ' 号' : '未入座'} <button class="link-button" id="detail-seat">换座</button></dd><dt>已完成</dt><dd>${a.completed || 0} 项任务</dd><dt>Agent ID</dt><dd><code>${esc(a.id)}</code></dd></dl></details>`;
   const keepOpen = card.dataset.agent === a.id && card.querySelector('details')?.open;
   if (setHTML(card, html) && keepOpen) card.querySelector('details').open = true;
   card.dataset.agent = a.id;
@@ -628,34 +667,30 @@ function openTask(agentId) {
     toast('办公室已达到 200 项任务上限');
     return;
   }
-  const available = state.agents.filter(a => !a.managedDisabled && !taskFor(a.id));
-  if (!available.length) {
-    toast(
-      state.agents.some(a => a.managedDisabled)
-        ? '没有可接单的成员。可以在成员的「设置」中启用成员，或完成现有任务。'
-        : '伙伴们都有待办任务，可以先完成任务或招募新成员'
-    );
-    return;
-  }
+  const available = state.agents.filter(a => !a.managedDisabled);
+  if (!available.length) return toast('请先添加或启用一位成员。');
   $('#task-form').reset();
-  $('#task-agent').innerHTML = state.agents
-    .map(
-      a =>
-        `<option value="${esc(a.id)}" ${a.managedDisabled || taskFor(a.id) ? 'disabled' : ''}>${esc(a.name)} · ${a.managedDisabled ? '已停用' : taskFor(a.id) ? '已有任务' : esc(a.role)}</option>`
-    )
-    .join('');
+  $('#task-agent').replaceChildren(...assigneeOptions(state));
   $('#task-agent').value = available.some(a => a.id === agentId) ? agentId : available[0].id;
   openDialog('task-dialog');
 }
 function completeTask(t) {
-  t.status = 'done';
-  t.progress = 100;
-  const a = state.agents.find(agent => agent.id === t.agentId);
-  if (a) {
-    a.status = 'resting';
-    a.completed = (a.completed || 0) + 1;
-    activity(a.name, `完成了「${t.title}」`);
-  }
+  const next = changeTask(state, t.id, 'complete');
+  if (next) state = next;
+}
+
+// A demo has no connected worker to claim the next queued task.
+function claimDemoTask(agentId) {
+  const work = memberWork(state, agentId);
+  if (
+    work.active ||
+    !work.queued.length ||
+    work.queued[0].briefingDate ||
+    state.agents.find(a => a.id === agentId)?.managedDisabled
+  )
+    return false;
+  state = changeTask(state, work.queued[0].id, 'resume');
+  return true;
 }
 
 // ---- Events ---------------------------------------------------------------
@@ -711,30 +746,16 @@ document.addEventListener('click', event => {
   const action = target.closest('[data-task-action]');
   if (action) {
     const t = state.tasks.find(task => task.id === action.dataset.taskId);
-    if (!t || t.status === 'done') return;
+    if (!t || taskFinished(t)) return;
     const a = state.agents.find(agent => agent.id === t.agentId);
     if (a?.managedDisabled && action.dataset.taskAction === 'resume') {
       toast(enableHint);
       return;
     }
-    if (action.dataset.taskAction === 'complete') {
-      completeTask(t);
-      toast('任务已完成');
-    } else if (action.dataset.taskAction === 'pause') {
-      t.status = 'paused';
-      if (a) {
-        a.status = 'resting';
-        activity(a.name, '暂停任务，休息一下');
-      }
-      toast('任务已暂停');
-    } else {
-      t.status = 'active';
-      if (a) {
-        a.status = 'working';
-        activity(a.name, '回到工位继续任务');
-      }
-      toast('任务已继续');
-    }
+    const next = changeTask(state, t.id, action.dataset.taskAction);
+    if (!next) return;
+    state = next;
+    toast({complete: '任务已完成', pause: '任务已暂停', resume: '任务已继续'}[action.dataset.taskAction]);
     updateState();
   }
 });
@@ -743,22 +764,24 @@ $('#agent-card').addEventListener('click', event => {
   const a = state.agents.find(agent => agent.id === chat.current);
   if (!a) return;
   const t = taskFor(a.id);
-  if (event.target.closest('#detail-assign')) {
+  if (event.target.closest('#detail-assign')) openTask(a.id);
+  else if (event.target.closest('#detail-view')) {
     if (t) showTask(t.id);
-    else openTask(a.id);
   } else if (event.target.closest('#detail-seat')) officeLife.open(a.seatId);
   else if (event.target.closest('#detail-rest')) {
     if (a.managedDisabled) return;
     if (a.status === 'resting') {
-      if (!t) return;
-      t.status = 'active';
-      a.status = 'working';
-      activity(a.name, '结束休息，继续任务');
+      const task = resumeCandidate(a.id);
+      const next = task && changeTask(state, task.id, 'resume');
+      if (!next) return;
+      state = next;
       updateState();
       toast(`${a.name} 回到工位了`);
     } else {
+      const active = activeTaskFor(a.id);
+      if (active?.briefingDate) return;
       a.status = 'resting';
-      if (t) t.status = 'paused';
+      if (active) active.status = 'paused';
       activity(a.name, '暂时放下工作，去休息区充充电');
       updateState();
       toast(`${a.name} 去休息区了`);
@@ -809,26 +832,17 @@ $('#task-form').addEventListener('submit', event => {
     return;
   }
   const a = state.agents.find(agent => agent.id === $('#task-agent').value);
-  if (a?.managedDisabled) {
-    toast(enableHint);
-    return;
+  try {
+    state = addTask(state, {
+      title,
+      description: $('#task-description').value.trim(),
+      agentId: a?.id,
+      priority: $('#task-priority').value
+    });
+  } catch (error) {
+    return toast(error.message);
   }
-  if (!a || taskFor(a.id)) {
-    toast('这位伙伴已有任务，请选择其他成员');
-    return;
-  }
-  state.tasks.push({
-    id: crypto.randomUUID(),
-    title,
-    description: $('#task-description').value.trim(),
-    agentId: a.id,
-    priority: $('#task-priority').value,
-    progress: 0,
-    status: DEMO ? 'active' : 'queued',
-    created: Date.now()
-  });
-  if (DEMO) a.status = 'working';
-  activity(a.name, `开始了新任务「${title}」`);
+  if (DEMO) claimDemoTask(a.id);
   closeDialog('task-dialog');
   updateState();
   toast(DEMO ? `已交给 ${a.name}` : `任务已排队，等待 ${a.name} 领取`);
@@ -899,8 +913,11 @@ setInterval(() => {
   if (!DEMO || state.paused || document.hidden) return;
   let changed = false,
     positions = false;
-  for (const t of state.tasks) {
-    if (t.status !== 'active') continue;
+  for (const agent of state.agents) {
+    if (claimDemoTask(agent.id)) changed = positions = true;
+  }
+  for (const id of state.tasks.filter(t => t.status === 'active').map(t => t.id)) {
+    const t = state.tasks.find(task => task.id === id);
     const a = state.agents.find(agent => agent.id === t.agentId);
     if (!a || a.status === 'resting') continue;
     t.progress = Math.min(100, t.progress + (a.status === 'thinking' ? 1 : 2));
@@ -941,6 +958,7 @@ officeLife = new OfficeLife({
   save: updateState,
   canEdit: () => DEMO || (cloudReady && !saving),
   recruit: openRecruit,
+  assign: openTask,
   toast
 });
 channel = new ChannelChat({

@@ -1,3 +1,6 @@
+import {openTask} from './task-board.js';
+import {TASK_STAGES} from './data.js';
+
 const $ = selector => document.querySelector(selector);
 const escape = value =>
   String(value ?? '').replace(
@@ -211,10 +214,10 @@ export class AgentChat {
       if (this.demo) {
         delete message.localStatus;
         const agent = this.getState().agents.find(a => a.id === id);
-        const task = this.getState().tasks.find(t => t.agentId === id && t.status !== 'done');
+        const task = openTask(this.getState(), id);
         const content = /进展|任务/.test(message.content)
           ? task
-            ? `演示进展：我正在处理「${task.title}」，当前进度 ${Math.round(task.progress)}%。你可以在任务看板里继续查看。`
+            ? `演示进展：「${task.title}」${TASK_STAGES[task.status]}，当前进度 ${Math.round(task.progress)}%。你可以在任务看板里继续查看。`
             : '演示状态：目前没有待办任务，可以通过「分配任务」安排下一件事。'
           : /工位|座位/.test(message.content)
             ? `我的固定工位是 ${agent.seatId?.slice(-2) || '待分配'} 号。你可以在「工位管理」里帮我换个位置。`

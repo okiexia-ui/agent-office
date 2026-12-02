@@ -45,6 +45,7 @@ async function api(suffix = '', body) {
   }
   return response.json();
 }
+const waitingStatuses = {blocked: '已阻塞', reviewing: '待验收'};
 const turnStatus = {running: '执行中', done: '已完成', failed: '执行失败', stopped: '已停止'};
 const MODEL_CHIP = {
   ready: '本机 Pi 已就绪',
@@ -126,6 +127,7 @@ function patch(file) {
 function turnBody(turn) {
   const running = turn.status === 'running';
   const activity = turn.activity || [];
+  const waiting = running && waitingStatuses[turn.dispatchStatus];
   const actionLabel = action =>
     esc(operation[action.operation] || action.operation) + ' <code>' + esc(action.path) + '</code>';
   return (
@@ -140,20 +142,21 @@ function turnBody(turn) {
     '<span class="tb-state" data-state="' +
     esc(turn.status) +
     '">' +
-    esc(turnStatus[turn.status]) +
+    esc(waiting || turnStatus[turn.status]) +
     '</span><time>' +
     stamp(turn.finishedAt || turn.startedAt) +
     '</time></div>' +
     (activity.length || running
       ? '<details class="tb-activity"><summary>' +
         (running
-          ? (activity.length
-              ? '正在' + actionLabel(activity.at(-1)) + ' · 第 ' + activity.length + ' 步'
-              : turn.kind === 'external'
-                ? turn.dispatchStatus === 'active'
-                  ? '成员已领取'
-                  : '等待成员领取'
-                : '正在思考') +
+          ? (waiting ||
+              (activity.length
+                ? '正在' + actionLabel(activity.at(-1)) + ' · 第 ' + activity.length + ' 步'
+                : turn.kind === 'external'
+                  ? turn.dispatchStatus === 'active'
+                    ? '成员已领取'
+                    : '等待成员领取'
+                  : '正在思考')) +
             ' · 已用 <span data-since="' +
             esc(turn.startedAt || '') +
             '">' +
@@ -319,7 +322,7 @@ export function mountMemberProjects(mount) {
             esc(r.title) +
             '<small>' +
             esc(basename(r.projectPath)) +
-            (r.status === 'running' ? ' · 执行中' : '') +
+            (r.status === 'running' ? ' · ' + (waitingStatuses[r.progress?.operation] || turnStatus.running) : '') +
             '</small></button>'
         )
         .join('') || '<p>没有匹配的任务</p>';

@@ -4,7 +4,7 @@ import {readdirSync, existsSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
-for (const dir of ['public', 'worker', 'scripts', 'tests']) {
+for (const dir of ['bin', 'public', 'worker', 'scripts', 'tests']) {
   for (const file of readdirSync(new URL(`../${dir}/`, import.meta.url))) {
     if (!/\.(m?js)$/.test(file)) continue;
     const result = spawnSync(process.execPath, ['--check', `${dir}/${file}`], {stdio: 'inherit'});

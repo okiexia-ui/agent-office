@@ -255,10 +255,100 @@ test('office tasks are dispatched and followed in the same office, and old task 
     [['整理本周发布说明', 'writer', 'done']]
   );
 
+  // An older cron client can report a transport failure with status=done.
+  // The task board and the HTTP issue view must agree on its actual outcome.
+  const {task: brief} = await callTool(
+    'office_create_task',
+    {agent_id: 'writer', request_id: 'morning-brief', title: '生成晨报'},
+    env
+  );
+  await callTool('office_claim_task', {agent_id: 'writer', task_id: brief.id}, env);
+  await callTool(
+    'office_update_task',
+    {agent_id: 'writer', task_id: brief.id, status: 'done', result: '06:31 失败：RuntimeError: HTTP 403'},
+    env
+  );
+  await page.locator('[data-task-filter="failed"]').click();
+  await page.locator('.task-item.is-failed').filter({hasText: 'HTTP 403'}).waitFor();
+  const issues = await (await fetch(server.url + '/api/companies/office/issues?status=blocked')).json();
+  assert.deepEqual(
+    issues.map(i => [i.id, i.officeStatus]),
+    [[brief.id, 'failed']]
+  );
+  await page.locator('[data-task-filter="all"]').click();
+
   // Links to the former task page open this view.
   await page.goto(server.url + '/office.html?manage=1');
   assert.equal(new URL(page.url()).pathname, '/');
   await page.getByRole('tab', {name: /任务/, selected: true}).waitFor();
   await page.locator('.task-item').filter({hasText: '整理本周发布说明'}).waitFor();
+  // Select the actual 3D nameplate. A member can await sign-off and still execute another task.
+  const assign = async (title, priority = 'normal') => {
+    await page.getByRole('button', {name: '继续派单', exact: true}).click();
+    assert.equal(await page.locator('#task-agent').inputValue(), 'writer');
+    await page.getByLabel('任务名称').fill(title);
+    await page.locator('#task-priority').selectOption(priority);
+    await page.getByRole('button', {name: '派发任务'}).click();
+    await page.locator('#task-dialog').waitFor({state: 'hidden'});
+  };
+  const create = async (id, title) =>
+    (await callTool('office_create_task', {agent_id: 'writer', request_id: id, title}, env)).task;
+  const review = await create('pending-review', '核对上期版式');
+  await callTool('office_claim_task', {agent_id: 'writer', task_id: review.id}, env);
+  await callTool('office_update_task', {agent_id: 'writer', task_id: review.id, status: 'reviewing'}, env);
+  await page.goto(server.url);
+  await page
+    .frameLocator('#office-frame')
+    .getByRole('button', {name: /与 产品编辑 聊天/})
+    .click();
+  const summary = page.locator('#member-task-summary');
+  await summary.getByText('核对上期版式').waitFor();
+  await assign('执行本期排版');
+  const active = (await callTool('office_claim_task', {agent_id: 'writer'}, env)).task;
+  assert.equal(active.title, '执行本期排版');
+  await summary
+    .locator('div')
+    .filter({has: page.getByText('进行中', {exact: true})})
+    .getByText('执行本期排版')
+    .waitFor();
+  await assign('后续排版');
+  await assign('紧急勘误', 'high');
+  await summary.locator('dd').filter({hasText: '紧急勘误'}).waitFor();
+  assert.equal((await callTool('office_claim_task', {agent_id: 'writer'}, env)).task.id, active.id);
+  await callTool('office_update_task', {agent_id: 'writer', task_id: active.id, status: 'done'}, env);
+  assert.equal((await callTool('office_claim_task', {agent_id: 'writer'}, env)).task.title, '紧急勘误');
+
+  // The workflow owns these tasks. Both live and failed cards lead to the exact edition.
+  const edition = {date: '2026-12-02', agent_id: 'review'};
+  const {briefing} = await callTool(
+    'office_update_briefing',
+    {
+      ...edition,
+      action: 'create',
+      request_id: 'create-test-edition',
+      deadline: Date.now() + 60000,
+      roles: {researcher: 'review', writer: 'writer', reviewer: 'review', dispatcher: 'review'}
+    },
+    env
+  );
+  await page.getByRole('button', {name: '查看任务', exact: true}).click();
+  const managed = page.locator('.task-item').filter({has: page.getByRole('link', {name: '查看本期晨报'})});
+  await managed.waitFor();
+  assert.equal(await managed.locator('[data-task-action]').count(), 0);
+  await callTool(
+    'office_update_briefing',
+    {
+      ...edition,
+      action: 'fail',
+      task_id: briefing.taskId,
+      request_id: 'fail-test-edition',
+      note: 'HTTP 403 订阅已过期'
+    },
+    env
+  );
+  await managed.getByText('HTTP 403 订阅已过期').waitFor();
+  await managed.getByRole('link', {name: '查看本期晨报'}).click();
+  await page.getByRole('tab', {name: '晨报', selected: true}).waitFor();
+  await page.locator('#briefing-list details[open][data-date="2026-12-02"]').waitFor();
   assert.deepEqual(errors, []);
 });

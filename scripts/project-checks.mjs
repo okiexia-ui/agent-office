@@ -1,3 +1,5 @@
+import {randomUUID} from 'node:crypto';
+import {projectFingerprint, projectEvidenceStore} from './project-evidence.mjs';
 import {spawn} from 'node:child_process';
 import {constants} from 'node:fs';
 import {open, realpath} from 'node:fs/promises';
@@ -58,14 +60,14 @@ async function readCommand(request) {
 }
 
 // This runner only accepts the user's explicit test action. Pi has no tool for invoking it.
-export function createProjectChecks({timeout = 120000} = {}) {
+export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} = {}) {
+  const store = evidenceDir ? projectEvidenceStore(evidenceDir) : null;
   const records = new Map();
   let closed = false;
   function isRunning(projectPath) {
     return [...records.values()].some(r => r.run.status === 'running' && overlaps(r.path, projectPath));
   }
-  function start(projectPath, sessionId) {
-    const run = {status: 'running', output: '', exitCode: null, startedAt: new Date().toISOString(), finishedAt: null};
+  function start(projectPath, sessionId, run, receipt) {
     const environment = {
       PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter),
       HOME: os.homedir(),
@@ -117,15 +119,34 @@ export function createProjectChecks({timeout = 120000} = {}) {
     const timer = setTimeout(() => stop('timeout'), timeout).unref();
     const done = new Promise(resolve => {
       child.once('error', error => append('\n无法启动 npm 测试（' + error.code + '）。'));
-      child.once('close', code => {
+      child.once('close', async code => {
         clearTimeout(timer);
         // A test may leave descendants holding no pipes. Stop the whole group on explicit cancellation.
         if (reason) signal('SIGKILL');
         clearTimeout(force);
         if (reason === 'timeout') append('\n测试超时，已停止。');
-        run.status = reason === 'stopped' ? 'stopped' : !reason && code === 0 ? 'passed' : 'failed';
-        run.exitCode = code;
-        run.finishedAt = new Date().toISOString();
+        const finished = {
+          status: reason === 'stopped' ? 'stopped' : !reason && code === 0 ? 'passed' : 'failed',
+          exitCode: code,
+          finishedAt: new Date().toISOString()
+        };
+        if (receipt) {
+          // A proof applies only if the project still matches the tree the subprocess started on.
+          if (
+            finished.status !== 'passed' ||
+            !receipt.snapshot ||
+            (await projectFingerprint(projectPath, officeDir)) !== receipt.snapshot
+          )
+            receipt.snapshot = null;
+          Object.assign(receipt, finished);
+          try {
+            await store.save(sessionId, receipt);
+          } catch {
+            receipt.snapshot = null;
+            append('\n无法持久化验收记录。');
+          }
+        }
+        Object.assign(run, finished);
         resolve();
       });
     });
@@ -134,11 +155,28 @@ export function createProjectChecks({timeout = 120000} = {}) {
       const oldest = [...records].find(([, record]) => record.run.status !== 'running');
       if (oldest) records.delete(oldest[0]);
     }
-    records.set(sessionId, {path: projectPath, run, stop, done});
+    records.set(sessionId, {path: projectPath, run, receipt, stop, done});
     return run;
   }
   return {
     isRunning,
+    async evidence(session, runId) {
+      const label = 'npm test（会话 ' + session.id + '，运行 ' + runId + '）';
+      const reject = reason => ({passed: false, reason: label + '：' + reason});
+      if (session.status === 'running' || isRunning(session.projectPath)) return reject('项目仍有运行中的操作。');
+      const receipt = records.get(session.id)?.receipt ?? (await store?.read(session.id));
+      if (!receipt || receipt.id !== runId || receipt.sessionId !== session.id)
+        return reject('找不到匹配的最新测试记录。');
+      if (receipt.status !== 'passed' || receipt.exitCode !== 0)
+        return reject('测试未成功，退出码 ' + String(receipt.exitCode) + '。');
+      if (
+        receipt.revision !== session.updatedAt ||
+        !receipt.snapshot ||
+        (await projectFingerprint(session.projectPath, officeDir)) !== receipt.snapshot
+      )
+        return reject('项目快照已变化或无法验证，请重新运行测试。');
+      return {passed: true, reason: label + ' 退出码为 0，项目快照一致。'};
+    },
     runFor: id => records.get(id)?.run,
     async fetch(request, session) {
       const {id, projectPath, status} = session;
@@ -152,13 +190,41 @@ export function createProjectChecks({timeout = 120000} = {}) {
         return json({available: !!record, run: record?.run ?? null});
       }
       const script = await testScript(projectPath);
-      if (request.method === 'GET') return json({available: !!script, script, run: record?.run ?? null});
+      if (request.method === 'GET') {
+        const saved = !record && (await store?.read(id));
+        const recent = saved && {
+          id: saved.id,
+          status: saved.status === 'running' ? 'stopped' : saved.status,
+          exitCode: saved.exitCode,
+          startedAt: saved.startedAt,
+          finishedAt: saved.finishedAt,
+          output: '服务重启前的输出未保留。'
+        };
+        return json({available: !!script, script, run: record?.run ?? recent ?? null});
+      }
       const fields = await readCommand(request);
       if (fields?.command !== command) return json({error: '请选择 npm test。'}, 400);
       if (!script) return json({error: '项目的 package.json 中没有可运行的 test 脚本。'}, 409);
       if (closed || status === 'running' || isRunning(projectPath))
         return json({error: '这个项目还有工作在运行，结束后可以测试。'}, 409);
-      return json({available: true, script, run: start(projectPath, id)}, 202);
+      const run = {
+        id: randomUUID(),
+        status: 'running',
+        exitCode: null,
+        output: '',
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+      const receipt = store && {
+        ...run,
+        output: undefined,
+        sessionId: id,
+        revision: session.updatedAt,
+        snapshot: await projectFingerprint(projectPath, officeDir)
+      };
+      // Invalidate older proof before starting. A crash cannot revive an earlier passing run.
+      if (receipt) await store.save(id, receipt);
+      return json({available: true, script, run: start(projectPath, id, run, receipt)}, 202);
     },
     async close() {
       closed = true;

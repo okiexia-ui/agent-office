@@ -1,19 +1,17 @@
+import {Problem, str, id} from './validation.js';
+import {BRIEFING_TOOLS, callBriefingTool, failBriefingTask} from './briefings.js';
 import {DESKS, assignSeats} from '../public/layout.js';
 import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
+import {paperclipRead, paperclipResource} from './paperclip.js';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
-export const VERSION = '2.11.0';
+export const VERSION = '2.14.0';
 const STATE_KEY = 'office/state-v2.json';
 const MODELS = ['Hermes', 'ChatGPT', 'Claude', 'Codex', 'Gemini', 'Kimi', 'Grok', '豆包', 'DeepSeek', 'Pi', 'API'];
 const STATUSES = ['working', 'thinking', 'resting'];
-const TASK_STATUSES = ['queued', 'active', 'paused', 'done'];
+const TASK_UPDATES = ['active', 'paused', 'reviewing', 'blocked', 'failed', 'done'];
+const TASK_STATUSES = ['queued', ...TASK_UPDATES];
 const MAX_BODY = 128000;
-class Problem extends Error {
-  constructor(message, status = 400) {
-    super(message);
-    this.status = status;
-  }
-}
 const json = (data, status = 200, extra = {}) =>
   new Response(JSON.stringify(data), {
     status,
@@ -35,6 +33,7 @@ const idField = {type: 'string', pattern: '^[A-Za-z0-9_-]{1,64}$'};
 const agentId = {...idField, description: 'Stable Agent ID, for example hermes.'};
 export const TOOLS = [
   ...WORKSPACE_TOOLS,
+  ...BRIEFING_TOOLS,
   {
     name: 'office_get_state',
     description: 'Read the shared Agent Office, members, tasks and recent activity.',
@@ -94,14 +93,14 @@ export const TOOLS = [
   {
     name: 'office_claim_task',
     description:
-      'Claim the next queued task, or resume a specified paused task. A project assignment includes project.directory, project.request and project.conversation for the assigned runtime.',
+      'Claim the next queued task, or resume a specified paused or unblocked task by ID. A project assignment includes project.directory, project.request and project.conversation for the assigned runtime.',
     inputSchema: schema({agent_id: agentId, task_id: idField}, ['agent_id']),
     annotations: {readOnlyHint: false, idempotentHint: true}
   },
   {
     name: 'office_update_task',
     description:
-      'Update a task with real progress or completion. agent_id must match the assignee. Add a concise result when marking done.',
+      'Report progress as the assignee. Use reviewing for work awaiting acceptance, blocked for a recoverable obstacle, failed for a terminal failure, and done for success. Include the result or reason.',
     inputSchema: schema(
       {
         agent_id: agentId,
@@ -111,7 +110,7 @@ export const TOOLS = [
           enum: TASK_STATUSES,
           description: 'Apply only while the task has this status.'
         },
-        status: {type: 'string', enum: ['active', 'paused', 'done']},
+        status: {type: 'string', enum: TASK_UPDATES},
         progress: {type: 'number', minimum: 0, maximum: 100},
         result: textField('Result summary; do not include secrets', 2000)
       },
@@ -199,16 +198,6 @@ export function seedState() {
     updatedAt: 0
   };
 }
-function str(value, label, max, required = true) {
-  if (value == null && !required) return '';
-  if (typeof value !== 'string' || (required && !value.trim()) || value.length > max)
-    throw new Problem(`${label} must be a string of 1–${max} characters.`);
-  return value.trim();
-}
-function id(value, label = 'id') {
-  if (typeof value !== 'string' || !/^[-_a-zA-Z0-9]{1,64}$/.test(value)) throw new Problem(`Invalid ${label}.`);
-  return value;
-}
 function pick(value, options, label) {
   if (!options.includes(value)) throw new Problem(`Invalid ${label}.`);
   return value;
@@ -232,13 +221,23 @@ function present(a) {
   a.lastSeen = Date.now();
   if (!a.officeProfile && a.role === '等待 Hermes 连接') a.role = '自主执行与协作伙伴';
 }
-function checkedArgs(name, args) {
+function checkedArgs(name, args, officeOperator) {
   const definition = TOOLS.find(t => t.name === name);
   if (!definition) throw new Problem('Unknown tool.', 404);
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Problem('Arguments must be an object.');
   for (const key of Object.keys(args))
     if (!(key in definition.inputSchema.properties)) throw new Problem(`Unknown argument: ${key}`);
-  for (const key of definition.inputSchema.required) if (!(key in args)) throw new Problem(`Missing argument: ${key}`);
+  for (const key of definition.inputSchema.required) {
+    if (key in args) continue;
+    if (
+      officeOperator &&
+      name === 'office_update_briefing' &&
+      key === 'agent_id' &&
+      ['create', 'retry'].includes(args.action)
+    )
+      continue;
+    throw new Problem(`Missing argument: ${key}`);
+  }
   return args;
 }
 async function snapshot(env) {
@@ -362,10 +361,30 @@ export async function setOfficeMemberProfile(env, agentId, profile) {
   });
   return result.result;
 }
-function normalizeState(s) {
+// Older cron clients close a task as done and put its actual outcome at the start of result.
+// Match their failure envelope, leaving successful summaries that discuss earlier errors alone.
+function reportedTaskStatus(status, result) {
+  return status === 'done' &&
+    typeof result === 'string' &&
+    /^(?:(?:[01]\d|2[0-3]):[0-5]\d[ \t]+)?失败[：:]/u.test(result.trim())
+    ? 'failed'
+    : status;
+}
+const terminalTask = status => status === 'done' || status === 'failed';
+
+export function normalizeState(s) {
+  const agents = assignSeats(s.agents);
+  const tasks = s.tasks.map(t => {
+    if (reportedTaskStatus(t.status, t.result) === t.status) return t;
+    const agent = agents.find(a => a.id === t.agentId);
+    if (agent) agent.completed = Math.max(0, (agent.completed || 0) - 1);
+    const {completedAt, ...rest} = t;
+    return {...rest, status: 'failed', ...(completedAt != null && {failedAt: completedAt})};
+  });
   return {
     ...s,
-    agents: assignSeats(s.agents),
+    agents,
+    tasks,
     messages: s.messages || [],
     channelMessages: s.channelMessages || [],
     channelSequence: s.channelSequence || 0,
@@ -380,6 +399,7 @@ function outputState(s) {
     visuals = [],
     steps = [],
     stepSequence = 0,
+    briefings,
     ...office
   } = normalizeState(s);
   return {
@@ -417,8 +437,8 @@ export function syncPayload(s, scope) {
     conversation
   };
 }
-// The storage object's ETag identifies a version of the office; the view is part of the tag.
-const viewTag = (etag, view) => `"${String(etag).replace(/"/g, '')}.${view}"`;
+// Include the representation version: the same stored JSON now exposes corrected task outcomes.
+const viewTag = (etag, view) => `"${String(etag).replace(/"/g, '')}.v2.${view}"`;
 const knownTags = request =>
   (request.headers.get('if-none-match') || '')
     .split(',')
@@ -585,10 +605,12 @@ async function sendMessage(env, input) {
   });
   return {message: result.result, revision: result.state.revision};
 }
-export async function callTool(name, args, env) {
-  const a = checkedArgs(name, args || {});
+export async function callTool(name, args, env, {officeOperator = false} = {}) {
+  const a = checkedArgs(name, args || {}, officeOperator);
   if (WORKSPACE_TOOLS.some(tool => tool.name === name))
     return callWorkspaceTool(name, a, {env, snapshot, mutate, Problem, id, str, member, task, present});
+  if (BRIEFING_TOOLS.some(tool => tool.name === name))
+    return callBriefingTool(name, a, {env, snapshot, mutate, member, present, activity, NO_CHANGE, officeOperator});
   if (name === 'office_get_state') return outputState((await snapshot(env)).state);
   if (name === 'office_get_channel_messages') return readChannel((await snapshot(env)).state, a);
   if (name === 'office_post_channel_message')
@@ -747,7 +769,8 @@ export async function callTool(name, args, env) {
             .sort((x, y) => (y.priority === 'high') - (x.priority === 'high') || x.created - y.created)[0];
       if (!t) return {task: null};
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
-      if (!['queued', 'paused'].includes(t.status)) throw new Problem('Task is not available to claim.', 409);
+      if (!['queued', 'paused', 'blocked'].includes(t.status))
+        throw new Problem('Task is not available to claim.', 409);
       t.status = 'active';
       t.startedAt = Date.now();
       agent.status = 'working';
@@ -758,13 +781,17 @@ export async function callTool(name, args, env) {
       const agent = member(s, a.agent_id);
       const t = task(s, a.task_id);
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
-      if (t.status === 'done') {
-        if (a.status === 'done') return {task: t};
-        throw new Problem('Completed tasks cannot be reopened.', 409);
+      const result = a.result === undefined ? t.result : str(a.result, 'result', 2000, false);
+      const status = reportedTaskStatus(
+        a.status === undefined ? t.status : pick(a.status, TASK_UPDATES, 'status'),
+        result
+      );
+      if (terminalTask(t.status)) {
+        if (a.status !== undefined && status === t.status) return {task: t};
+        throw new Problem('Finished tasks cannot be reopened.', 409);
       }
       if (a.expected_status !== undefined && t.status !== pick(a.expected_status, TASK_STATUSES, 'expected_status'))
         throw new Problem('Task status changed. Read the latest state before updating.', 409);
-      const status = a.status ? pick(a.status, ['active', 'paused', 'done'], 'status') : t.status;
       if (
         a.progress !== undefined &&
         (typeof a.progress !== 'number' || !Number.isFinite(a.progress) || a.progress < 0 || a.progress > 100)
@@ -772,7 +799,14 @@ export async function callTool(name, args, env) {
         throw new Problem('progress must be between 0 and 100.');
       if (status === 'active' && s.tasks.some(x => x.id !== t.id && x.agentId === agent.id && x.status === 'active'))
         throw new Problem('Another task is already active for this Agent.', 409);
-      if (a.result !== undefined) t.result = str(a.result, 'result', 2000, false);
+      if (t.briefingDate && status === 'done')
+        throw new Problem('请使用 office_update_briefing 提交本环节的成果。', 409);
+      if (t.briefingDate && status === 'failed') {
+        present(agent);
+        failBriefingTask(s, t, agent, str(a.result, 'result', 2000), activity);
+        return {task: t};
+      }
+      if (a.result !== undefined) t.result = result;
       if (a.progress !== undefined) t.progress = a.progress;
       t.status = status;
       present(agent);
@@ -781,7 +815,12 @@ export async function callTool(name, args, env) {
         t.completedAt = Date.now();
         agent.completed = (agent.completed || 0) + 1;
         activity(s, agent.name, `完成了「${t.title}」`);
+      } else if (status === 'failed') {
+        t.failedAt = Date.now();
+        activity(s, agent.name, `执行失败「${t.title}」`);
       } else if (status === 'paused') activity(s, agent.name, `暂停了「${t.title}」`);
+      else if (status === 'blocked') activity(s, agent.name, `执行受阻「${t.title}」`);
+      else if (status === 'reviewing') activity(s, agent.name, `提交验收「${t.title}」`);
       agent.status = s.tasks.some(x => x.agentId === agent.id && x.status === 'active') ? 'working' : 'resting';
       return {task: t};
     }
@@ -803,6 +842,13 @@ export function validateReplacement(input, current) {
     throw new Problem('Invalid office data.');
   if (current.agents.some(a => (a.managedDisabled || a.officeProfile) && !input.agents.some(next => next?.id === a.id)))
     throw new Problem('这位成员的档案已保存在办公室，请在成员设置中管理。', 409);
+  for (const briefing of current.briefings || []) {
+    if (briefing.status === 'delivered') continue;
+    if (!input.tasks.some(t => t?.id === briefing.taskId))
+      throw new Problem('晨报当前任务仍在流程中，请保留该任务。', 409);
+    if (Object.values(briefing.roles).some(role => !input.agents.some(agent => agent?.id === role)))
+      throw new Problem('该成员仍负责尚未投递的晨报。', 409);
+  }
   let agents = input.agents.map(a => {
     const previous = current.agents.find(old => old.id === a.id);
     // A full-state browser save can move a seat, but must keep the lifecycle
@@ -831,7 +877,15 @@ export function validateReplacement(input, current) {
     if (typeof t.progress !== 'number' || !Number.isFinite(t.progress) || t.progress < 0 || t.progress > 100)
       throw new Problem('Invalid task progress.');
     const previous = current.tasks.find(x => x.id === t.id);
-    const status = pick(previous ? t.status : 'queued', TASK_STATUSES, 'task status');
+    if (previous?.briefingDate) {
+      if (t.status !== previous.status || t.agentId !== previous.agentId)
+        throw new Problem('请通过晨报流程更新此任务。', 409);
+      return previous;
+    }
+    const result = previous && t.result !== undefined ? str(t.result, 'result', 2000, false) : previous?.result;
+    const status = reportedTaskStatus(pick(previous ? t.status : 'queued', TASK_STATUSES, 'task status'), result);
+    if (previous && terminalTask(previous.status) && (status !== previous.status || previous.agentId !== t.agentId))
+      throw new Problem('Finished tasks cannot be reopened or reassigned.', 409);
     if (status === 'active' && assignee.managedDisabled) throw new Problem('请先启用该成员，再继续任务。', 409);
     return {
       ...(previous || {}),
@@ -842,6 +896,9 @@ export function validateReplacement(input, current) {
       progress: status === 'done' ? 100 : previous ? t.progress : 0,
       priority: pick(t.priority, ['normal', 'high'], 'priority'),
       status,
+      ...(result !== undefined && {result}),
+      ...(status === 'done' && previous.status !== status && {completedAt: Date.now()}),
+      ...(status === 'failed' && previous.status !== status && {failedAt: Date.now()}),
       created: previous?.created ?? Date.now()
     };
   });
@@ -969,6 +1026,11 @@ export function createWorker(assets = {}) {
         const url = new URL(request.url);
         const origin = request.headers.get('origin');
         if (origin && origin !== url.origin) return json({error: 'Cross-origin requests are not allowed.'}, 403);
+        const resource = paperclipResource(url.pathname);
+        if (resource) {
+          if (request.method !== 'GET') return json({error: 'Method not allowed.'}, 405, {Allow: 'GET'});
+          return paperclipRead(resource, url.searchParams, (await snapshot(env)).state, json);
+        }
         if (url.pathname === '/mcp' || url.pathname === '/api/hermes/mcp') return await mcp(request, env);
         if (url.pathname === '/api/hermes/credentials') {
           // The Sites owner-private access policy and a browser identity are both required.
@@ -1013,6 +1075,15 @@ export function createWorker(assets = {}) {
           return json(
             await callTool(url.pathname === '/api/visuals' ? 'office_list_visuals' : 'office_get_steps', args, env)
           );
+        }
+        if (url.pathname === '/api/briefings') {
+          if (request.method === 'GET') {
+            const date = url.searchParams.get('date');
+            return json(await callTool('office_list_briefings', date === null ? {} : {date}, env));
+          }
+          if (request.method === 'POST')
+            return json(await callTool('office_update_briefing', await bodyJson(request), env, {officeOperator: true}));
+          return json({error: 'Method not allowed.'}, 405, {Allow: 'GET, POST'});
         }
         if (url.pathname === '/api/health')
           return json({

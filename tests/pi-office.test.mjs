@@ -46,7 +46,17 @@ async function fixture() {
 }
 
 // Cancel between polling passes once the real worker state meets the condition.
-async function run({office, generate, finished, intercept, heartbeatMs, model, guardTaskUpdates, pollMs = 1}) {
+async function run({
+  office,
+  generate,
+  finished,
+  intercept,
+  heartbeatMs,
+  model,
+  guardTaskUpdates,
+  taskStatuses,
+  pollMs = 1
+}) {
   const controller = new AbortController();
   const errors = [];
   const call = async (name, args) => {
@@ -65,6 +75,7 @@ async function run({office, generate, finished, intercept, heartbeatMs, model, g
       heartbeatMs,
       model,
       guardTaskUpdates,
+      taskStatuses,
       onError: e => errors.push(e.message)
     });
     assert.notEqual(controller.signal.reason?.message, 'Test timed out');
@@ -224,7 +235,7 @@ test('Pi sends working heartbeats during generation and preserves a concurrent o
   assert.equal(tasks[0].result, 'operator paused');
 });
 
-test('generation failures pause tasks without leaking diagnostics or marking work done', async () => {
+test('generation failures terminate tasks without leaking diagnostics or marking work done', async () => {
   const {office} = await fixture();
   await office('office_create_task', {agent_id, request_id: 'failure', title: 'cannot run'});
   const errors = await run({
@@ -232,13 +243,29 @@ test('generation failures pause tasks without leaking diagnostics or marking wor
     generate: async () => {
       throw new Error('local model details');
     },
-    finished: s => s.tasks[0].status === 'paused'
+    finished: s => s.tasks[0].status === 'failed'
   });
   assert.deepEqual(errors, ['local model details']);
   const {tasks} = await office('office_list_tasks', {agent_id});
   assert.match(tasks[0].result, /未能生成结果/);
   assert.doesNotMatch(tasks[0].result, /local model details/);
   assert.equal(tasks[0].progress, 0);
+});
+
+test('Pi reports review and missing inputs without crediting either as a success', async () => {
+  const {office} = await fixture();
+  await office('office_create_task', {agent_id, request_id: 'review', title: '提交核对'});
+  await office('office_create_task', {agent_id, request_id: 'inputs', title: '/visual table 整理表格'});
+  const errors = await run({
+    office,
+    generate: async prompt =>
+      prompt.includes('提交核对') ? '{"status":"reviewing","result":"草稿已准备验收"}' : '{"need":"请提供原始数据"}',
+    finished: state => state.tasks.some(t => t.status === 'reviewing') && state.tasks.some(t => t.status === 'blocked')
+  });
+  assert.deepEqual(errors, []);
+  const state = await office('office_get_state');
+  assert.equal(state.agents.find(a => a.id === agent_id).completed, 0);
+  assert.match(state.tasks.find(t => t.status === 'blocked').result, /原始数据/);
 });
 
 test('legacy offices can use an available model label and omit conditional task updates', async () => {
@@ -248,8 +275,9 @@ test('legacy offices can use an available model label and omit conditional task 
     office,
     model: 'DeepSeek',
     guardTaskUpdates: false,
+    taskStatuses: ['active', 'paused', 'done'],
     finished: s => s.tasks[0].status === 'paused',
-    generate: async () => '{"status":"paused","result":"缺少输入文件"}',
+    generate: async () => '{"status":"blocked","result":"缺少输入文件"}',
     intercept: (name, args, invoke) => {
       if (name === 'office_update_task') assert.ok(!('expected_status' in args));
       return invoke();
@@ -418,7 +446,7 @@ test('a bad visual or insufficient input gives actionable feedback and does not 
       prompt.includes('A=5')
         ? '{"title":"错误数据","content":{"labels":["A"],"values":[null]}}'
         : '{"need":"请提供原始清单。"}',
-    finished: s => s.tasks[0].status === 'paused' && !s.chatPending[agent_id]
+    finished: s => s.tasks[0].status === 'failed' && !s.chatPending[agent_id]
   });
   assert.deepEqual(errors, []);
   const {tasks} = await office('office_list_tasks', {agent_id});
@@ -498,4 +526,58 @@ test('a pause concurrent with publication prevents the task visual from being co
   assert.equal(errors.length, 1);
   assert.equal((await office('office_list_visuals', {})).visuals.length, 0);
   assert.equal((await office('office_list_tasks', {agent_id})).tasks[0].result, '已由用户暂停');
+});
+
+test('managed writer submits a versioned briefing draft; missing transport never fabricates a receipt', async () => {
+  const {office} = await fixture();
+  const roles = {researcher: 'reporter', writer: agent_id, reviewer: 'editor', dispatcher: agent_id};
+  for (const id of ['reporter', 'editor']) await office('office_register_agent', {agent_id: id});
+  const date = '2026-12-02';
+  const change = async (action, actor, args = {}) =>
+    (
+      await office('office_update_briefing', {
+        action,
+        date,
+        agent_id: actor,
+        request_id: action,
+        ...args
+      })
+    ).briefing;
+  let b = await change('create', agent_id, {roles, deadline: Date.now() + 10000});
+  b = await change('sources', 'reporter', {
+    task_id: b.taskId,
+    sources: [{title: '新闻选题', url: 'https://example.org/a'}]
+  });
+  const drafted = b.taskId;
+  const done = id => value => value.tasks.some(t => t.id === id && ['done', 'failed'].includes(t.status));
+  assert.deepEqual(
+    await run({
+      office,
+      finished: done(drafted),
+      generate: async (prompt, context) => {
+        assert.match(prompt, /https:\/\/example.org\/a/);
+        assert.equal(context.useWorkspace, false);
+        return JSON.stringify({content: '新闻选题 https://example.org/a'});
+      }
+    }),
+    []
+  );
+  b = (await office('office_list_briefings', {date})).briefings[0];
+  assert.equal(b.drafts[0].authorId, agent_id);
+  b = await change('approve', 'editor', {task_id: b.taskId, version: 1, note: '原文核对通过'});
+  assert.deepEqual(
+    await run({
+      office,
+      finished: done(b.taskId),
+      generate: async () => {
+        throw Error('投递阶段不应调用模型');
+      }
+    }),
+    []
+  );
+  b = (await office('office_list_briefings', {date})).briefings[0];
+  assert.equal(b.status, 'failed');
+  assert.equal(b.receipt, null);
+  assert.equal(b.approvedVersion, 1);
+  assert.match(b.failure.reason, /投递渠道/);
 });

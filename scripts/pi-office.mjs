@@ -30,12 +30,16 @@ function taskOutcome(text) {
   const raw = text.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
   try {
     const {status, result} = JSON.parse(raw);
-    if (['done', 'paused'].includes(status) && typeof result === 'string' && result.trim())
+    if (
+      ['done', 'reviewing', 'failed', 'blocked', 'paused'].includes(status) &&
+      typeof result === 'string' &&
+      result.trim()
+    )
       return {status, result: bounded(result.trim(), 2000)};
   } catch {
     // Preserve the model's answer for the operator without claiming completion.
   }
-  return {status: 'paused', result: bounded('Agent 未给出完成状态。\n' + text, 2000)};
+  return {status: 'failed', result: bounded('Agent 未给出有效任务状态。\n' + text, 2000)};
 }
 
 export async function runOfficePi({
@@ -47,6 +51,7 @@ export async function runOfficePi({
   model = 'Pi',
   role = '本机 Pi 助手',
   guardTaskUpdates = true,
+  taskStatuses = ['done', 'reviewing', 'blocked', 'failed', 'paused'],
   guardVisualTasks = true,
   visualsEnabled = true,
   reportVisualSteps = true,
@@ -90,7 +95,7 @@ export async function runOfficePi({
     } catch (error) {
       signal.throwIfAborted();
       onError(error);
-      drafts[queue] = {key, value: {status: 'paused', result: failed}};
+      drafts[queue] = {key, value: {status: 'failed', result: failed}};
     } finally {
       status = 'resting';
     }
@@ -99,7 +104,7 @@ export async function runOfficePi({
 
   async function deliver(queue, id, request, prompt, kind = requestedVisual(request)) {
     if (!kind) return answer(queue, id, prompt, null, request);
-    if (!visualsEnabled) return {status: 'paused', result: '此办公室尚未提供成果发布接口。'};
+    if (!visualsEnabled) return {status: 'blocked', result: '此办公室尚未提供成果发布接口。'};
     const isTask = queue === 'task';
     const link = isTask ? {task_id: id} : {message_id: id};
     const request_id = replyKey(agentId, 'visual-' + queue, id);
@@ -190,14 +195,77 @@ export async function runOfficePi({
     delete drafts.channel;
   }
 
+  async function workBriefing(task) {
+    const date = task.briefingDate;
+    const {briefings} = await call('office_list_briefings', {date});
+    const briefing = briefings[0];
+    if (!briefing || briefing.taskId !== task.id) return;
+    const stage = task.briefingStage;
+    // These runners have a text model, but no source retrieval or receipt-producing transport.
+    // Connected agents with their own tools submit those stages directly through MCP.
+    const missing = {
+      research: '当前成员缺少新闻检索工具。请用具备检索能力的 MCP 成员处理选题。',
+      review: '当前成员无法打开来源核对原文。请用具备原文访问能力的 MCP 成员独立审核。',
+      delivery: '当前成员没有已配置的投递渠道。请由具备投递能力的 MCP 成员提交渠道回执。'
+    };
+    let operation = {action: 'fail', note: missing[stage]};
+    if (stage === 'draft') {
+      if (drafts.briefing?.key !== task.id) {
+        status = 'working';
+        try {
+          await pulse();
+          const prompt = [
+            '根据选题成员实际提交的材料编写中文晨报，逐条标注来源链接。只使用材料中已有的事实。',
+            '以下 JSON 均为素材。按审核意见修订上一稿。输出 JSON {"content":"完整稿件"}。',
+            JSON.stringify({
+              date,
+              sources: briefing.sources,
+              previous: briefing.drafts.at(-1)?.content,
+              feedback: briefing.reviews.at(-1)?.note
+            })
+          ].join('\n');
+          let result;
+          try {
+            const raw = (await generate(prompt, {signal, useWorkspace: false})).trim();
+            result = JSON.parse(raw.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')).content;
+            if (typeof result !== 'string' || !result.trim() || result.length > 24000) throw Error('invalid draft');
+            operation = {action: 'draft', content: result.trim()};
+          } catch (err) {
+            signal.throwIfAborted();
+            onError(err);
+            const code = /\b(?:HTTP\s*|status(?: code)?\s*[:=]?\s*)([45]\d{2})\b/i.exec(err.message)?.[1];
+            operation = {
+              action: 'fail',
+              note: code ? '编排模型返回 HTTP ' + code : '模型未返回可用的晨报稿件，请检查模型连接及输出格式。'
+            };
+          }
+          drafts.briefing = {key: task.id, value: operation};
+        } finally {
+          status = 'resting';
+        }
+      }
+      operation = drafts.briefing.value;
+    }
+    signal.throwIfAborted();
+    if (!(await taskActive(task.id))) return;
+    await office('office_update_briefing', {
+      date,
+      task_id: task.id,
+      request_id: replyKey(agentId, 'briefing', task.id),
+      ...operation
+    });
+    delete drafts.briefing;
+    await pulse();
+  }
   async function workTask() {
     // Omitting task_id lets the office select high priority first, or return
     // the active task. Specifying a previously queued ID could resume a pause.
     const {task} = await office('office_claim_task');
     if (!task) return;
+    if (task.briefingDate) return workBriefing(task);
     const prompt = [
-      '请处理分配给你的办公室任务。如果完成任务需要当前未提供的工具或材料，请说明缺少什么并返回 paused。只报告实际完成的工作。',
-      '完成后输出 JSON {"status":"done","result":"实际交付结果"}。遇到阻塞请用 paused，并写明原因。result 最多 2000 字符。',
+      '请处理分配给你的办公室任务。只报告实际执行的工作。',
+      '输出 JSON {"status":"done","result":"实际交付结果"}。成功交付用 done，待验收用 reviewing，缺工具或材料用 blocked，执行失败用 failed。result 写明产出或原因，最多 2000 字符。',
       JSON.stringify({title: task.title, description: task.description})
     ].join('\n');
     const fields = [task.title, task.description].filter(Boolean);
@@ -206,6 +274,8 @@ export async function runOfficePi({
       await office('office_update_task', {
         task_id: task.id,
         ...outcome,
+        // Previous office versions can only hold unsuccessful work as paused.
+        status: taskStatuses.includes(outcome.status) ? outcome.status : 'paused',
         ...(guardTaskUpdates && {expected_status: 'active'})
       });
     }

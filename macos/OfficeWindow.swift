@@ -12,6 +12,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
     private var timeout: Timer?
     private var runNumber = 0
     private var base: URL?
+    private var borrowedService = false
     private var quitting = false
     private struct Transfer {
         let download: WKDownload
@@ -71,7 +72,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
     // Quitting stops it when nothing is running, so the model's memory is freed; with
     // work in progress the person chooses. Offices without these routes are left alone.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let base = base, !quitting else { return .terminateNow }
+        guard let base = base, !borrowedService, !quitting else { return .terminateNow }
         quitting = true
         control(base, "api/local/activity", method: "GET") { [weak self] json in
             guard let self = self else { return }
@@ -154,7 +155,44 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
         spinner.isHidden = failed
         failed ? spinner.stopAnimation(nil) : spinner.startAnimation(nil)
     }
-    @objc private func connect() {
+    private struct OfficeChoice: Decodable {
+        let dataDir: String
+        let members: Int
+        let recent: String
+    }
+    private struct LaunchResult: Decodable {
+        var url: String?
+        var borrowed: Bool?
+        var offices: [OfficeChoice]?
+    }
+    private func chooseOffice(_ offices: [OfficeChoice]) {
+        let alert = NSAlert()
+        alert.messageText = "选择要打开的办公室"
+        alert.informativeText = "找到多个已有办公室。CLI 和 Mac App 以后都会打开你选的这一间。"
+        let picker = NSPopUpButton()
+        let details = NSTextField(wrappingLabelWithString: offices.enumerated().map { index, office in
+            "\(index + 1). \(office.dataDir)\n\(office.members) 位成员 · 最近活动 \(office.recent)"
+        }.joined(separator: "\n\n"))
+        for (index, office) in offices.enumerated() {
+            picker.addItem(withTitle: "\(index + 1). " + (office.dataDir as NSString).lastPathComponent)
+        }
+        let stack = NSStackView(views: [details, picker])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        details.preferredMaxLayoutWidth = 480
+        stack.setFrameSize(NSSize(width: 480, height: stack.fittingSize.height))
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "打开并记住")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            presentStatus("已取消办公室选择。点「重试」可重新选择。", failed: true)
+            return
+        }
+        startOffice(existing: offices[picker.indexOfSelectedItem].dataDir)
+    }
+    @objc private func connect() { startOffice(existing: nil) }
+    private func startOffice(existing: String?) {
         runNumber += 1
         let number = runNumber
         timeout?.invalidate()
@@ -174,7 +212,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
             return
         }
         process.executableURL = URL(fileURLWithPath: node)
-        process.arguments = [script.path]
+        process.arguments = [script.path] + (existing.map { [$0] } ?? [])
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
         process.environment = env
@@ -188,12 +226,18 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, WKU
             DispatchQueue.main.async {
                 guard let self = self, self.runNumber == number else { return }
                 self.timeout?.invalidate(); self.timeout = nil; self.helper = nil
-                guard process.terminationStatus == 0, let url = URL(string: line), url.scheme == "http",
+                let result = try? JSONDecoder().decode(LaunchResult.self, from: Data(line.utf8))
+                if let offices = result?.offices, !offices.isEmpty {
+                    self.chooseOffice(offices)
+                    return
+                }
+                guard process.terminationStatus == 0, let address = result?.url, let url = URL(string: address), url.scheme == "http",
                       let host = url.host, ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host),
                       url.user == nil, url.password == nil else {
                     self.presentStatus(diagnostic.isEmpty ? "未能连接本机办公室。请确认项目和 Node.js 仍在此 Mac 上，然后重试。" : String(diagnostic.prefix(600)), failed: true)
                     return
                 }
+                self.borrowedService = result?.borrowed == true
                 self.base = url
                 self.presentStatus("正在打开工作台…", failed: false)
                 self.browser.load(URLRequest(url: url))

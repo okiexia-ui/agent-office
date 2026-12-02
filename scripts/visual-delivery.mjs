@@ -72,12 +72,12 @@ export function visualPrompt(kind, request, tasks) {
 }
 
 export function visualOutcome(kind, text) {
-  const invalid = {status: 'paused', result: '模型返回的成果格式无效。请重试，或缩小要交付的内容范围。'};
+  const invalid = {status: 'failed', result: '模型返回的成果格式无效。请重试，或缩小要交付的内容范围。'};
   try {
     const raw = text.replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
     const data = JSON.parse(raw);
     if (typeof data?.need === 'string' && data.need.trim())
-      return {status: 'paused', result: '需要补充材料：' + data.need.trim().slice(0, 1500)};
+      return {status: 'blocked', result: '需要补充材料：' + data.need.trim().slice(0, 1500)};
     if (typeof data?.title !== 'string' || !data.title.trim() || data.title.length > 100) return invalid;
     const structured = kind === 'chart' || kind === 'table';
     const content = structured && typeof data.content !== 'string' ? JSON.stringify(data.content) : data.content;

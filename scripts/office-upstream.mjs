@@ -1,6 +1,7 @@
 // Local servers serve their own UI. In shared mode the Sites credential belongs to
 // the Node process, and only office data requests can use it.
-import {setManagedAgentEnabled, setOfficeMemberProfile, setOfficeMemberSeat} from '../worker/index.js';
+import {normalizeState, setManagedAgentEnabled, setOfficeMemberProfile, setOfficeMemberSeat} from '../worker/index.js';
+import {paperclipRead, paperclipResource} from '../worker/paperclip.js';
 import {localBucket} from './local-bucket.mjs';
 
 const response = (data, status = 200, headers = {}) =>
@@ -16,6 +17,7 @@ const methods = new Map([
   ['/api/chat', ['GET', 'POST']],
   ['/api/channel', ['GET', 'POST']],
   ['/api/steps', ['GET']],
+  ['/api/briefings', ['GET', 'POST']],
   ['/api/visuals', ['GET']]
 ]);
 
@@ -128,8 +130,10 @@ export function createOfficeUpstream(env, send = fetch) {
     origin: site.origin,
     async fetch(request) {
       const url = new URL(request.url);
+      const resource = paperclipResource(url.pathname);
       const allowed =
-        methods.get(url.pathname) || (/^\/api\/visuals\/[A-Za-z0-9_-]{1,64}$/.test(url.pathname) && ['GET']);
+        methods.get(url.pathname) ||
+        ((resource || /^\/api\/visuals\/[A-Za-z0-9_-]{1,64}$/.test(url.pathname)) && ['GET']);
       if (!allowed) return response({error: 'Unknown local office route.'}, 404);
       if (!allowed.includes(request.method))
         return response({error: 'Method not allowed.'}, 405, {Allow: allowed.join(', ')});
@@ -139,6 +143,13 @@ export function createOfficeUpstream(env, send = fetch) {
       )
         return response({error: 'Cross-origin requests are not allowed.'}, 403);
       try {
+        if (resource) {
+          // Older hosted offices already expose the native snapshot. Use it as the
+          // source of truth for this local view and preserve upstream failures.
+          const remote = await upstream('/api/state');
+          if (!remote.ok) return remote;
+          return paperclipRead(resource, url.searchParams, normalizeState(await remote.json()), response);
+        }
         if (url.pathname === '/api/sync' && legacySync) return await syncLegacy(request, url);
         const path = url.pathname === '/mcp' ? '/api/hermes/mcp' : url.pathname + url.search;
         const result = await upstream(path, {method: request.method, request});
@@ -155,7 +166,15 @@ export function createOfficeUpstream(env, send = fetch) {
   };
 }
 
-export async function localBackend(worker, dataDir, env = process.env, studioFetch, memberFiles, projects) {
+export async function localBackend(
+  worker,
+  dataDir,
+  env = process.env,
+  studioFetch,
+  memberFiles,
+  projects,
+  coordinator
+) {
   const remote = createOfficeUpstream(env);
   const bindings = remote
     ? {}
@@ -180,10 +199,15 @@ export async function localBackend(worker, dataDir, env = process.env, studioFet
               remoteOrigin: remote?.origin || null,
               ...(studioFetch && !remote ? {studio: true} : {}),
               ...(projects && !remote ? {workbench: true} : {}),
+              ...(coordinator && !remote ? {coordinator: true} : {}),
               ...(env.OFFICE_DESKTOP_RUNTIME && !remote ? {desktopRuntime: env.OFFICE_DESKTOP_RUNTIME} : {}),
               ...(memberFiles && !remote ? {fileTools: true} : {})
             })
           : response({error: 'Method not allowed.'}, 405);
+      if (path.startsWith('/api/coordinator/'))
+        return coordinator && !remote
+          ? coordinator.fetch(request)
+          : response({error: '此办公室没有本机 Coordinator。'}, 404);
       if (path === '/api/studio/projects' || path.startsWith('/api/studio/projects/'))
         return projects && !remote ? projects.fetch(request) : response({error: '此办公室没有本机项目工作台。'}, 404);
       if (path.startsWith('/api/studio/files/'))

@@ -37,7 +37,7 @@ mcp_servers:
 2. 调用 `office_list_tasks` 查询分配给自己的任务。
 3. 在获得任务执行授权后，调用 `office_claim_task` 领取任务。
 4. 执行期间每 30–60 秒调用 `office_heartbeat`，通过 `office_update_task` 上报实际进度。
-5. 完成时使用 `status=done`，在 `result` 中写入结果摘要；随后将心跳状态设为 `resting`。
+5. 成功交付使用 `done`，待验收使用 `reviewing`，缺少前置条件使用 `blocked`，执行失败使用 `failed`。在 `result` 写明交付结果或原因。停止执行后可将心跳设为 `resting`。
 
 | 工具 | 用途 |
 | --- | --- |
@@ -46,8 +46,8 @@ mcp_servers:
 | `office_heartbeat` | 上报真实状态和简短动态 |
 | `office_list_tasks` | 按成员或任务状态查询 |
 | `office_create_task` | 创建待领取任务；`request_id` 用于重试去重 |
-| `office_claim_task` | 领取任务或恢复暂停的任务 |
-| `office_update_task` | 上报进度、暂停或完成任务 |
+| `office_claim_task` | 领取任务或恢复指定的暂停、阻塞任务 |
+| `office_update_task` | 上报进度、验收状态、阻塞原因或最终结果 |
 | `office_get_messages` | 读取指定成员的聊天记录或待回复留言 |
 | `office_reply_message` | 回复一条指定留言，支持重试去重 |
 | `office_get_channel_messages` | 读取公共讨论或只读取点名自己的消息 |
@@ -56,7 +56,7 @@ mcp_servers:
 
 聊天功能需要 Agent 主动读取收件箱。注册和心跳响应包含私聊的 `pending_messages` / `message_ids`，以及公共讨论的 `channel_pending` / `channel_message_ids` / `channel_latest_sequence`；发布新版本后先重新加载 MCP 工具，再按 [Agent Chat 接入](CHAT.md) 收发消息。每个运行中的 Agent 使用独立、稳定的成员 ID，即可在同一个频道里围绕任务来回讨论。
 
-成员状态：`working`、`thinking`、`resting`。任务状态：`queued`、`active`、`paused`、`done`。每名成员同时最多有一个进行中的任务。
+成员状态：`working`、`thinking`、`resting`。任务状态：`queued`、`active`、`reviewing`、`blocked`、`paused`、`failed`、`done`。每名成员同时最多有一个进行中的任务。
 
 ## 排查
 

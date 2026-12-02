@@ -374,3 +374,18 @@ test('any member can move to a free desk, and the desk survives a restart', asyn
   await rpc('office_register_agent', {agent_id: 'agent-writer', name: '编辑', model: 'API'});
   assert.deepEqual(await seats(), {...before, 'pi-local': 'desk-07', 'agent-writer': 'desk-09'});
 });
+
+test('shared mode forwards briefing reads and operator writes to the configured office', async () => {
+  const {proxy, calls} = sharedOffice();
+  const res = await proxy.fetch(get('/api/briefings?date=2026-12-02'));
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).metrics, {due: 0, onTime: 0, rate: null});
+  const cross = await proxy.fetch(write('/api/briefings', {}, {Origin: 'https://elsewhere.example'}));
+  assert.equal(cross.status, 403);
+  const invalid = await proxy.fetch(write('/api/briefings', {}));
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(
+    calls.map(c => c.path),
+    ['/api/briefings', '/api/briefings']
+  );
+});

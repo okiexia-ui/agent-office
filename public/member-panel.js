@@ -56,7 +56,7 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
     $('member-project').hidden = !inProject;
     $('project-controls').hidden = !member;
     $('open-project-task').hidden = inProject || !canProject;
-    $('assign-task').hidden = inProject;
+    $('member-task-controls').hidden = inProject;
     $('back-to-chat').hidden = !inProject;
   }
   function listDeliveries() {

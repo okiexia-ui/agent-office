@@ -1,0 +1,663 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {isDeepStrictEqual} from 'node:util';
+import lockfile from 'proper-lockfile';
+import {validateCoordinatorCheck} from './coordinator-checks.mjs';
+
+const MAX_BUDGET = 10_000_000;
+const MAX_PLAN_CALLS = 3;
+const MAX_REPLANS = 1;
+const PLAN_FIELDS = [
+  'id',
+  'title',
+  'agent',
+  'depends_on',
+  'acceptance_criteria',
+  'max_attempts',
+  'token_budget',
+  'checks'
+];
+
+function invalid(message, status = 400) {
+  throw Object.assign(new Error(message), {status, statusCode: status});
+}
+function nonempty(value, label, max) {
+  if (typeof value !== 'string' || !value.trim() || value.length > max)
+    invalid(label + ' 必须是 1–' + max + ' 字符的文本。');
+  return value.trim();
+}
+function integer(value, label, max) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) invalid(label + ' 必须是 1–' + max + ' 的整数。');
+  return value;
+}
+function stringList(value, label, allowEmpty) {
+  if (!Array.isArray(value) || value.length > 32 || (!allowEmpty && value.length === 0))
+    invalid(label + ' 需要有效的数组。');
+  return value.map(v => nonempty(v, label, 1000));
+}
+function graphTask(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('任务必须是对象。');
+  const {id, title, agent, depends_on, acceptance_criteria, max_attempts, token_budget, checks = []} = raw;
+  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
+    invalid('任务 ID 必须是 1–64 位字母、数字、下划线或横线。');
+  if (!Array.isArray(checks) || checks.length > 16) invalid('checks 需要最多 16 项程序检查。');
+  for (const c of checks) validateCoordinatorCheck(c);
+  const deps = stringList(depends_on, 'depends_on', true);
+  if (new Set(deps).size !== deps.length) invalid('任务 ' + id + ' 存在重复依赖。');
+  return {
+    id,
+    title: nonempty(title, 'title', 500),
+    agent: nonempty(agent, 'agent', 64),
+    depends_on: deps,
+    acceptance_criteria: stringList(acceptance_criteria, 'acceptance_criteria', false),
+    max_attempts: integer(max_attempts, 'max_attempts', 10),
+    token_budget: integer(token_budget, 'token_budget', MAX_BUDGET),
+    checks: structuredClone(checks)
+  };
+}
+function fields(t) {
+  return Object.fromEntries(PLAN_FIELDS.map(k => [k, t[k]]));
+}
+function modelId(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+function externalChecks(tasks) {
+  return tasks.flatMap(t =>
+    t.checks.flatMap(c => {
+      if (c.type === 'link') return [new URL(c.url).href];
+      if (c.type === 'project_test') return ['project_test/' + c.session_id + '/' + c.run_id];
+      return [];
+    })
+  );
+}
+function available(w) {
+  return w.token_budget - w.tokens_used - w.inflight.reduce((n, op) => n + op.limit, 0);
+}
+function currentView(w) {
+  const {inflight, request_id, approved_links, plan_calls, planning_note, ...view} = w;
+  return {...structuredClone(view), tokens_reserved: inflight.reduce((n, op) => n + op.limit, 0)};
+}
+
+function makePlan(raw, w, members) {
+  if (!Array.isArray(raw?.tasks) || raw.tasks.length < 1 || raw.tasks.length > 32) invalid('计划须包含 1–32 个任务。');
+  const old = new Map(w.tasks.map(t => [t.id, t]));
+  const specs = new Map();
+  for (const item of raw.tasks) {
+    const task = graphTask(item);
+    if (specs.has(task.id)) invalid('重复任务 ID ' + task.id);
+    specs.set(task.id, task);
+  }
+  const reuse = new Map(),
+    visiting = new Set();
+  // The model may reference an unchanged completed dependency by ID. A removed branch remains in
+  // plan history, but cannot become a new delivery. Changing any transitive input invalidates all its consumers.
+  function canReuse(id) {
+    if (reuse.has(id)) return reuse.get(id);
+    if (visiting.has(id)) invalid('计划含有循环依赖：' + id);
+    const prior = old.get(id);
+    if (!specs.has(id)) {
+      if (prior?.status !== 'succeeded') invalid('找不到依赖任务 ' + id);
+      specs.set(id, fields(prior));
+    }
+    const spec = specs.get(id);
+    visiting.add(id);
+    let keep = prior?.status === 'succeeded' && isDeepStrictEqual(fields(prior), spec);
+    for (const dependency of spec.depends_on) {
+      if (!canReuse(dependency)) keep = false;
+    }
+    visiting.delete(id);
+    reuse.set(id, keep);
+    return keep;
+  }
+  for (const id of specs.keys()) canReuse(id);
+  if (specs.size > 32) invalid('计划不能超过 32 个任务。');
+  const history = new Map(
+    [...w.plans.flatMap(v => v.tasks), ...w.tasks].filter(t => t.attempts > 0).map(t => [t.id, t])
+  );
+  const tasks = Array.from(specs.values(), spec => {
+    if (reuse.get(spec.id)) return old.get(spec.id);
+    const member = members.find(m => m.id === spec.agent);
+    if (!member || !modelId(member.modelKey)) invalid('执行成员不可用：' + spec.agent);
+    if (
+      !members.some(m => m.id !== member.id && modelId(m.modelKey) && modelId(m.modelKey) !== modelId(member.modelKey))
+    )
+      invalid('任务 ' + spec.id + ' 找不到不同模型的审核人。');
+    const previous = history.get(spec.id);
+    if (
+      previous &&
+      (previous.attempts >= previous.max_attempts ||
+        spec.max_attempts > previous.max_attempts ||
+        previous.attempts >= spec.max_attempts)
+    )
+      invalid('任务 ' + spec.id + ' 的尝试次数已用尽或被提高，请用新的 ID 替换或拆分，同时更新依赖。');
+    if (previous && (spec.token_budget > previous.token_budget || previous.tokens_used >= spec.token_budget))
+      invalid('不能重置任务 ' + spec.id + ' 的经费上限，请替换任务。');
+    return {
+      ...spec,
+      status: 'pending',
+      attempts: previous?.attempts ?? 0,
+      tokens_used: previous?.tokens_used ?? 0,
+      artifact: null,
+      feedback:
+        previous?.status === 'succeeded' ? '计划或前置输入已更新，请基于本版输入重新产出。' : previous?.feedback || '',
+      reviewer: null,
+      execution_model: null,
+      review_model: null,
+      records: previous ? structuredClone(previous.records) : []
+    };
+  });
+  if (tasks.every(t => t.status === 'succeeded')) invalid('新计划须包含可执行任务。');
+  if (tasks.reduce((n, t) => n + (t.status === 'succeeded' ? 0 : t.token_budget - t.tokens_used), 0) > available(w))
+    invalid('任务预算总额超过目标剩余 token。');
+  if (w.approved_links !== null && externalChecks(tasks).some(resource => !w.approved_links.includes(resource)))
+    invalid('修订引入了未经批准的外部检查，请复用原计划的链接或项目测试回执。');
+  if (w.approved_links !== null) {
+    const oldEvidence = new Map();
+    function validEvidence(id) {
+      if (oldEvidence.has(id)) return oldEvidence.get(id);
+      const prior = old.get(id);
+      const ok =
+        prior?.status === 'succeeded' &&
+        (!specs.has(id) || isDeepStrictEqual(fields(prior), specs.get(id))) &&
+        prior.depends_on.every(validEvidence);
+      oldEvidence.set(id, ok);
+      return ok;
+    }
+    for (const original of w.approved_requirements ?? w.tasks) {
+      if (validEvidence(original.id)) continue;
+      const covered = tasks.some(
+        task =>
+          task.status !== 'succeeded' &&
+          original.acceptance_criteria.every(text => task.acceptance_criteria.includes(text)) &&
+          original.checks.every(check => task.checks.some(c => isDeepStrictEqual(c, check)))
+      );
+      if (!covered) invalid('替换任务或汇总节点必须完整保留原任务 ' + original.id + ' 批准的验收标准和程序检查。');
+    }
+  }
+  return tasks;
+}
+
+export async function openCoordinator({
+  dir,
+  members,
+  plan,
+  execute,
+  review,
+  check,
+  now = Date.now,
+  signal: externalSignal
+}) {
+  await fs.mkdir(dir, {recursive: true, mode: 0o700});
+  const file = path.join(dir, 'coordinator.json');
+  const controller = new AbortController();
+  const signal = externalSignal ? AbortSignal.any([externalSignal, controller.signal]) : controller.signal;
+  let ticking;
+  async function load() {
+    let raw;
+    try {
+      raw = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (error.code === 'ENOENT') return {version: 1, workflows: []};
+      throw error;
+    }
+    const data = JSON.parse(raw);
+    if (data.version !== 1 || !Array.isArray(data.workflows)) throw Error('无法读取 Coordinator 数据版本。');
+    return data;
+  }
+  async function mutate(fn) {
+    const unlock = await lockfile.lock(file + '.writer', {
+      realpath: false,
+      lockfilePath: file + '.write-lock',
+      retries: {retries: 100, minTimeout: 4, maxTimeout: 100, randomize: true}
+    });
+    try {
+      const db = await load();
+      const value = fn(db.workflows);
+      if (value !== undefined) {
+        const temp = file + '.' + randomUUID() + '.tmp';
+        try {
+          await fs.writeFile(temp, JSON.stringify(db), {mode: 0o600, flag: 'wx', flush: true});
+          await fs.rename(temp, file);
+        } finally {
+          await fs.unlink(temp).catch(e => {
+            if (e.code !== 'ENOENT') throw e;
+          });
+        }
+      }
+      return value;
+    } finally {
+      await unlock();
+    }
+  }
+  function event(w, type, message, extra = {}) {
+    w.history.push({at: now(), event: type, message, ...extra});
+    w.updated_at = now();
+    w.revision++;
+  }
+  function lookup(rows, id) {
+    const w = rows.find(w => w.id === id);
+    if (!w) invalid('找不到目标。', 404);
+    return w;
+  }
+  function attention(w, reason) {
+    w.status = 'needs_attention';
+    w.reason = reason;
+    event(w, 'needs_attention', reason);
+  }
+  function replan(w, reason) {
+    w.reason = reason;
+    if (w.replans >= MAX_REPLANS || available(w) < 1) return attention(w, reason + '；自动重规划或 token 预算已用尽。');
+    w.replans++;
+    w.planning_note = reason;
+    w.plan_calls = 0;
+    w.status = 'replanning';
+    event(w, 'replanning', reason);
+  }
+  function planFailure(w, reason) {
+    w.reason = reason;
+    event(w, 'plan_rejected', reason);
+    if (w.plan_calls >= MAX_PLAN_CALLS || available(w) < 1) attention(w, '规划未通过：' + reason);
+  }
+  function failTask(w, t, reason) {
+    t.feedback = reason;
+    t.records.at(-1).reason = reason;
+    t.records.at(-1).passed = false;
+    t.status = t.attempts >= t.max_attempts || t.tokens_used >= t.token_budget ? 'failed' : 'ready';
+    event(w, 'task_rejected', reason, {task_id: t.id, attempt: t.attempts});
+  }
+  function reserve(w, kind, limit, t = null, member = null) {
+    const op = {
+      id: randomUUID(),
+      kind,
+      limit,
+      task_id: t?.id ?? null,
+      member_id: member?.id ?? null,
+      modelKey: member?.modelKey ?? null
+    };
+    w.inflight.push(op);
+    event(
+      w,
+      kind + '_started',
+      kind === 'plan'
+        ? 'Coordinator 正在生成任务图。'
+        : kind === 'execute'
+          ? '成员开始执行任务。'
+          : kind === 'check'
+            ? '正在进行程序检查。'
+            : '独立模型开始验收。',
+      {task_id: op.task_id, member: op.member_id, limit}
+    );
+    return op;
+  }
+  function settle(w, op, usage, estimated = false) {
+    const i = w.inflight.findIndex(x => x.id === op.id);
+    if (i === -1) return false;
+    w.inflight.splice(i, 1);
+    const cost = Number.isSafeInteger(usage) && usage >= 0 ? usage : op.limit;
+    w.tokens_used += cost;
+    const t = w.tasks.find(t => t.id === op.task_id);
+    if (t) {
+      t.tokens_used += cost;
+      if (t.records.length) t.records.at(-1).tokens_used = (t.records.at(-1).tokens_used || 0) + cost;
+    }
+    if (op.kind !== 'check')
+      event(w, 'usage', '已结算本次模型调用。', {
+        kind: op.kind,
+        task_id: op.task_id,
+        tokens: cost,
+        limit: op.limit,
+        estimated: estimated || !Number.isSafeInteger(usage)
+      });
+    if (cost > op.limit) {
+      attention(w, '模型服务报告的 token 用量超过本次授权。');
+    }
+    return true;
+  }
+  const create = async ({goal, token_budget, request_id} = {}) => {
+    goal = nonempty(goal, '目标', 8000);
+    integer(token_budget, 'token_budget', MAX_BUDGET);
+    if (request_id !== undefined) request_id = nonempty(request_id, 'request_id', 128);
+    return mutate(rows => {
+      const prior = request_id && rows.find(w => w.request_id === request_id);
+      if (prior) {
+        if (prior.goal !== goal || prior.token_budget !== token_budget) invalid('request_id 已用于另一目标。', 409);
+        return currentView(prior);
+      }
+      const at = now();
+      const w = {
+        id: randomUUID(),
+        request_id,
+        goal,
+        token_budget,
+        tokens_used: 0,
+        status: 'planning',
+        revision: 0,
+        plan_version: 0,
+        plan_calls: 0,
+        replans: 0,
+        approved_links: null,
+        inflight: [],
+        tasks: [],
+        plans: [],
+        history: [],
+        reason: '',
+        created_at: at,
+        updated_at: at
+      };
+      rows.push(w);
+      event(w, 'created', '已提交目标。');
+      return currentView(w);
+    });
+  };
+  const act = async (id, {action, note, revision, plan_version} = {}) =>
+    mutate(rows => {
+      const w = lookup(rows, id);
+      if (w.inflight.length) invalid('仍有模型调用正在结算，请刷新后再操作。', 409);
+      if (
+        (revision !== undefined && w.revision !== revision) ||
+        (plan_version !== undefined && plan_version !== w.plan_version)
+      )
+        invalid('目标版本有变化，请刷新后操作。', 409);
+      if (action === 'approve' && w.status === 'awaiting_approval') {
+        w.status = 'running';
+        w.approved_links = externalChecks(w.tasks);
+        w.approved_requirements = w.tasks.map(({id, acceptance_criteria, checks}) => ({
+          id,
+          acceptance_criteria,
+          checks
+        }));
+        w.reason = '';
+        event(w, 'approved', '用户批准了第 ' + w.plan_version + ' 版计划。');
+      } else if (action === 'accept' && w.status === 'awaiting_acceptance') {
+        w.status = 'delivered';
+        event(w, 'delivered', '用户验收通过，已交付。');
+      } else if (
+        action === 'reject' &&
+        ['awaiting_approval', 'awaiting_acceptance', 'needs_attention'].includes(w.status)
+      ) {
+        const reason = nonempty(note, '退回原因', 2000);
+        if (available(w) < 1) invalid('此目标的 token 已用尽。', 409);
+        // A human-requested change may revise completed outputs; their full prior versions stay in plans.
+        if (w.plan_version) w.plans.push({version: w.plan_version, at: now(), tasks: structuredClone(w.tasks), reason});
+        w.tasks = [];
+        w.approved_links = null;
+        w.approved_requirements = null;
+        w.planning_note = reason;
+        w.plan_calls = 0;
+        w.status = 'planning';
+        w.reason = reason;
+        event(w, 'returned', reason);
+      } else invalid('当前状态不能执行该操作。', 409);
+      return currentView(w);
+    });
+
+  async function nextBatch(id, roster) {
+    return mutate(rows => {
+      const w = lookup(rows, id);
+      if (w.status === 'planning' || w.status === 'replanning') {
+        if (new Set(roster.map(m => modelId(m.modelKey)).filter(Boolean)).size < 2) {
+          attention(w, '请配置使用不同模型的执行成员和独立验收成员。');
+          return [];
+        }
+        const remaining = available(w),
+          limit = Math.min(16000, Math.floor(remaining / 3));
+        if (limit < 1) {
+          attention(w, '剩余 token 不足以规划并执行任务。');
+          return [];
+        }
+        w.plan_calls++;
+        const op = reserve(w, 'plan', limit);
+        return [
+          {
+            op,
+            input: {
+              goal: w.goal,
+              members: roster,
+              previous: w.tasks.length ? w.tasks : w.plans.at(-1)?.tasks || [],
+              feedback: [...new Set([w.planning_note, w.reason].filter(Boolean))].join('\n'),
+              budget: available(w),
+              limit
+            }
+          }
+        ];
+      }
+      if (w.status !== 'running') return;
+      const failed = w.tasks.find(t => t.status === 'failed');
+      if (failed) {
+        replan(w, failed.title + '：' + failed.feedback);
+        return [];
+      }
+      if (w.tasks.every(t => t.status === 'succeeded')) {
+        w.status = 'awaiting_acceptance';
+        w.reason = '';
+        event(w, 'awaiting_acceptance', '所有任务均已通过验收，等待用户最终确认。');
+        return [];
+      }
+      const succeeded = new Set(w.tasks.filter(t => t.status === 'succeeded').map(t => t.id));
+      for (const t of w.tasks)
+        if (t.status === 'pending' && t.depends_on.every(d => succeeded.has(d))) {
+          t.status = 'ready';
+          event(w, 'ready', '所有前置任务均已成功。', {task_id: t.id});
+        }
+      const batch = [],
+        busy = new Set();
+      // Review work already produced before starting additional work. One job per member per wave.
+      for (const t of w.tasks.filter(t => t.status === 'reviewing').concat(w.tasks.filter(t => t.status === 'ready'))) {
+        const checking = t.status === 'reviewing' && !t.check_result;
+        if (checking) {
+          const op = reserve(w, 'check', 0, t);
+          batch.push({op, input: {task: structuredClone(t), artifact: t.artifact}});
+          continue;
+        }
+        const evaluating = t.status === 'reviewing',
+          kind = evaluating ? 'review' : 'execute';
+        const candidates = roster.filter(
+          m =>
+            modelId(m.modelKey) &&
+            (evaluating ? m.id !== t.agent && modelId(m.modelKey) !== modelId(t.execution_model) : m.id === t.agent)
+        );
+        if (!candidates.length) {
+          t.status = 'failed';
+          t.feedback = evaluating ? '没有可用的不同模型进行独立审核。' : '执行成员当前不可用。';
+          event(w, 'task_failed', t.feedback, {task_id: t.id});
+          continue;
+        }
+        const member = candidates.find(m => !busy.has(m.id));
+        if (!member) continue;
+        const remaining = t.token_budget - t.tokens_used,
+          limit = Math.min(available(w), evaluating ? remaining : Math.floor((remaining * 2) / 3));
+        if (limit < 1) {
+          t.status = 'failed';
+          t.feedback = '剩余 token 不足以完成此任务和验收。';
+          event(w, 'task_failed', t.feedback, {task_id: t.id});
+          continue;
+        }
+        busy.add(member.id);
+        if (evaluating) {
+          t.reviewer = member.id;
+        } else {
+          t.status = 'running';
+          t.attempts++;
+          t.artifact = null;
+          t.check_result = null;
+          t.reviewer = null;
+          t.review_model = null;
+          t.execution_model = null;
+          t.records.push({attempt: t.attempts, at: now(), agent: member.id});
+        }
+        const op = reserve(w, kind, limit, t, member);
+        const deps = w.tasks
+          .filter(v => t.depends_on.includes(v.id))
+          .map(({id, title, artifact}) => ({id, title, artifact}));
+        batch.push({
+          op,
+          input: {
+            goal: w.goal,
+            task: structuredClone(t),
+            member,
+            dependencies: deps,
+            feedback: t.feedback,
+            artifact: t.artifact,
+            checks: t.check_result,
+            limit
+          }
+        });
+      }
+      if (!batch.length && !w.tasks.some(t => t.status === 'failed'))
+        attention(w, '当前计划无法调度，请检查依赖与成员。');
+      return batch;
+    });
+  }
+
+  async function complete(id, op, result, error, roster) {
+    await mutate(rows => {
+      const w = lookup(rows, id);
+      const usage = op.kind === 'check' ? 0 : error ? error.usage : result?.usage;
+      if (!settle(w, op, usage, error?.usageEstimated)) return;
+      const t = w.tasks.find(t => t.id === op.task_id);
+      // Other calls already reserved in this wave may still return valid outputs after a provider overrun.
+      if (Number.isSafeInteger(usage) && usage > op.limit) {
+        if (t) {
+          t.status = 'failed';
+          t.feedback = w.reason;
+          Object.assign(t.records.at(-1), {passed: false, reason: w.reason});
+        }
+        return true;
+      }
+      let reason;
+      try {
+        if (error) throw error;
+        if (op.kind === 'plan') {
+          const tasks = makePlan(result?.value, w, roster);
+          const automatic = w.status === 'replanning';
+          if (w.tasks.length)
+            w.plans.push({version: w.plan_version, at: now(), tasks: structuredClone(w.tasks), reason: w.reason});
+          w.tasks = tasks;
+          w.plan_version++;
+          w.reason = '';
+          w.status = automatic ? 'running' : 'awaiting_approval';
+          event(w, 'plan_validated', '第 ' + w.plan_version + ' 版任务图已通过程序校验。');
+        } else if (op.kind === 'execute') {
+          t.artifact = nonempty(result?.value, '交付内容', 100000);
+          t.execution_model = modelId(result.modelKey || op.modelKey);
+          t.status = 'reviewing';
+          const r = t.records.at(-1);
+          r.artifact = t.artifact;
+          r.execution_model = t.execution_model;
+          event(w, 'artifact_submitted', '已提交本次产出。', {task_id: t.id, attempt: t.attempts});
+        } else if (op.kind === 'check') {
+          if (typeof result?.passed !== 'boolean') throw Error('程序检查未提供判断。');
+          const verdict = {passed: result.passed, reason: nonempty(result.reason, '程序检查结果', 4000)};
+          t.check_result = verdict;
+          t.records.at(-1).checks = verdict;
+          if (!verdict.passed) throw Error(verdict.reason);
+          event(w, 'checks_passed', verdict.reason, {task_id: t.id, attempt: t.attempts});
+        } else {
+          const model = modelId(result?.modelKey || op.modelKey);
+          t.review_model = model;
+          const r = t.records.at(-1);
+          r.reviewer = op.member_id;
+          r.review_model = model;
+          if (!model || model === modelId(t.execution_model) || op.member_id === t.agent)
+            throw Error('执行与审核使用了相同模型或成员。');
+          const verdict = result?.value;
+          if (typeof verdict?.passed !== 'boolean') throw Error('验收模型未提供通过判断。');
+          const explanation = nonempty(verdict.reason, '验收理由', 4000);
+          if (!verdict.passed) throw Error(explanation);
+          t.status = 'succeeded';
+          t.feedback = explanation;
+          r.passed = true;
+          r.reason = explanation;
+          event(w, 'task_succeeded', explanation, {task_id: t.id, attempt: t.attempts, reviewer: op.member_id});
+        }
+      } catch (e) {
+        reason = String(e?.message || '调用失败。').slice(0, 3000);
+      }
+      if (reason) {
+        if (op.kind === 'plan') planFailure(w, reason);
+        else failTask(w, t, reason);
+      }
+      return true;
+    });
+  }
+  async function recover() {
+    await mutate(rows => {
+      let recovered = false;
+      for (const w of rows)
+        for (const op of [...w.inflight]) {
+          recovered = true;
+          settle(w, op, undefined);
+          const why = '服务重启时未收到上一轮结果。';
+          event(w, 'interrupted', why, {task_id: op.task_id, reserved_tokens: op.limit});
+          if (w.status === 'needs_attention') continue;
+          if (op.kind === 'plan') planFailure(w, why);
+          else if (op.kind === 'execute')
+            failTask(
+              w,
+              w.tasks.find(t => t.id === op.task_id),
+              why
+            );
+          // Non-mutating checks and independent reviews can resume against the same persisted artifact.
+        }
+      return recovered || undefined;
+    });
+  }
+  async function dispatch() {
+    let unlock;
+    try {
+      unlock = await lockfile.lock(file + '.dispatcher', {
+        realpath: false,
+        lockfilePath: file + '.tick-lock',
+        stale: 30000,
+        update: 10000
+      });
+    } catch (error) {
+      if (error.code === 'ELOCKED') return;
+      throw error;
+    }
+    try {
+      await recover();
+      for (const {id} of (await load()).workflows) {
+        while (!signal.aborted) {
+          const state = (await load()).workflows.find(w => w.id === id);
+          if (!['planning', 'replanning', 'running'].includes(state.status)) break;
+          const roster = await members();
+          const batch = await nextBatch(id, roster);
+          if (!batch) break;
+          const jobs = await Promise.allSettled(
+            batch.map(async ({op, input}) => {
+              let result, error;
+              try {
+                const fn = {plan, execute, review, check}[op.kind];
+                result = await fn({...input, operationId: op.id, signal});
+              } catch (e) {
+                error = e;
+              }
+              await complete(id, op, result, error, roster);
+            })
+          );
+          const failure = jobs.find(r => r.status === 'rejected');
+          if (failure) throw failure.reason;
+        }
+      }
+    } finally {
+      await unlock();
+    }
+  }
+  return {
+    list: async () => (await load()).workflows.map(currentView),
+    create,
+    act,
+    tick() {
+      if (signal.aborted) return Promise.resolve();
+      return (ticking ??= dispatch().finally(() => {
+        ticking = undefined;
+      }));
+    },
+    async close() {
+      controller.abort();
+      await ticking;
+    }
+  };
+}

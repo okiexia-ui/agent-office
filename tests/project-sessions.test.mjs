@@ -322,6 +322,17 @@ test('an external project can be claimed through MCP, report a real step, surviv
   await api.close();
   api = await openProjectSessions(options);
   assert.equal((await officeCall('office_list_tasks', {agent_id: agentId})).tasks.length, 1);
+  for (const status of ['blocked', 'active', 'reviewing']) {
+    await officeCall('office_update_task', {agent_id: agentId, task_id: task.id, status, result: status});
+    const {session: current} = await (await request(api, '/' + session.id)).json();
+    assert.equal(current.status, 'running');
+    assert.equal(current.turns[0].dispatchStatus, status);
+    if (status !== 'active') {
+      const {sessions} = await (await request(api, '')).json();
+      assert.equal(sessions[0].progress.operation, status);
+      assert.equal(current.turns[0].reply, status);
+    }
+  }
   await officeCall('office_update_task', {
     agent_id: agentId,
     task_id: task.id,
@@ -333,9 +344,67 @@ test('an external project can be claimed through MCP, report a real step, surviv
   assert.equal(finished.turns[0].reply, '检查完成，安装命令有效。');
   assert.deepEqual(finished.turns[0].changes, []);
   await request(api, '/' + session.id + '/messages', 'POST', {content: '下一项', requestId: 'next'});
+  const {task: second} = await officeCall('office_claim_task', {agent_id: agentId});
+  await officeCall('office_update_task', {agent_id: agentId, task_id: second.id, status: 'failed', result: 'HTTP 403'});
+  const {session: failed} = await (await request(api, '/' + session.id)).json();
+  assert.equal(failed.status, 'idle');
+  assert.equal(failed.turns.at(-1).status, 'failed');
+  assert.equal(failed.turns.at(-1).error, 'HTTP 403');
+  await request(api, '/' + session.id + '/messages', 'POST', {content: '暂停任务', requestId: 'stop'});
   await api.stopAgent(agentId);
   index = await (await request(api, '')).json();
   assert.equal(index.sessions[0].progress, null);
   const {tasks} = await officeCall('office_list_tasks', {agent_id: agentId});
-  assert.equal(tasks.find(t => t.status !== 'done')?.status, 'paused');
+  assert.equal(tasks.find(t => !['done', 'failed'].includes(t.status))?.status, 'paused');
+});
+
+test('coordinator project_test accepts only an observed successful run on the same current project snapshot', async t => {
+  const {root, dir} = await temp(t);
+  const {createCoordinatorRuntime} = await import('../scripts/coordinator-runtime.mjs');
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({scripts: {test: 'node verify.cjs'}}));
+  const program = path.join(root, 'verify.cjs');
+  await fs.writeFile(program, 'process.exitCode=0');
+  const options = {dir, localAvailable: () => true, generate: async () => 'not used'};
+  let api = await openProjectSessions(options);
+  t.after(() => api.close());
+  const {session} = await (
+    await request(api, '', 'POST', {projectPath: root, requestId: 'verified-test', title: 'Fixture'})
+  ).json();
+  const route = '/' + session.id + '/checks';
+  const runtime = createCoordinatorRuntime({
+    profiles: () => [],
+    localModel: () => null,
+    projectTest: (id, run) => api.testEvidence(id, run)
+  });
+  const result = run =>
+    runtime.check({
+      task: {checks: [{type: 'project_test', session_id: session.id, run_id: run}]},
+      artifact: 'model text claims tests passed'
+    });
+  async function runTest() {
+    const post = await request(api, route, 'POST', {command: 'npm test'});
+    assert.equal(post.status, 202);
+    const {run} = await post.json();
+    for (let i = 0; i < 150; i++) {
+      const {run: latest} = await (await request(api, route)).json();
+      if (latest.status !== 'running') return {run: run.id, ...latest};
+      await delay(30);
+    }
+    assert.fail('npm test did not complete');
+  }
+  const wrong = 'f6640473-d31e-46bb-baf2-f861d76333ea';
+  assert.equal((await result(wrong)).passed, false);
+  const first = await runTest();
+  assert.equal(first.exitCode, 0);
+  assert.equal((await result(first.id)).passed, true);
+  await api.close();
+  api = await openProjectSessions(options);
+  assert.equal((await result(first.id)).passed, true);
+  await fs.writeFile(program, 'process.exitCode=1');
+  assert.equal((await result(first.id)).passed, false);
+  const second = await runTest();
+  assert.equal(second.exitCode, 1);
+  assert.equal((await result(first.id)).passed, false);
+  assert.match((await result(second.id)).reason, /退出码 1/);
+  assert.equal((await api.testEvidence(wrong, second.id)).passed, false);
 });

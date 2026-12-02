@@ -86,11 +86,11 @@
 }
 .unified-office
   .workbench:not(.results-expanded):not(.visual-overlay)
-  :is(.visual-tabs, #visual-content, #panel-steps, #panel-tasks) {
+  :is(.visual-tabs, #visual-content, #panel-steps, #panel-tasks, #panel-briefings, #panel-coordinator) {
   display: none;
 }
 /* Tasks open the expanded view on the 任务 tab, so the compact strip keeps the scene large. */
-.unified-office #open-tasks {
+.unified-office :is(#open-tasks, #open-coordinator) {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 2px 9px;
@@ -101,7 +101,7 @@
   color: var(--green);
   font-weight: 600;
 }
-.unified-office :is(.results-expanded, .visual-overlay) #open-tasks {
+.unified-office :is(.results-expanded, .visual-overlay) :is(#open-tasks, #open-coordinator) {
   display: none;
 }
 .unified-office .workbench:not(.results-expanded):not(.visual-overlay) #panel-results {

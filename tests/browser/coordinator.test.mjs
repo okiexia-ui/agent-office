@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {chromium} from 'playwright-core';
+import {openCoordinator} from '../../scripts/coordinator-engine.mjs';
+import {coordinatorService} from '../../scripts/coordinator-service.mjs';
+import {startOfficeServer} from '../../scripts/dev.mjs';
+import {localBucket} from '../../scripts/local-bucket.mjs';
+import {callTool} from '../../worker/index.js';
+
+test(
+  'Coordinator exposes the plan and final gates; a rejected first attempt returns through the real scheduler',
+  {timeout: 60000},
+  async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-coordinator-ui-'));
+    const members = async () => [
+      {id: 'writer', name: '编辑', modelKey: 'writer-model'},
+      {id: 'critic', name: '审校', modelKey: 'critic-model'}
+    ];
+    const release = Promise.withResolvers();
+    let calls = 0;
+    const first = {
+      id: 'outline',
+      title: '拟定提纲',
+      agent: 'writer',
+      depends_on: [],
+      acceptance_criteria: ['有两个论点'],
+      max_attempts: 2,
+      token_budget: 500
+    };
+    const second = {
+      id: 'report',
+      title: '合并成稿',
+      agent: 'critic',
+      depends_on: ['outline'],
+      acceptance_criteria: ['交付正文'],
+      max_attempts: 1,
+      token_budget: 500
+    };
+    const report = '<article>交付的正文</article>';
+    const engine = await openCoordinator({
+      dir,
+      members,
+      plan: async () => ({value: {tasks: [first, second]}, usage: 30}),
+      execute: async ({task, member, dependencies, feedback}) => {
+        calls++;
+        if (task.id === 'outline' && task.attempts === 1) await release.promise;
+        if (task.id === 'outline' && task.attempts === 2) assert.equal(feedback, '请增加一个论点');
+        if (task.id === 'report') assert.match(dependencies[0].artifact, /修订/);
+        return {
+          value: task.id === 'report' ? report : task.attempts === 1 ? '初稿' : '修订提纲',
+          usage: 10,
+          modelKey: member.modelKey
+        };
+      },
+      check: async () => ({passed: true, reason: '格式正确'}),
+      review: async ({task, member}) => ({
+        value: {
+          passed: task.id !== 'outline' || task.attempts === 2,
+          reason: task.id === 'outline' && task.attempts === 1 ? '请增加一个论点' : '符合标准'
+        },
+        usage: 8,
+        modelKey: member.modelKey
+      })
+    });
+    const coordinator = coordinatorService({engine, members});
+    coordinator.start();
+    const env = {BUCKET: await localBucket(dir), OFFICE_LOCAL: true};
+    for (const {id, name} of await members()) await callTool('office_register_agent', {agent_id: id, name}, env);
+    const server = await startOfficeServer({stateDir: dir, env: {OFFICE_PORT: '0'}, coordinator});
+    let browser;
+    t.after(async () => {
+      release.resolve();
+      await browser?.close();
+      await coordinator.close();
+      await server.close();
+      await fs.rm(dir, {recursive: true, force: true});
+    });
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+      args: ['--enable-unsafe-swiftshader']
+    });
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}});
+    page.setDefaultTimeout(15000);
+    await page.goto(server.url);
+    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    // The engine accepted the first POST, but the browser never received its acknowledgement.
+    let dropped = false;
+    await page.route('**/api/coordinator/goals', async route => {
+      if (!dropped && route.request().method() === 'POST') {
+        dropped = true;
+        assert.equal((await route.fetch()).status(), 201);
+        await route.abort();
+      } else await route.continue();
+    });
+    await page.getByLabel('一句话目标').fill('准备一份内部摘要');
+    await page.getByRole('button', {name: '生成计划'}).click();
+    await page.locator('#coordinator-action-error').waitFor();
+    assert.equal(await page.getByLabel('一句话目标').inputValue(), '准备一份内部摘要');
+    await page.getByRole('button', {name: '生成计划'}).click();
+    const panel = page.locator('#panel-coordinator');
+    await panel.getByText('待批准计划', {exact: true}).waitFor();
+    assert.equal(calls, 0);
+    assert.equal((await engine.list()).length, 1);
+    await panel.getByText('查看计划 JSON', {exact: true}).click();
+    await panel.locator('pre').filter({hasText: 'acceptance_criteria'}).waitFor();
+    await panel.getByRole('button', {name: 'outline', exact: true}).click();
+    await panel.getByText('有两个论点', {exact: true}).waitFor();
+    await panel.getByRole('button', {name: '批准计划并执行'}).click();
+    await page
+      .locator('#work-strip')
+      .getByText(/执行目标任务/)
+      .waitFor({state: 'attached'});
+    release.resolve();
+    await panel.getByText('待终验', {exact: true}).waitFor();
+    assert.equal(calls, 3);
+    await panel.getByText('最终交付物', {exact: true}).waitFor();
+    assert.equal(await panel.locator('.coordinator-delivery pre').innerText(), report);
+    assert.equal(await panel.locator('.coordinator-delivery article').count(), 0);
+    const review = panel.locator('details[data-key="records:outline"]');
+    await review.locator('summary').first().click();
+    await review.getByText(/第 1 次/).click();
+    await review.getByText('请增加一个论点', {exact: true}).waitFor();
+    const link = panel.getByRole('link', {name: /下载交付文件/});
+    const download = await page.request.get(await link.getAttribute('href').then(p => new URL(p, server.url).href));
+    assert.equal(download.status(), 200);
+    assert.match(await download.text(), /<article>交付的正文<\/article>/);
+    await panel.getByRole('button', {name: '验收并交付'}).click();
+    await panel.getByText('已交付', {exact: true}).waitFor();
+    const [saved] = await engine.list();
+    assert.equal(saved.status, 'delivered');
+    assert.equal(saved.tasks[0].review_model, 'critic-model');
+    assert.deepEqual((await callTool('office_get_state', {}, env)).tasks, []);
+    await page.setViewportSize({width: 390, height: 844});
+    await page.reload();
+    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await panel.getByText('已交付', {exact: true}).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    await page.locator('#close-visual').click();
+    await page.goto(server.url + '/?demo=1');
+    assert.equal(await page.locator('#tab-coordinator').isHidden(), true);
+  }
+);

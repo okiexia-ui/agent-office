@@ -2075,9 +2075,11 @@ summary:focus-visible {
 .task-item.is-active .task-stage {
   color: var(--green);
 }
+.task-item.is-blocked .task-stage,
 .task-item.is-paused .task-stage {
   color: #a07a32;
 }
+.task-item.is-failed .task-stage,
 .task-priority {
   color: #b35741;
 }
@@ -2106,6 +2108,7 @@ summary:focus-visible {
   height: 100%;
   background: var(--green);
 }
+.task-item.is-blocked .task-progress i,
 .task-item.is-paused .task-progress i {
   background: #c09b56;
 }
@@ -2197,5 +2200,261 @@ summary:focus-visible {
 @media (max-width: 520px) {
   .task-form-row {
     grid-template-columns: 1fr;
+  }
+}
+
+.briefing-head,
+.briefing-card header,
+.briefing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+#panel-briefings button {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--green);
+}
+#briefing-form:not([hidden]),
+#briefing-roles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+  gap: 8px;
+}
+#briefing-form {
+  margin: 12px 0;
+}
+#briefing-roles,
+.briefing-actions {
+  grid-column: 1 / -1;
+}
+#briefing-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+#briefing-form input,
+#briefing-form select {
+  min-width: 0;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 5px;
+}
+.briefing-card {
+  border-top: 1px solid var(--line);
+  padding: 10px 0;
+  overflow-wrap: anywhere;
+}
+.briefing-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.briefing-card header strong,
+.briefing-card a {
+  color: var(--green);
+}
+.briefing-card p,
+.briefing-card details {
+  font-size: 12px;
+  margin: 6px 0;
+}
+.briefing-card summary {
+  cursor: pointer;
+}
+.briefing-card pre {
+  white-space: pre-wrap;
+  font: inherit;
+}
+
+/* Goal planning and independent reviews in the local Coordinator panel. */
+#panel-coordinator {
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+#panel-coordinator h3,
+#panel-coordinator h4,
+#panel-coordinator p {
+  margin: 0;
+}
+#panel-coordinator h3 {
+  font-size: 16px;
+  line-height: 1.45;
+}
+#panel-coordinator h4 {
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+#panel-coordinator pre {
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}
+#panel-coordinator details > summary {
+  cursor: pointer;
+  padding: 5px 0;
+}
+#panel-coordinator label {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+}
+#panel-coordinator :is(input, textarea, select) {
+  font: inherit;
+  background: var(--surface);
+  color: var(--ink);
+  min-width: 0;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+#panel-coordinator textarea {
+  resize: vertical;
+}
+#panel-coordinator :is(button, .coordinator-delivery a) {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  color: var(--green);
+  font-size: 12px;
+}
+#panel-coordinator :is(.coordinator-primary, #coordinator-form button) {
+  font-weight: 600;
+  background: var(--pale);
+  border-color: var(--green);
+}
+#coordinator-new {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 6px;
+  margin-bottom: 10px;
+}
+#coordinator-form {
+  display: grid;
+  gap: 8px;
+  padding: 5px 0;
+}
+.coordinator-form-row {
+  display: flex;
+  gap: 12px;
+  align-items: end;
+  flex-wrap: wrap;
+}
+.coordinator-form-row input {
+  max-width: 180px;
+}
+.coordinator-goal-select {
+  margin-bottom: 12px;
+}
+.coordinator-goal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 6px;
+}
+#coordinator-goal > :not(:first-child) {
+  margin-top: 10px;
+}
+.coordinator-meta,
+.coordinator-task summary small {
+  color: var(--muted);
+  font-size: 12px;
+}
+.coordinator-status {
+  white-space: nowrap;
+  font-size: 11px;
+  padding: 2px 6px;
+  line-height: 1.5;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.coordinator-status:is(
+  [data-state='awaiting_approval'],
+  [data-state='awaiting_acceptance'],
+  [data-state='delivered'],
+  [data-state='succeeded']
+) {
+  background: var(--pale);
+  color: var(--green);
+}
+.coordinator-status:is([data-state='failed'], [data-state='needs_attention']) {
+  color: var(--ink);
+  border-style: dashed;
+}
+.coordinator-reason {
+  padding-left: 8px;
+  border-left: 2px solid var(--green);
+}
+.coordinator-graph > ol {
+  padding: 0;
+  list-style: none;
+  margin: 0;
+}
+.coordinator-graph > ol > li {
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.coordinator-task > summary {
+  font-weight: 600;
+}
+.coordinator-task > summary > * {
+  margin-left: 7px;
+  font-weight: 400;
+}
+.coordinator-task[open] > :not(summary) {
+  margin: 5px 0;
+}
+.coordinator-task ul {
+  padding-left: 20px;
+}
+.coordinator-edges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+#panel-coordinator .coordinator-edges button {
+  padding: 1px 5px;
+}
+.coordinator-delivery {
+  padding: 10px;
+  background: var(--bubble);
+  border-radius: 7px;
+}
+.coordinator-delivery a {
+  display: inline-block;
+  margin-top: 6px;
+  background: var(--surface);
+}
+.coordinator-actions {
+  display: flex;
+  align-items: start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.coordinator-actions details[open] {
+  flex-basis: 100%;
+}
+.coordinator-actions textarea {
+  margin-bottom: 5px;
+}
+#panel-coordinator .inline-error {
+  margin: 8px 0;
+}
+@media (max-width: 700px) {
+  .visual-tabs:has(#tab-coordinator:not([hidden])) {
+    overflow-x: auto;
+    column-gap: 12px;
+  }
+  .visual-tabs:has(#tab-coordinator:not([hidden])) .visual-sync {
+    display: none;
   }
 }

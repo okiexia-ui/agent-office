@@ -1,0 +1,124 @@
+import {readForm} from './agent-studio.mjs';
+
+const json = (data, status = 200) =>
+  Response.json(data, {status, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}});
+
+function delivery(goal) {
+  const dependencies = new Set(goal.tasks.flatMap(task => task.depends_on));
+  const final = goal.tasks.filter(task => !dependencies.has(task.id));
+  if (
+    !['awaiting_acceptance', 'delivered'].includes(goal.status) ||
+    !final.length ||
+    !final.every(task => task.status === 'succeeded' && typeof task.artifact === 'string')
+  )
+    return json({error: '交付物尚未通过全部验收。'}, 409);
+  const content = ['# ' + goal.goal, ...final.flatMap(task => ['## ' + task.title, task.artifact])].join('\n\n') + '\n';
+  return new Response(content, {
+    headers: {
+      'Content-Type': 'text/markdown; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': 'attachment; filename="agent-office-' + goal.id + '-v' + goal.plan_version + '.md"'
+    }
+  });
+}
+
+export function coordinatorService({engine, members, onError = console.error}) {
+  let timer,
+    current,
+    again = false,
+    stopped = false;
+  function wake() {
+    if (!timer || stopped) return;
+    if (current) {
+      again = true;
+      return;
+    }
+    current = (async () => {
+      do {
+        again = false;
+        await engine.tick();
+      } while (again && !stopped);
+    })()
+      .catch(error => {
+        if (!stopped) onError(error);
+      })
+      .finally(() => {
+        current = null;
+      });
+  }
+  return {
+    start() {
+      if (timer || stopped) return;
+      timer = setInterval(wake, 60_000);
+      timer.unref();
+      wake();
+    },
+    async activeCount() {
+      return (await engine.list()).filter(g => ['planning', 'running', 'replanning'].includes(g.status)).length;
+    },
+    async close() {
+      stopped = true;
+      clearInterval(timer);
+      await engine.close?.();
+      await current;
+    },
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (
+        request.headers.get('sec-fetch-site') === 'cross-site' ||
+        (request.headers.has('origin') && request.headers.get('origin') !== url.origin)
+      )
+        return json({error: '仅接受本机同源请求。'}, 403);
+      try {
+        if (url.pathname === '/api/coordinator/activity' && request.method === 'GET') {
+          const activities = [];
+          for (const g of await engine.list()) {
+            if (g.status !== 'running') continue;
+            for (const t of g.tasks) {
+              if (!['running', 'reviewing'].includes(t.status)) continue;
+              const agentId = t.status === 'running' ? t.agent : t.reviewer;
+              if (agentId)
+                activities.push({
+                  agentId,
+                  goalId: g.id,
+                  title: t.title,
+                  step: t.attempts,
+                  detail: t.status === 'running' ? '执行目标任务' : '独立验收'
+                });
+            }
+          }
+          return json({activities});
+        }
+        const route = /^\/api\/coordinator\/goals(?:\/([a-zA-Z0-9_-]{1,80})(\/delivery)?)?$/.exec(url.pathname);
+        if (!route) return json({error: '目标地址不存在。'}, 404);
+        const [, id, download] = route;
+        if (request.method === 'GET') {
+          const goals = await engine.list();
+          if (!id)
+            return json({
+              goals,
+              members: (await members()).map(m => ({id: m.id, name: m.name, modelKey: m.modelKey, role: m.role}))
+            });
+          const goal = goals.find(g => g.id === id);
+          if (!goal) return json({error: '目标不存在。'}, 404);
+          return download ? delivery(goal) : json({goal});
+        }
+        if (request.method !== 'POST' || download) return json({error: '此操作不支持该请求方法。'}, 405);
+        const fields = await readForm(request);
+        if (
+          id &&
+          (!Number.isSafeInteger(fields.plan_version) || fields.plan_version < (fields.action === 'reject' ? 0 : 1))
+        )
+          return json({error: '请提交当前计划版本。'}, 400);
+        const goal = id ? await engine.act(id, fields) : await engine.create(fields);
+        wake();
+        return json({goal}, id ? 200 : 201);
+      } catch (err) {
+        if (err.status >= 400 && err.status <= 499) return json({error: err.message}, err.status);
+        onError(err);
+        return json({error: '无法操作本机目标，请检查办公室存储及运行状态。'}, 500);
+      }
+    }
+  };
+}

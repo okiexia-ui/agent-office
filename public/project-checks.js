@@ -3,7 +3,7 @@ const labels = {running: '测试中', passed: '测试通过', failed: '测试失
 export function mountProjectChecks(mount) {
   mount.hidden = true;
   mount.innerHTML =
-    '<div class="test-actions"><button type="button" data-run>运行 npm test</button><details><summary>测试输出</summary><pre tabindex="0"></pre></details><span role="status"></span></div>';
+    '<div class="test-actions"><button type="button" data-run>运行 npm test</button><details><summary>测试输出</summary><pre tabindex="0"></pre><code data-evidence></code></details><span role="status"></span></div>';
   const action = mount.querySelector('[data-run]');
   const details = mount.querySelector('details');
   const output = mount.querySelector('pre');
@@ -26,6 +26,9 @@ export function mountProjectChecks(mount) {
       : '在项目目录以当前用户身份执行 npm test' + (data.script ? '\n' + data.script : '');
     details.hidden = !run;
     output.textContent = run?.output || (running ? '测试已开始，输出会显示在这里…' : '这次运行没有打印任何内容。');
+    mount.querySelector('[data-evidence]').textContent = run?.id
+      ? JSON.stringify({type: 'project_test', session_id: id, run_id: run.id})
+      : '';
     status.dataset.result = run?.status || '';
     status.textContent = run
       ? labels[run.status] +

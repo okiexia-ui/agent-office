@@ -1,0 +1,189 @@
+import {lookup} from 'node:dns/promises';
+import {request} from 'node:https';
+import {isIP} from 'node:net';
+import {isDeepStrictEqual} from 'node:util';
+
+function publicIPv4(ip) {
+  if (isIP(ip) !== 4) return false;
+  const [a, b, c] = ip.split('.').map(Number);
+  if ([0, 10, 127].includes(a) || a >= 224) return false;
+  if ((a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127)) return false;
+  if (a === 192 && (b === 168 || b === 0 || (b === 88 && c === 99))) return false;
+  if (a === 198 && ([18, 19].includes(b) || (b === 51 && c === 100))) return false;
+  return !(a === 203 && b === 0 && c === 113);
+}
+
+function publicURL(value) {
+  if (typeof value !== 'string' || value.length > 2048 || !URL.canParse(value))
+    throw new Error('链接需要完整 HTTPS 地址。');
+  const u = new URL(value);
+  if (
+    u.protocol !== 'https:' ||
+    u.username ||
+    u.password ||
+    u.port ||
+    !u.hostname.includes('.') ||
+    /(?:^|\.)(?:localhost|local|internal|test|invalid|onion|home\.arpa)\.?$/i.test(u.hostname) ||
+    (isIP(u.hostname) && !publicIPv4(u.hostname))
+  )
+    throw new Error('链接检查只接受公网 HTTPS 标准端口。');
+  return u;
+}
+
+function pointerTokens(pointer) {
+  if (
+    typeof pointer !== 'string' ||
+    pointer.length > 1024 ||
+    (pointer !== '' && !pointer.startsWith('/')) ||
+    /~(?:[^01]|$)/.test(pointer)
+  )
+    throw new Error('json_equals 需要有效的 JSON Pointer。');
+  return pointer === ''
+    ? []
+    : pointer
+        .slice(1)
+        .split('/')
+        .map(part => part.replaceAll('~1', '/').replaceAll('~0', '~'));
+}
+
+export function validateCoordinatorCheck(check) {
+  if (!check || typeof check !== 'object' || Array.isArray(check)) throw new Error('需要程序检查对象。');
+  const fields = {
+    json: [],
+    contains: ['value'],
+    json_equals: ['pointer', 'value'],
+    link: ['url'],
+    project_test: ['session_id', 'run_id']
+  };
+  if (
+    !Object.hasOwn(fields, check.type) ||
+    Object.keys(check).length !== fields[check.type].length + 1 ||
+    !fields[check.type].every(k => Object.hasOwn(check, k))
+  )
+    throw new Error('无效的程序检查类型或字段。');
+  if (
+    check.type === 'contains' &&
+    (typeof check.value !== 'string' || !check.value.trim() || check.value.length > 4096)
+  )
+    throw new Error('contains 检查需要 1–4096 字符文本。');
+  if (check.type === 'json_equals') {
+    pointerTokens(check.pointer);
+    const value = JSON.stringify(check.value);
+    if (value === undefined || value.length > 4096) throw new Error('json_equals 需要可比较的 JSON 值。');
+  }
+  if (check.type === 'project_test') {
+    const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+    if (!uuid.test(check.session_id) || !uuid.test(check.run_id))
+      throw new Error('project_test 需要项目会话和测试运行的 UUID。');
+  }
+  if (check.type === 'link') publicURL(check.url);
+  return check;
+}
+
+// Resolve once per hop. The TLS connection is pinned to that answer; another lookup at
+// connection time would let a public name be rebound to an internal address.
+async function probe(url, signal, resolveHost, connect) {
+  const answers = await resolveHost(url.hostname, {family: 4, all: true});
+  signal.throwIfAborted();
+  if (!answers.length || answers.some(a => !publicIPv4(a.address))) throw new Error('链接未解析为公网 IPv4 地址。');
+  const address = answers[0].address;
+  function headers(method) {
+    return new Promise((resolve, reject) => {
+      const req = connect(
+        url,
+        {
+          method,
+          ...(method === 'GET' && {headers: {Range: 'bytes=0-0'}}),
+          agent: false,
+          signal,
+          family: 4,
+          lookup: (_host, options, cb) => (options.all ? cb(null, [{address, family: 4}]) : cb(null, address, 4))
+        },
+        res => {
+          const {statusCode, headers} = res;
+          // Even a server which ignores Range cannot make the checker consume its body.
+          res.destroy();
+          resolve({status: statusCode, location: headers.location});
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+  const result = await headers('HEAD');
+  if (![403, 405, 501].includes(result.status)) return result;
+  signal.throwIfAborted();
+  return headers('GET');
+}
+
+export async function checkCoordinatorLink(source, signal, {resolveHost = lookup, connect = request} = {}) {
+  let url = publicURL(source);
+  const abort = AbortSignal.timeout(8000);
+  const timeout = signal ? AbortSignal.any([signal, abort]) : abort;
+  for (let i = 0; i <= 3; i++) {
+    const wait = Promise.withResolvers();
+    const cancel = () => wait.reject(new Error('链接检查超时或已取消。'));
+    timeout.throwIfAborted();
+    timeout.addEventListener('abort', cancel, {once: true});
+    let response;
+    try {
+      response = await Promise.race([probe(url, timeout, resolveHost, connect), wait.promise]);
+    } finally {
+      timeout.removeEventListener('abort', cancel);
+    }
+    if (response.status >= 200 && response.status < 300) return;
+    if (![301, 302, 303, 307, 308].includes(response.status) || !response.location)
+      throw new Error('链接检查收到 HTTP ' + response.status + '。');
+    url = publicURL(new URL(response.location, url).href);
+  }
+  throw new Error('链接重定向过多。');
+}
+
+export async function checkCoordinatorArtifact(
+  {task, artifact, signal},
+  verifyLink = checkCoordinatorLink,
+  projectTest
+) {
+  const measured = [];
+  const checks = task.checks || [];
+  for (const [index, check] of checks.entries()) {
+    try {
+      signal?.throwIfAborted();
+      validateCoordinatorCheck(check);
+      if (check.type === 'contains' && !artifact.includes(check.value)) throw new Error('缺少指定文本。');
+      if (check.type === 'json' || check.type === 'json_equals') {
+        let value;
+        try {
+          value = JSON.parse(artifact);
+        } catch {
+          throw new Error('交付物不是可解析的 JSON。');
+        }
+        if (check.type === 'json_equals') {
+          for (const key of pointerTokens(check.pointer)) {
+            if (value === null || typeof value !== 'object' || !Object.hasOwn(value, key))
+              throw new Error('JSON 中缺少 ' + check.pointer + '。');
+            value = value[key];
+          }
+          if (!isDeepStrictEqual(value, check.value)) throw new Error('JSON 值不符合断言 ' + check.pointer + '。');
+        }
+      }
+      if (check.type === 'project_test') {
+        if (!projectTest) throw new Error('当前办公室无法读取本机项目测试记录。');
+        const result = await projectTest(check.session_id, check.run_id);
+        if (result?.passed !== true) throw new Error(result?.reason || '项目测试记录不存在。');
+        measured.push(result.reason);
+      }
+      if (check.type === 'link') {
+        if (!artifact.includes(check.url)) throw new Error('交付物未包含计划指定的链接。');
+        await verifyLink(check.url, signal);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      return {passed: false, reason: '第 ' + (index + 1) + ' 项程序检查失败：' + error.message};
+    }
+  }
+  return {
+    passed: true,
+    reason: checks.length ? checks.length + ' 项程序检查通过。' + measured.join(' ') : '本节点没有声明程序检查。'
+  };
+}

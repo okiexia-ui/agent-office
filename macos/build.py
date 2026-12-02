@@ -14,6 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 MACOS = ROOT / "macos"
 RUNTIME_TYPES = {
+    "bin": {".mjs"},
     "public": {".html", ".js", ".css", ".png", ".svg", ".json", ".txt", ".yaml", ".webmanifest"},
     "worker": {".js", ".mjs"},
     "scripts": {".js", ".mjs", ".jxa", ".py"},

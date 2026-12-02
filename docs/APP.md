@@ -4,12 +4,21 @@
 
 双击 `Agent Office.app`，独立窗口打开 3D 办公室和群聊。点一位成员，在右侧「对话 → 项目任务」里用 Finder 选择文件夹。成员的执行步骤、文件改动与测试输出集中在同一面板，场景和成果仍可随时查看。
 
-办公室服务在 App 之外单独运行，本机模型也由该服务管理。
+### 与终端共用办公室
 
-- **退出 App（⌘Q 或关闭窗口）**：如果没有任务在执行，办公室和本机模型会一起停止，释放内存；如果还有任务在执行，会询问你「后台继续并退出」还是「停止并退出」。选择后台继续时，下次打开 App 可以直接看到结果。
-- **随时停止**：菜单栏「Agent Office → 停止办公室服务…」。停止后点窗口里的「重试」即可重新启动。
+从 2.13 起，Mac App 和 CLI 会打开同一间办公室。全新安装默认把成员、任务和成果保存在 `~/.agent-office/pi/office`。旧版独立 App 的数据通常位于 `~/Library/Application Support/Agent Office/Office`，绑定项目的旧版通常位于项目内的 `.office-local/pi/office`。升级会沿用已有目录。
 
-在装有 Xcode 命令行工具、Python 3 和 Node.js 22.19 或更新版本的 Mac 上，可以从项目根目录打包和验证：
+初次发现多份数据时，App 会列出每份的完整路径、成员数和最近活动时间。选中一份，点「打开并记住」，下次从 Finder 或终端打开都会沿用选择。也可以在终端运行 `npx --yes @okiexia-ui/agent-office@latest --use-existing "/已有办公室目录"` 更改选择。`--data-dir "/临时目录"` 只影响当次 CLI 启动。
+
+办公室服务在 App 窗口之外运行，本机模型由这个服务管理。
+
+- 由 App 启动时，⌘Q 或关闭窗口会在空闲时一并停止服务和本机模型。有任务正在执行时，可以让任务在后台继续、停止任务并退出，或取消退出。
+- 由同版本的 CLI 启动时，App 会接入终端里的服务，包括用 `--port 0` 分配的端口。关闭窗口后服务继续运行，在原终端按 Ctrl+C 可停止。
+- 要从窗口主动停止当前服务，在菜单栏选择「Agent Office → 停止办公室服务…」，确认后即可停止。点「重试」可以重新启动。
+
+### 从源码打包
+
+在装有 Xcode 命令行工具、Python 3 和 Node.js 22.19 或更新版本的 Mac 上，从项目根目录运行以下命令。
 
 ```sh
 npm ci
@@ -17,11 +26,11 @@ python3 macos/build.py --project . --output "release/Agent Office.app"
 node macos/smoke.mjs "release/Agent Office.app"
 ```
 
-`--project .` 将当前办公室目录记录在本机应用中，运行时沿用这里的 `.env.local`、Pi 和办公室数据。分发给其他人时可省略 `--project`，应用会在 `~/Library/Application Support/Agent Office` 中读取配置并保存数据。生成的应用使用本机架构和本机签名，运行时需要 Node.js。
+`--project .` 会在本机 App 中记住当前项目路径。打开项目原有的办公室时，会沿用项目的 `.env.local` 和 Pi 运行环境。分发给其他人时省略 `--project`。通用 App 在 `~/Library/Application Support/Agent Office` 中保存运行程序和日志，业务数据保存在选中的办公室目录。生成的 App 使用构建机的架构和本机签名，运行需要 Node.js。
 
 如果原办公室放在「文稿」里，macOS 首次打开或更新后可能询问是否允许 Agent Office 访问「文稿」。同意后即可继续使用原有数据。如果授权时窗口已经显示「连接超时」，点「重试」即可。
 
-更新时，选用新的输出路径。等旧版任务完成后，在旧版里选「Agent Office → 停止办公室服务…」或直接退出，再双击新版本。工作台会核对服务版本与数据目录。
+更新时选用新的输出路径。等旧版任务完成后，通过「Agent Office → 停止办公室服务…」或原终端的 Ctrl+C 停止旧服务，再双击新版本。工作台会核对服务版本与数据目录。
 
 ## 浏览器安装版（PWA）
 
