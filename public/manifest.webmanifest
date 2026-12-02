@@ -26,13 +26,6 @@
       "description": "任务、成员、工位和连接设置",
       "url": "./",
       "icons": [{"src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
-    },
-    {
-      "name": "体验演示",
-      "short_name": "演示",
-      "description": "本地示例数据，不调用真实模型",
-      "url": "./?demo=1",
-      "icons": [{"src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png"}]
     }
   ]
 }

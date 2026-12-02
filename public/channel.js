@@ -5,7 +5,6 @@ const escape = value =>
     /[&<>"']/g,
     char => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'})[char]
   );
-const STORE = 'agent-office-demo-channel-v1';
 const regexEscape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const friendlyError = message => {
   if (message.includes('Agent not found')) return '这位伙伴已离开办公室，请刷新成员后重新发送。';
@@ -27,8 +26,8 @@ export function mentionedAgents(content, agents) {
 }
 
 export class ChannelChat {
-  constructor({demo, getState, avatar, presence, onPrivate, onConnect, onChange, toast}) {
-    Object.assign(this, {demo, getState, avatar, presence, onPrivate, onConnect, onChange, toast});
+  constructor({getState, avatar, presence, onPrivate, onConnect, onChange}) {
+    Object.assign(this, {getState, avatar, presence, onPrivate, onConnect, onChange});
     this.dialog = $('#channel-dialog');
     this.messages = [];
     this.mentions = new Set();
@@ -38,23 +37,6 @@ export class ChannelChat {
     this.signature = '';
     this.latest = 0;
     this.error = '';
-    this.loaded = false;
-    if (demo) {
-      try {
-        const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
-        if (Array.isArray(saved))
-          this.messages = saved
-            .filter(
-              m =>
-                m &&
-                typeof m.id === 'string' &&
-                typeof m.content === 'string' &&
-                ['user', 'agent'].includes(m.authorType) &&
-                Array.isArray(m.mentions)
-            )
-            .slice(-200);
-      } catch {}
-    }
     $('#channel-close').onclick = () => this.dialog.close();
     $('#channel-private').onclick = () => this.onPrivate();
     $('#channel-connect').onclick = () => this.onConnect();
@@ -113,73 +95,21 @@ export class ChannelChat {
       this.send();
     };
     setInterval(() => {
-      if (this.dialog.open && !document.hidden && !demo) this.load();
+      if (this.dialog.open && !document.hidden) this.load();
     }, 3000);
   }
   agents() {
     return this.getState().agents;
   }
   open() {
-    if (this.demo && !this.messages.length && !this.loaded) this.seedDemo();
-    this.loaded = true;
     this.signature = '';
     this.render();
     if (!this.dialog.open) this.dialog.show();
-    if (!this.demo) this.load();
+    this.load();
     $('#channel-input').focus();
   }
   refresh() {
     if (this.dialog.open) this.render();
-  }
-  seedDemo() {
-    const agents = this.agents(),
-      a = agents.find(a => a.model === 'Codex') || agents[0],
-      b = agents.find(x => x.model === 'Claude' && x.id !== a?.id) || agents.find(x => x.id !== a?.id);
-    if (!a || !b) return;
-    const task = this.getState().tasks.find(t => t.agentId === a.id),
-      now = Date.now();
-    const make = (author, content, mentions, replyTo, offset) => ({
-      id: crypto.randomUUID(),
-      sequence: this.messages.length + 1,
-      authorType: author ? 'agent' : 'user',
-      authorId: author?.id || null,
-      authorName: author?.name || '你',
-      authorModel: author?.model || null,
-      content,
-      mentions,
-      replyTo: replyTo?.id || null,
-      replyPreview: replyTo ? {authorName: replyTo.authorName, content: replyTo.content.slice(0, 180)} : null,
-      taskId: task?.id || null,
-      taskTitle: task?.title || null,
-      createdAt: now - offset
-    });
-    const first = make(null, '我们一起把工作计划对齐吧，欢迎在这里讨论分工。', [a.id, b.id], null, 180000);
-    this.messages.push(first);
-    const second = make(
-      a,
-      `@${b.name} 我来拆解实现步骤，你能帮忙梳理验收要点吗？我们把结论留在同一个任务下。`,
-      [b.id],
-      first,
-      120000
-    );
-    this.messages.push(second);
-    this.messages.push(
-      make(
-        b,
-        `@${a.name} 可以。建议先确认用户流程，再检查边界情况，最后一起核对结果。需要补充的信息也可以直接在这里问我。`,
-        [a.id],
-        second,
-        60000
-      )
-    );
-    this.saveDemo();
-  }
-  saveDemo() {
-    try {
-      localStorage.setItem(STORE, JSON.stringify(this.messages.slice(-200)));
-    } catch {
-      this.toast('当前浏览器无法保存讨论记录，本次内容仅保留在会话中');
-    }
   }
   renderParticipants() {
     $('#channel-participants').innerHTML = this.agents()
@@ -209,10 +139,7 @@ export class ChannelChat {
   }
   render() {
     $('#channel-members').textContent = `你和 ${this.agents().length} 位伙伴`;
-    $('#channel-notice').textContent = this.demo
-      ? '演示讨论：伙伴的发言是本地示例，没有调用模型。'
-      : '@ 一位伙伴或回复它的消息，会进入它的待处理收件箱。';
-    $('#channel-connect').hidden = this.demo;
+    $('#channel-notice').textContent = '@ 一位伙伴或回复它的消息，会进入它的待处理收件箱。';
     this.mentions = new Set([...this.mentions].filter(id => this.agents().some(a => a.id === id)));
     this.renderParticipants();
     this.renderReply();
@@ -252,7 +179,7 @@ export class ChannelChat {
                 ? new Date(m.createdAt).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})
                 : '';
               const names = m.mentions.map(id => this.agents().find(a => a.id === id)?.name || id);
-              return `<article class="channel-message ${m.authorType}" data-channel-message="${escape(m.id)}"><div class="channel-message-avatar">${avatar}</div><div class="channel-message-body"><div class="channel-author"><strong>${escape(m.authorName)}</strong><span>${m.authorType === 'agent' ? 'Agent' : '办公室主人'}</span><time>${time}</time>${this.demo ? '<small>演示</small>' : ''}</div>${m.replyPreview ? `<blockquote class="channel-quote"><strong>${escape(m.replyPreview.authorName)}</strong> ${escape(m.replyPreview.content)}</blockquote>` : ''}<div class="channel-bubble">${escape(m.content)}</div>${m.taskId ? `<button type="button" class="channel-task-tag" data-task-filter-channel="${escape(m.taskId)}">↳ ${escape(m.taskTitle || '相关任务')}</button>` : ''}<div class="channel-message-footer"><span>${m.localStatus === 'sending' ? '正在发送' : m.localStatus === 'failed' ? '发送失败' : names.length ? '提醒 ' + names.map(n => '@' + escape(n)).join(' ') : '频道消息'}</span>${m.localStatus === 'failed' ? `<button type="button" data-channel-retry="${escape(m.id)}">重试发送</button>` : !m.localStatus ? `<button type="button" data-channel-reply="${escape(m.id)}" aria-label="回复 ${escape(m.authorName)} 的消息">回复</button>` : ''}</div></div></article>`;
+              return `<article class="channel-message ${m.authorType}" data-channel-message="${escape(m.id)}"><div class="channel-message-avatar">${avatar}</div><div class="channel-message-body"><div class="channel-author"><strong>${escape(m.authorName)}</strong><span>${m.authorType === 'agent' ? 'Agent' : '办公室主人'}</span><time>${time}</time></div>${m.replyPreview ? `<blockquote class="channel-quote"><strong>${escape(m.replyPreview.authorName)}</strong> ${escape(m.replyPreview.content)}</blockquote>` : ''}<div class="channel-bubble">${escape(m.content)}</div>${m.taskId ? `<button type="button" class="channel-task-tag" data-task-filter-channel="${escape(m.taskId)}">↳ ${escape(m.taskTitle || '相关任务')}</button>` : ''}<div class="channel-message-footer"><span>${m.localStatus === 'sending' ? '正在发送' : m.localStatus === 'failed' ? '发送失败' : names.length ? '提醒 ' + names.map(n => '@' + escape(n)).join(' ') : '频道消息'}</span>${m.localStatus === 'failed' ? `<button type="button" data-channel-retry="${escape(m.id)}">重试发送</button>` : !m.localStatus ? `<button type="button" data-channel-reply="${escape(m.id)}" aria-label="回复 ${escape(m.authorName)} 的消息">回复</button>` : ''}</div></div></article>`;
             })
             .join('')
         : `<div class="channel-empty"><span>#</span><h3>${filter ? '还没有关于这件事的讨论' : '让好想法在这里碰面'}</h3><p>${this.loading ? '正在读取公共频道' : '你和伙伴都可以在这里发起讨论、互相提问、同步进展。'}</p></div>`;
@@ -261,7 +188,7 @@ export class ChannelChat {
     this.updateComposer();
   }
   async load() {
-    if (this.demo || this.loading) return;
+    if (this.loading) return;
     this.loading = true;
     if (!this.messages.length && this.dialog.open) this.render();
     try {
@@ -319,71 +246,23 @@ export class ChannelChat {
     this.error = '';
     this.render();
     try {
-      if (this.demo) {
-        delete message.localStatus;
-        message.sequence = (this.messages.at(-2)?.sequence || 0) + 1;
-        const recipient = this.agents().find(a => message.mentions.includes(a.id));
-        if (recipient) {
-          const colleague =
-            this.agents().find(
-              a => a.id !== recipient.id && (message.mentions.includes(a.id) || a.model === 'Codex')
-            ) || this.agents().find(a => a.id !== recipient.id);
-          const reply = {
-            id: crypto.randomUUID(),
-            sequence: message.sequence + 1,
-            authorType: 'agent',
-            authorId: recipient.id,
-            authorName: recipient.name,
-            authorModel: recipient.model,
-            content: colleague
-              ? `@${colleague.name} 我收到这个讨论了。我们先把目标、分工和验收条件对齐，你可以补充实现上的考虑。`
-              : '我收到这个讨论了。可以在这里继续补充目标和需要协作的部分。',
-            mentions: colleague ? [colleague.id] : [],
-            replyTo: message.id,
-            replyPreview: {authorName: '你', content: message.content.slice(0, 180)},
-            taskId: message.taskId,
-            taskTitle: message.taskTitle,
-            createdAt: Date.now()
-          };
-          this.messages.push(reply);
-          if (colleague)
-            this.messages.push({
-              id: crypto.randomUUID(),
-              sequence: reply.sequence + 1,
-              authorType: 'agent',
-              authorId: colleague.id,
-              authorName: colleague.name,
-              authorModel: colleague.model,
-              content: `@${recipient.name} 好的。先确认输入和预期结果，再拆成可以分别推进的步骤；有阻碍就回到这个讨论里同步。`,
-              mentions: [recipient.id],
-              replyTo: reply.id,
-              replyPreview: {authorName: recipient.name, content: reply.content.slice(0, 180)},
-              taskId: message.taskId,
-              taskTitle: message.taskTitle,
-              createdAt: Date.now()
-            });
-        }
-        this.messages = this.messages.slice(-200);
-        this.saveDemo();
-      } else {
-        const response = await fetch('/api/channel', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              requestId: message.requestId,
-              content: message.content,
-              mentions: message.mentions,
-              replyTo: message.replyTo,
-              taskId: message.taskId
-            }),
-            signal: AbortSignal.timeout(12000)
+      const response = await fetch('/api/channel', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            requestId: message.requestId,
+            content: message.content,
+            mentions: message.mentions,
+            replyTo: message.replyTo,
+            taskId: message.taskId
           }),
-          data = await response.json();
-        if (!response.ok) throw Error(friendlyError(data.error || '发送失败'));
-        this.messages = this.messages.map(m => (m.requestId === message.requestId ? data.message : m));
-        this.latest = Math.max(this.latest, data.latest_sequence);
-        this.onChange();
-      }
+          signal: AbortSignal.timeout(12000)
+        }),
+        data = await response.json();
+      if (!response.ok) throw Error(friendlyError(data.error || '发送失败'));
+      this.messages = this.messages.map(m => (m.requestId === message.requestId ? data.message : m));
+      this.latest = Math.max(this.latest, data.latest_sequence);
+      this.onChange();
     } catch (error) {
       const current = this.messages.find(m => m.requestId === message.requestId);
       if (current?.localStatus) {

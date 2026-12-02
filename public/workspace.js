@@ -1,4 +1,4 @@
-import {MODELS, TASK_STAGES, taskFinished, initialState, validState} from './data.js';
+import {MODELS, TASK_STAGES, taskFinished, validState} from './data.js';
 import {resultsForMessage, highlightedMessage} from './collaboration-view.js';
 import {mentionedAgents} from './channel.js';
 import {escapeHTML as esc, VISUAL_KINDS, visualBody, isolatedDocument, visualDownload} from './visual-renderer.js';
@@ -18,12 +18,10 @@ import {
   taskFilters
 } from './task-board.js';
 const $ = selector => document.querySelector(selector);
-const demo = new URLSearchParams(location.search).get('demo') === '1';
-const localConfig = demo ? null : await readLocalConfig();
+const localConfig = await readLocalConfig();
 const localMode = localConfig?.mode;
-const memoryKey = 'agent-office-workspace-demo-v2',
-  draftKey = 'agent-office-workspace-drafts-' + (demo ? 'demo' : 'live');
-let state = demo ? initialState() : {agents: [], tasks: [], activities: []},
+const draftKey = 'agent-office-workspace-drafts-live';
+let state = {agents: [], tasks: [], activities: []},
   current = new URLSearchParams(location.search).get('agent') || 'group';
 let visuals = [],
   steps = [],
@@ -44,10 +42,9 @@ const conversations = new Map(),
   sending = new Set(),
   details = new Map();
 let targets = new Set(),
-  hasConnected = demo,
+  hasConnected = false,
   visualSignature = '',
-  messageSignature = '',
-  demoSaved = null;
+  messageSignature = '';
 const frame = $('#office-frame');
 const initialLink = new URL(location.href);
 let profiles = [],
@@ -171,12 +168,11 @@ const currentMessages = () => conversations.get(current) || [];
 const statusLabels = {working: '工作中', thinking: '处理中', resting: '在线待命'};
 const PI_STATES = {off: '未配置本机模型', starting: '正在加载模型', failed: '模型未能启动', stopped: '模型已停止'};
 const PI_SETUP = 'https://github.com/okiexia-ui/agent-office/blob/main/docs/LOCAL-PI.md#启动';
-const isOnline = a => !a.managedDisabled && (demo || !!(a.lastSeen && Date.now() - a.lastSeen < 300000));
+const isOnline = a => !a.managedDisabled && !!(a.lastSeen && Date.now() - a.lastSeen < 300000);
 function status(a) {
   if (a.managedDisabled) return '已停用';
   if (a.profileOnly && a.local) return PI_STATES[a.local.state] || '尚未连接';
   if (a.profileOnly) return a.status === 'error' ? '需要配置' : '尚未连接';
-  if (demo) return '演示伙伴';
   const activity = activityFor(a);
   if (activity) return activity.waiting ? activity.detail : '工作中';
   return isOnline(a) ? statusLabels[a.status] : '等待连接';
@@ -208,13 +204,6 @@ async function api(path, body) {
   const data = await response.json();
   if (!response.ok) throw Error(data.error || '连接暂时不可用');
   return data;
-}
-function saveDemo() {
-  try {
-    localStorage.setItem(memoryKey, JSON.stringify({conversations: Object.fromEntries(conversations), visuals, steps}));
-  } catch {
-    toast('浏览器存储不可用，演示内容仅保留在当前页面');
-  }
 }
 function saveDraft() {
   drafts.set(current, $('#composer-input').value);
@@ -396,13 +385,11 @@ function directEmpty(a) {
 function renderOfficeContext() {
   const members = people(),
     online = members.filter(isOnline).length;
-  $('#office-presence').textContent = demo
-    ? `${state.agents.length} 位演示伙伴`
-    : !hasConnected
-      ? '正在同步'
-      : members.length
-        ? `${online} / ${members.length} 在线`
-        : '还没有成员';
+  $('#office-presence').textContent = !hasConnected
+    ? '正在同步'
+    : members.length
+      ? `${online} / ${members.length} 在线`
+      : '还没有成员';
   const active = state.agents.map(a => ({agent: a, task: activityFor(a)})).filter(r => r.task);
   $('#office-caption').textContent =
     current === 'group'
@@ -442,7 +429,7 @@ function renderSidebar() {
     visible
       .map(
         a =>
-          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}" ${current === a.id ? 'aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isOnline(a) ? '' : 'away'}"></i>${esc(demo ? statusLabels[a.status] : status(a))}</small></span></button>`
+          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}" ${current === a.id ? 'aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isOnline(a) ? '' : 'away'}"></i>${esc(status(a))}</small></span></button>`
       )
       .join('') ||
       `<p class="panel-caption">${query ? '没有匹配的伙伴' : studioMode() ? '还没有成员 · 点右上角「创建 Agent」' : '还没有伙伴连接'}</p>`
@@ -468,29 +455,25 @@ function renderHeader() {
     : a
       ? `${a.id === 'pi-local' ? a.role : a.model} · ${status(a)} · 独立私聊`
       : '正在读取伙伴信息';
-  $('#connection-note').textContent = demo
-    ? '演示空间 · 以下分工、发言与成果均为示例。'
-    : !hasConnected
-      ? '正在连接办公室，暂时保留当前记录。'
-      : group
-        ? '群聊中可以互相点名、引用回复，并一起查看成果。'
-        : a?.managedDisabled
-          ? '此伙伴已停用。可以先留言，重新启用后它会继续处理。'
-          : a?.local && a.local.state !== 'ready' && !isOnline(a)
-            ? a.local.state === 'starting'
-              ? '本机模型正在加载。可以先留言，加载完成后它会读取并回复。'
-              : '本机模型还不可用，配置好之前它不会回复。'
-            : !a || !isOnline(a)
-              ? '伙伴尚未连接。可以先留言，连接后由它读取并回复。'
-              : '伙伴已连接，回复和执行结果会自动同步。';
-  $('#composer-foot').textContent = demo
-    ? '示例对话 · 未调用真实模型'
+  $('#connection-note').textContent = !hasConnected
+    ? '正在连接办公室，暂时保留当前记录。'
     : group
-      ? '群聊共享上下文 · 真实回复由运行中的 Agent 提交'
-      : '独立私聊 · 主动发布的成果对全办公室可见';
+      ? '群聊中可以互相点名、引用回复，并一起查看成果。'
+      : a?.managedDisabled
+        ? '此伙伴已停用。可以先留言，重新启用后它会继续处理。'
+        : a?.local && a.local.state !== 'ready' && !isOnline(a)
+          ? a.local.state === 'starting'
+            ? '本机模型正在加载。可以先留言，加载完成后它会读取并回复。'
+            : '本机模型还不可用，配置好之前它不会回复。'
+          : !a || !isOnline(a)
+            ? '伙伴尚未连接。可以先留言，连接后由它读取并回复。'
+            : '伙伴已连接，回复和执行结果会自动同步。';
+  $('#composer-foot').textContent = group
+    ? '群聊共享上下文 · 真实回复由运行中的 Agent 提交'
+    : '独立私聊 · 主动发布的成果对全办公室可见';
   $('#composer-input').placeholder = !group
     ? `和 ${a?.name || '伙伴'} 说点什么…`
-    : demo || state.agents.length
+    : state.agents.length
       ? '@伙伴分配工作，或和大家一起讨论…'
       : studioMode()
         ? '先请来一位成员，再在这里分配工作…'
@@ -513,7 +496,6 @@ function renderRecipients() {
 }
 // Who is writing a reply to you now: members report "thinking" while they answer a message.
 function replying(list) {
-  if (demo) return [];
   const answering = state.agents.filter(a => isOnline(a) && a.status === 'thinking');
   const fromYou = m => (m.role || m.authorType) === 'user';
   if (current !== 'group') {
@@ -548,11 +530,11 @@ function renderMessages() {
   const log = $('#message-log'),
     nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 100 || !messageSignature;
   messageSignature = signature;
-  if (!list.length && !demo && hasConnected && current !== 'group') {
+  if (!list.length && hasConnected && current !== 'group') {
     log.innerHTML = directEmpty(currentAgent());
     return;
   }
-  if (!list.length && !demo && hasConnected && !state.agents.length) {
+  if (!list.length && hasConnected && !state.agents.length) {
     log.innerHTML = onboarding();
     return;
   }
@@ -577,9 +559,7 @@ function renderMessages() {
                 : m.replyId
                   ? '已回复'
                   : '已保存 · 等待回复'
-              : demo
-                ? '演示回复'
-                : 'Agent 回复';
+              : 'Agent 回复';
       return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${esc(m.id)}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${esc(m.id)}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
     })
     .join('');
@@ -607,7 +587,7 @@ function renderComposer() {
     content.length > 2000 ||
     needsRecipient ||
     sending.has(current) ||
-    (!demo && !hasConnected) ||
+    !hasConnected ||
     (current !== 'group' && !state.agents.some(a => a.id === current));
   $('#send-button').textContent = sending.has(current) ? '…' : '↑';
   $('#composer-hint').textContent =
@@ -640,7 +620,7 @@ function renderSteps() {
 }
 async function renderVisuals() {
   // A live link can open before the first sync has supplied the list.
-  if (!demo && syncScope === null) {
+  if (syncScope === null) {
     $('#visual-content').textContent = '正在同步成果…';
     return;
   }
@@ -670,7 +650,7 @@ async function renderVisuals() {
     // Asking for a chart only makes sense once someone is there to make it.
     $('#visual-content').innerHTML =
       '<div class="visual-empty"><span aria-hidden="true">◫</span><div><h3>讨论之后，留下可以使用的成果。</h3><p>图表、文档、表格与交互作品，会由伙伴直接交付到这里。</p></div>' +
-      (demo || state.agents.length ? '<button id="try-visual">请伙伴做张图表 ↗</button>' : '') +
+      (state.agents.length ? '<button id="try-visual">请伙伴做张图表 ↗</button>' : '') +
       '</div>';
     return;
   }
@@ -689,7 +669,7 @@ async function renderVisuals() {
     visualSignature = signature;
     const download = visualDownload(visual);
     $('#visual-content').innerHTML =
-      `<article class="artifact"><header class="artifact-header"><span class="artifact-type">${VISUAL_KINDS[visual.kind]}${demo ? ' · 演示示例' : ''}</span><h3>${esc(visual.title)}</h3>${visual.summary ? `<p class="artifact-summary">${esc(visual.summary)}</p>` : ''}</header>${visual.kind === 'html' ? '<div id="html-host"></div>' : `<div class="artifact-content">${visualBody(visual)}</div>`}<footer class="artifact-footer"><span>${esc(visual.agentName)} · ${time(visual.createdAt)}</span><div class="artifact-actions"><button id="download-result" type="button">${download.label}</button><button id="copy-result">复制${visual.kind === 'html' ? '源码' : '内容'}</button></div></footer></article>`;
+      `<article class="artifact"><header class="artifact-header"><span class="artifact-type">${VISUAL_KINDS[visual.kind]}</span><h3>${esc(visual.title)}</h3>${visual.summary ? `<p class="artifact-summary">${esc(visual.summary)}</p>` : ''}</header>${visual.kind === 'html' ? '<div id="html-host"></div>' : `<div class="artifact-content">${visualBody(visual)}</div>`}<footer class="artifact-footer"><span>${esc(visual.agentName)} · ${time(visual.createdAt)}</span><div class="artifact-actions"><button id="download-result" type="button">${download.label}</button><button id="copy-result">复制${visual.kind === 'html' ? '源码' : '内容'}</button></div></footer></article>`;
     if (visual.kind === 'html') {
       const preview = document.createElement('iframe');
       preview.className = 'artifact-frame';
@@ -746,13 +726,6 @@ function renderTasks() {
 // Tasks are saved with the whole office state; the revision guards against a concurrent change.
 async function saveTasks(next, done) {
   if (savingTasks) return false;
-  if (demo) {
-    state = next;
-    saveDemo();
-    render();
-    toast(done);
-    return true;
-  }
   savingTasks = true;
   renderTasks();
   try {
@@ -811,7 +784,7 @@ async function selectConversation(id) {
   toggleVisual(false);
   frame.contentWindow?.postMessage({type: 'office-focus-agent', agentId: id === 'group' ? null : id}, location.origin);
   render();
-  if (!demo) await poll();
+  await poll();
 }
 // Keep messages that are still being sent (or failed) after the server's copy arrives.
 function applyConversation(conversation) {
@@ -823,7 +796,7 @@ function applyConversation(conversation) {
 // One request every few seconds brings everything the workspace shows. The server answers
 // 304 while nothing has changed, so an idle office costs almost nothing to watch.
 async function poll() {
-  if (demo || document.hidden) return;
+  if (document.hidden) return;
   if (polling) {
     pollAgain = true;
     return;
@@ -925,28 +898,22 @@ async function deliver(message, scope) {
   errorAt('#chat-error', '');
   render();
   try {
-    if (demo) {
-      delete message.localStatus;
-      demoReply(message, scope);
-      saveDemo();
-    } else {
-      const body =
-        scope === 'group'
-          ? {
-              requestId: message.requestId,
-              content: message.content,
-              mentions: message.mentions,
-              replyTo: message.replyTo,
-              taskId: message.taskId
-            }
-          : {agentId: scope, requestId: message.requestId, content: message.content};
-      const data = await api(scope === 'group' ? '/api/channel' : '/api/chat', body);
-      pollSoon();
-      conversations.set(
-        scope,
-        (conversations.get(scope) || []).map(m => (m.requestId === message.requestId ? data.message : m))
-      );
-    }
+    const body =
+      scope === 'group'
+        ? {
+            requestId: message.requestId,
+            content: message.content,
+            mentions: message.mentions,
+            replyTo: message.replyTo,
+            taskId: message.taskId
+          }
+        : {agentId: scope, requestId: message.requestId, content: message.content};
+    const data = await api(scope === 'group' ? '/api/channel' : '/api/chat', body);
+    pollSoon();
+    conversations.set(
+      scope,
+      (conversations.get(scope) || []).map(m => (m.requestId === message.requestId ? data.message : m))
+    );
   } catch (error) {
     const item = (conversations.get(scope) || []).find(m => m.requestId === message.requestId);
     if (item?.localStatus) {
@@ -976,7 +943,7 @@ if (coordinatorPanel) {
     $('#tab-coordinator').focus();
   };
 }
-const briefingPanel = createBriefingPanel({api, agents: () => state.agents, demo});
+const briefingPanel = createBriefingPanel({api, agents: () => state.agents});
 function selectTab(tab) {
   selectedTab = tab;
   for (const key of officeTabs) {
@@ -1015,215 +982,6 @@ function chooseVisual(id) {
   selectTab('results');
   renderVisuals();
 }
-function demoReply(message, scope) {
-  const agent = state.agents.find(a => a.id === (scope === 'group' ? message.mentions[0] : scope)) || state.agents[0];
-  if (!agent) return;
-  const id = crypto.randomUUID(),
-    now = Date.now();
-  const isHTML = /HTML|交互|小工具/i.test(message.content),
-    isDoc = /计划|下一步|文档/.test(message.content);
-  const kind = isHTML ? 'html' : isDoc ? 'document' : 'chart',
-    title = isHTML ? '把协作变成可交互的作品' : isDoc ? '从网页走向应用的行动计划' : '当前任务进度';
-  const content = isHTML
-    ? demoHTML
-    : isDoc
-      ? demoDocument
-      : JSON.stringify({
-          labels: state.tasks.map(t => t.title),
-          values: state.tasks.map(t => Math.round(t.progress)),
-          unit: '%'
-        });
-  const visual = {
-    id,
-    agentId: agent.id,
-    agentName: agent.name,
-    title,
-    summary: '演示示例，用于体验对话与 Visual 的联动。',
-    kind,
-    content,
-    messageId: message.id,
-    taskId: null,
-    createdAt: now
-  };
-  visuals.unshift(visual);
-  visuals = visuals.slice(0, 40);
-  details.set(id, visual);
-  selectedVisual = id;
-  const reply = {
-    id: crypto.randomUUID(),
-    content:
-      '演示成果已经放到左侧协作区。你可以打开查看，也可以继续提出修改意见。连接真实 Agent 后，这里会显示它实际生成的内容。',
-    createdAt: now,
-    replyTo: message.id,
-    ...(scope === 'group'
-      ? {
-          authorType: 'agent',
-          authorId: agent.id,
-          authorName: agent.name,
-          mentions: [],
-          replyPreview: {authorName: '你', content: message.content.slice(0, 180)}
-        }
-      : {agentId: agent.id, role: 'agent'})
-  };
-  message.replyId = reply.id;
-  conversations.set(scope, [...(conversations.get(scope) || []), reply].slice(-100));
-  steps.push({
-    id: crypto.randomUUID(),
-    agentId: agent.id,
-    agentName: agent.name,
-    title: '演示：生成并发布 Visual',
-    detail: '本地示例，用于查看消息、成果和执行记录如何关联。没有执行模型或外部工具。',
-    status: 'completed',
-    toolName: 'office_publish_visual',
-    messageId: message.id,
-    createdAt: now
-  });
-  steps = steps.slice(-200);
-}
-const demoDocument =
-  '# 对话与 Visual 工作台\n\n让一个想法，从聊天走到可以查看的成果。\n\n## 已有的工作方式\n- 和单个伙伴对话，或在群聊里点名协作。\n- 在 Visual 中查看图表、表格、文档和交互 HTML。\n- 让 Agent 汇报实际执行步骤，关联到消息或任务。\n\n## 走向独立 App\n先完成网页闭环，再接常驻 Agent 运行环境与模型服务。原生应用可以复用这些接口和界面。\n\n这是交互演示文档，不代表后台已启动模型。';
-const demoHTML =
-  '<style>body{padding:12px;background:#f7f8f2}h2{font-weight:500;font-size:26px}p{color:#71816f;line-height:1.8}.layout{display:grid;gap:12px;margin:30px 0;grid-template-columns:1fr 1fr}.tile{padding:24px 12px;border:1px solid #dce3d5;border-radius:12px;background:white;text-align:center}button{border:0;border-radius:20px;background:#47745b;color:white;padding:12px 22px}.note{font-size:11px}</style><p class="note">自包含 HTML · 演示作品</p><h2>给想法，多一种打开方式。</h2><p>同一份内容，可以拥有不同的视角。</p><div class="layout" id="layout"><div class="tile">对话<br><small>提出问题</small></div><div class="tile">Visual<br><small>展开答案</small></div></div><button id="switch">切换为上下布局</button><p class="note">这个按钮运行在隔离预览中。</p><script>let stacked=false;document.getElementById("switch").onclick=function(){stacked=!stacked;document.getElementById("layout").style.gridTemplateColumns=stacked?"1fr":"1fr 1fr";this.textContent=stacked?"切换为左右布局":"切换为上下布局"}</script>';
-function seedDemo() {
-  const now = Date.now(),
-    writer = state.agents.find(a => a.model === 'Claude'),
-    builder = state.agents.find(a => a.model === 'Codex'),
-    designer = state.agents.find(a => a.model === 'Gemini'),
-    messageId = 'demo_team_user',
-    resultMessage = 'demo_team_delivery';
-  visuals = [
-    {
-      id: 'demo_visual_chart',
-      agentId: builder.id,
-      agentName: builder.name,
-      title: '团队任务 · 一起推进',
-      summary: '演示数据 · 伙伴的分工、进度和交付放在同一处。',
-      kind: 'chart',
-      content: JSON.stringify({
-        labels: state.tasks.map(t => t.title),
-        values: state.tasks.map(t => Math.round(t.progress)),
-        unit: '%'
-      }),
-      messageId: resultMessage,
-      createdAt: now - 60000
-    },
-    {
-      id: 'demo_visual_document',
-      agentId: writer.id,
-      agentName: writer.name,
-      title: '方案与行动计划',
-      summary: '演示文档 · 从共同讨论走到清晰的分工。',
-      kind: 'document',
-      content: demoDocument,
-      messageId: null,
-      createdAt: now - 120000
-    },
-    {
-      id: 'demo_visual_html',
-      agentId: designer.id,
-      agentName: designer.name,
-      title: '交互作品',
-      summary: '演示作品 · 点击按钮，切换内容布局。',
-      kind: 'html',
-      content: demoHTML,
-      messageId: null,
-      createdAt: now - 180000
-    },
-    {
-      id: 'demo_visual_table',
-      agentId: builder.id,
-      agentName: builder.name,
-      title: '协作能力清单',
-      summary: '演示清单 · 对话、执行过程和成果互相关联。',
-      kind: 'table',
-      content: JSON.stringify({
-        columns: ['能力', '作用'],
-        rows: [
-          ['伙伴群聊', '点名、引用、共同讨论'],
-          ['共享办公室', '查看伙伴与任务状态'],
-          ['可视化交付', '图表、文档、交互作品']
-        ]
-      }),
-      messageId: null,
-      createdAt: now - 240000
-    }
-  ];
-  conversations.set('group', [
-    {
-      id: messageId,
-      authorType: 'user',
-      authorName: '你',
-      content: '@all 今天把产品方案往前推进一下，大家分工，成果直接放到左边。',
-      mentions: [writer.id, builder.id, designer.id],
-      createdAt: now - 240000
-    },
-    {
-      id: 'demo_team_plan',
-      authorType: 'agent',
-      authorId: writer.id,
-      authorName: writer.name,
-      content: '我整理方案，@Codex 做实现，@Gemini 补视觉。',
-      mentions: [builder.id, designer.id],
-      replyTo: messageId,
-      createdAt: now - 180000
-    },
-    {
-      id: resultMessage,
-      authorType: 'agent',
-      authorId: builder.id,
-      authorName: builder.name,
-      content: '@Claude 进度图已放到左边，分工和交付都能直接看。',
-      mentions: [writer.id],
-      replyTo: 'demo_team_plan',
-      createdAt: now - 60000
-    },
-    {
-      id: 'demo_team_design',
-      authorType: 'agent',
-      authorId: designer.id,
-      authorName: designer.name,
-      content: '交互作品也好了。@Codex 点左边作品卡片就能试。',
-      mentions: [builder.id],
-      replyTo: resultMessage,
-      createdAt: now - 30000
-    }
-  ]);
-  steps = [
-    {
-      id: 'demo_step_plan',
-      agentId: writer.id,
-      agentName: writer.name,
-      title: '演示：整理方案与分工',
-      detail: '把讨论整理成行动计划，交给伙伴继续推进。',
-      status: 'completed',
-      toolName: 'office_publish_visual',
-      messageId: 'demo_team_plan',
-      createdAt: now - 150000
-    },
-    {
-      id: 'demo_step_chart',
-      agentId: builder.id,
-      agentName: builder.name,
-      title: '演示：交付任务进度图表',
-      detail: '将图表关联到群聊中的交付消息。',
-      status: 'completed',
-      toolName: 'office_publish_visual',
-      messageId: resultMessage,
-      createdAt: now - 60000
-    },
-    {
-      id: 'demo_step_design',
-      agentId: designer.id,
-      agentName: designer.name,
-      title: '演示：交付交互作品',
-      detail: '一个可在隔离预览中操作的 HTML 示例。',
-      status: 'completed',
-      toolName: 'office_publish_visual',
-      messageId: 'demo_team_design',
-      createdAt: now - 30000
-    }
-  ];
-}
 try {
   const saved = JSON.parse(localStorage.getItem(draftKey) || '{}');
   for (const [key, value] of Object.entries(saved))
@@ -1232,36 +990,21 @@ try {
 try {
   document.body.classList.toggle('night', localStorage.getItem('agent-office-night') === '1');
 } catch {}
-if (demo) {
-  try {
-    demoSaved = JSON.parse(localStorage.getItem(memoryKey) || 'null');
-  } catch {}
-  if (demoSaved && Array.isArray(demoSaved.visuals) && Array.isArray(demoSaved.steps) && demoSaved.conversations) {
-    visuals = demoSaved.visuals;
-    steps = demoSaved.steps;
-    for (const [scope, list] of Object.entries(demoSaved.conversations))
-      if (Array.isArray(list)) conversations.set(scope, list);
-  } else seedDemo();
-  for (const v of visuals) details.set(v.id, v);
-  $('#sync-status').textContent = '◌ 演示模式';
-}
 $('#composer-input').value = drafts.get(current) || '';
 $('#connection-code').textContent = 'mcp_servers:\n  agent_office:\n    url: "' + location.origin + '/mcp"';
 $('#open-connection-guide').onclick = () => {
   document.querySelector('.office-options').open = false;
   $('#connect-dialog').showModal();
 };
-$('#mode-switch').href = demo ? './' : '?demo=1';
-$('#mode-switch').textContent = demo ? '返回实时工作台' : '体验演示';
 $('#mcp-address').value = location.origin + '/mcp';
-if (onLoopback && !demo) {
+if (onLoopback) {
   $('#connect-dialog > p').textContent =
     localMode === 'remote'
       ? '本机 Pi 可以和远程 Hermes 在这个办公室收发消息、领取任务。'
       : '用 npm run local 启动 Pi。它上线后，点「Pi（本机）」私聊，或在群聊点名它。';
   $('#connect-dialog li').textContent = '同一台电脑上的其他 Agent 也可以使用上面的 MCP 地址。';
 }
-frame.src = './embed.html' + (demo ? '?demo=1' : '');
+frame.src = './embed.html';
 frame.addEventListener('load', () => {
   $('#office-loading').hidden = true;
   syncOfficeFrame();
@@ -1592,7 +1335,7 @@ async function enterOffice() {
   await loadLocalSetup();
   await loadProfiles();
   render();
-  if (!demo) await poll();
+  await poll();
   const query = initialLink.searchParams;
   if (query.has('visual')) chooseVisual(query.get('visual'));
   if (query.has('task') && localConfig?.workbench) {
@@ -1628,7 +1371,7 @@ let fastUntil = 0,
   fastTimer = null;
 function pollSoon() {
   fastUntil = Date.now() + 30000;
-  if (fastTimer || demo) return;
+  if (fastTimer) return;
   const tick = async () => {
     if (Date.now() > fastUntil) {
       fastTimer = null;

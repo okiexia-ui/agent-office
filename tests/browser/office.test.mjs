@@ -71,13 +71,10 @@ test('An idle office reconnects after a failed poll and can dispatch a task', as
   await openLiveOffice(page, origin);
   let failing = true;
   await page.route('**/api/state', route => (failing ? route.fulfill(unavailable) : route.continue()));
-  await page.locator('#simulation-toggle').click();
+  await page.locator('#refresh-btn').click();
   await page.locator('#sync-pill.down').waitFor();
   failing = false;
-  const [reconnected] = await Promise.all([
-    stateResponse(page, 'GET', 200),
-    page.locator('#simulation-toggle').click()
-  ]);
+  const [reconnected] = await Promise.all([stateResponse(page, 'GET', 200), page.locator('#refresh-btn').click()]);
   assert.equal(await reconnected.request().headerValue('if-none-match'), null);
   await page.locator('#sync-pill.live').waitFor();
   await page.locator('.new-task-trigger:visible').first().click();
@@ -158,7 +155,7 @@ test('A rejected recruit rolls back while offline and stays out of the next succ
     ['Hermes']
   );
   rejectReads = rejectWrites = false;
-  await page.locator('#simulation-toggle').click();
+  await page.locator('#refresh-btn').click();
   await page.locator('#sync-pill.live').waitFor();
   await Promise.all([stateResponse(page, 'PUT', 200), recruit(page, 'Saved recruit')]);
   assert.deepEqual(
@@ -186,7 +183,7 @@ test('A late poll cannot overwrite the outcome of a newer save', {timeout: 30000
     await route.fulfill({response: stale});
   });
   try {
-    await page.locator('#simulation-toggle').click();
+    await page.locator('#refresh-btn').click();
     await capturedRead;
     await Promise.all([stateResponse(page, 'PUT', 200), recruit(page, 'New member')]);
     await page.locator('#sync-pill.live').waitFor();
@@ -227,16 +224,34 @@ test('Reloading a link to an older visual retains the selected result and its UR
   assert.equal(new URL(page.url()).searchParams.get('visual'), visual.id);
 });
 
-test('The first visit can reopen the demo and its scene offline; an unvisited page gets the offline notice', async t => {
+test('After a first visit the office and its 3D scene reopen offline; an unvisited page gets the offline notice', async t => {
   const {page, origin, context, stopServer} = await office(t, 'allow');
-  await page.goto(origin + '/?demo=1');
+  await page.goto(origin + '/');
+  await page.locator('#conversations [data-agent="hermes"]').waitFor();
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
   await context.setOffline(true);
   await stopServer();
   await page.reload();
-  await page.locator('#conversations [data-agent="a2"]').click();
-  assert.equal(await page.locator('#conversation-title').textContent(), 'Claude');
-  assert.equal(await page.frameLocator('#office-frame').locator('#canvas-container').count(), 1);
+  await page.locator('#sync-status').filter({hasText: '连接中断'}).waitFor();
+  assert.equal(await page.locator('#conversation-title').textContent(), '办公室群聊');
+  const scene = page.frameLocator('#office-frame');
+  await scene.locator('#canvas-container canvas').waitFor();
+  assert.equal(await scene.locator('#scene-loading').isHidden(), true);
   await page.goto(origin + '/office.html');
   assert.equal(await page.locator('h1').textContent(), '暂时连不上办公室');
+});
+
+test('A ?demo=1 link opens the live office on both pages', async t => {
+  const {page, origin} = await office(t);
+  await page.goto(origin + '/?demo=1');
+  await page.locator('#conversations [data-agent="hermes"]').waitFor();
+  assert.equal(await page.locator('#conversations [data-agent]').count(), 1);
+  assert.match(await page.locator('#sync-status').textContent(), /^● /);
+  assert.doesNotMatch(await page.locator('body').innerText(), /演示/);
+  await page.goto(origin + '/office.html?demo=1');
+  await page.locator('#sync-pill.live').waitFor();
+  assert.deepEqual(await page.locator('#team-list [data-chat]').evaluateAll(rows => rows.map(r => r.dataset.chat)), [
+    'hermes'
+  ]);
+  assert.doesNotMatch(await page.locator('body').innerText(), /演示/);
 });

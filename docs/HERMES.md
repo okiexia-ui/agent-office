@@ -64,6 +64,5 @@ mcp_servers:
 - **仍显示等待连接：**确认 Hermes 已成功调用 `office_register_agent`；仅在浏览器打开办公室不会代替 Agent 注册。
 - **超过 5 分钟离线：**检查 Hermes 进程与心跳上报。
 - **409 冲突：**重新读取状态后重试操作，不要覆盖较新的状态。
-- **本地演示不能同步：**`?demo=1` 的状态仅保存在当前浏览器。
 
 Hermes 官方参考：[MCP 配置](https://hermes-agent.nousresearch.com/docs/reference/mcp-config-reference) · [CLI 命令](https://hermes-agent.nousresearch.com/docs/reference/cli-commands)。

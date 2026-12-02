@@ -131,7 +131,6 @@ export class OfficeScene {
     this.characters = new Map();
     this.clock = new THREE.Clock();
     this.reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    this.isPaused = false;
     this.night = false;
     this.labelAnchor = new THREE.Vector3();
     this.dragging = false;
@@ -1346,13 +1345,6 @@ export class OfficeScene {
     this.fill.color.set(night ? '#94a4e4' : '#e2eeff');
     this.refreshLights();
   }
-  setPaused(paused) {
-    this.isPaused = paused;
-    this.labels.classList.toggle('paused', paused);
-    this.labels
-      .querySelectorAll('.label-busy i')
-      .forEach(e => (e.style.animationPlayState = paused ? 'paused' : 'running'));
-  }
   pick(event) {
     const bounds = this.container.getBoundingClientRect();
     const mouse = new THREE.Vector2(
@@ -1687,7 +1679,7 @@ export class OfficeScene {
       this.onZoom?.(Math.round(this.camera.zoom * 100));
       if (p === 1) this.cameraAnimation = null;
     }
-    const idle = !this.isPaused && !this.reducedMotion;
+    const idle = !this.reducedMotion;
     for (const obj of this.characters.values()) this.animateCharacter(obj, t, dt, idle);
     this.animatePingPong(dt, idle);
     this.animateCat(t, dt);
