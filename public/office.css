@@ -372,6 +372,68 @@ body.expanded-mode .office-utilities {
   border-color: var(--ink);
   color: var(--paper);
 }
+/* Resting and offline members: a quieter dot + name, so the members at work stand out.
+   The state shows on hover and focus; it is always in the accessible name. */
+.agent-label.quiet:not(.selected) {
+  height: 22px;
+  padding: 0 8px 0 6px;
+  gap: 5px;
+  border-radius: 11px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  background: color-mix(in srgb, var(--raised) 88%, transparent);
+  box-shadow: none;
+}
+.agent-label.quiet:not(.selected):not(:hover):not(:focus-visible) > :is(.label-sleep, .label-state) {
+  display: none;
+}
+/* labels.js folds crowded labels; they open again on hover and focus. A resting member
+   becomes their colour dot, a working member keeps one line without the current step. */
+.agent-label.quiet.collapsed:not(:hover):not(:focus-visible) {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 50%;
+}
+.agent-label.quiet.collapsed:not(:hover):not(:focus-visible) > span:not(.label-color) {
+  display: none;
+}
+.agent-label.quiet.collapsed:not(:hover):not(:focus-visible) .label-color {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+.agent-label.has-activity.collapsed:not(:hover):not(:focus-visible) .label-progress {
+  display: none;
+}
+/* An opened label (hover, keyboard focus) comes above its neighbours. */
+.agent-label:hover,
+.agent-label:focus-visible {
+  z-index: 1000 !important;
+}
+/* Leader lines from a label that had to move back to its member's head (scene.js). */
+.label-leaders {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.label-leaders path {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  opacity: 0.7;
+}
+.label-leaders .tips {
+  stroke-width: 5;
+  opacity: 0.85;
+}
 .label-color {
   width: 8px;
   height: 8px;
