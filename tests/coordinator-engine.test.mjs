@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {openCoordinator} from '../scripts/coordinator-engine.mjs';
+import {coordinatorReadiness, openCoordinator} from '../scripts/coordinator-engine.mjs';
 
 const members = async () => [
   {id: 'writer', modelKey: 'model-a'},
@@ -383,21 +383,74 @@ test('automatic split cannot remove approved criteria/checks; an integration tas
 
 test('a single underlying model stops before paying a planner, including under multiple member identities', async t => {
   let calls = 0;
-  const {start, read} = await fixture(t, {
-    members: async () => [
-      {id: 'two', modelKey: 'one'},
-      {id: 'three', modelKey: 'ONE'}
-    ],
+  let roster = [
+    {id: 'two', modelKey: 'one'},
+    {id: 'four', modelKey: 'other'}
+  ];
+  const {engine, read} = await fixture(t, {
+    members: async () => roster,
     plan: async () => {
       calls++;
       throw Error('must not invoke');
     }
   });
-  await start();
+  // The goal was accepted while two models were connected; the second one left before planning.
+  await engine.create({goal: '完成可验收的交付', token_budget: 8000});
+  roster = [
+    {id: 'two', modelKey: 'one'},
+    {id: 'three', modelKey: 'ONE'}
+  ];
+  await engine.tick();
   const w = await read();
   assert.equal(w.status, 'needs_attention');
+  assert.equal(w.reason, '请配置使用不同模型的执行成员和独立验收成员。');
   assert.equal(w.tokens_used, 0);
   assert.equal(calls, 0);
+});
+
+test('readiness counts distinct usable models with the same rule that assigns executors and reviewers', () => {
+  const none = coordinatorReadiness([]);
+  assert.deepEqual([none.ready, none.models, none.members], [false, 0, 0]);
+  assert.match(none.message, /现在可用的模型：0 种。$/);
+  const one = coordinatorReadiness([{id: 'pi', modelKey: 'office-9b'}]);
+  assert.deepEqual([one.ready, one.models, one.members], [false, 1, 1]);
+  assert.equal(one.message, '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：1 种。');
+  // The same model under two identities counts once; members without a usable model do not count.
+  const same = coordinatorReadiness([
+    {id: 'a', modelKey: 'gpt-unit'},
+    {id: 'b', modelKey: ' GPT-UNIT '},
+    {id: 'c', modelKey: ''},
+    {id: 'd'}
+  ]);
+  assert.deepEqual([same.ready, same.models, same.members], [false, 1, 2]);
+  assert.equal(coordinatorReadiness(undefined).ready, false);
+  const two = coordinatorReadiness([
+    {id: 'a', modelKey: 'gpt-unit'},
+    {id: 'b', modelKey: 'gpt-unit'},
+    {id: 'c', modelKey: 'office-9b'}
+  ]);
+  assert.deepEqual(two, {ready: true, models: 2, members: 3, message: ''});
+});
+
+test('a goal is refused with 409 and nothing is written until two distinct models are available', async t => {
+  let roster = [
+    {id: 'pi', modelKey: 'office-9b'},
+    {id: 'copy', modelKey: 'OFFICE-9B'}
+  ];
+  const {engine, dir} = await fixture(t, {members: async () => roster});
+  await assert.rejects(
+    engine.create({goal: '完成可验收的交付', token_budget: 8000, request_id: 'early'}),
+    e => e.status === 409 && /现在可用的模型：1 种/.test(e.message)
+  );
+  assert.deepEqual(await engine.list(), []);
+  await assert.rejects(fs.access(path.join(dir, 'coordinator.json')), {code: 'ENOENT'});
+  roster = [...roster, {id: 'critic', modelKey: 'gpt-unit'}];
+  const goal = await engine.create({goal: '完成可验收的交付', token_budget: 8000, request_id: 'early'});
+  assert.equal(goal.status, 'planning');
+  // Repeating an already accepted request still answers with that goal after a member leaves.
+  roster = roster.slice(0, 1);
+  assert.equal((await engine.create({goal: '完成可验收的交付', token_budget: 8000, request_id: 'early'})).id, goal.id);
+  assert.equal((await engine.list()).length, 1);
 });
 
 test('a revised plan cannot swap an approved project test for a passing run from a different session', async t => {

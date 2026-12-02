@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createCoordinatorRuntime, validateCoordinatorCheck} from '../scripts/coordinator-runtime.mjs';
 import {checkCoordinatorArtifact, checkCoordinatorLink} from '../scripts/coordinator-checks.mjs';
+import {coordinatorReadiness} from '../scripts/coordinator-engine.mjs';
 
 const local = {
   baseUrl: 'http://127.0.0.1:6099/v1',
@@ -256,4 +257,28 @@ test('links fall back to a pinned one-byte GET when HEAD is refused, close the b
   const missing = makeNetwork([404]);
   await assert.rejects(checkCoordinatorLink('https://public.example/report', undefined, missing.io), /404/);
   assert.equal(missing.calls.length, 1);
+});
+
+test('readiness sees only enabled, connected members and counts each underlying model once', async () => {
+  const empty = createCoordinatorRuntime({localModel: () => null, profiles: async () => [roster[0]]});
+  assert.deepEqual(coordinatorReadiness(await empty.members()), {
+    ready: false,
+    models: 0,
+    members: 0,
+    message: '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：0 种。'
+  });
+  const cloudOnly = fixture([], async () => roster.slice(1));
+  const sameModel = coordinatorReadiness(await cloudOnly.runtime.members());
+  assert.deepEqual([sameModel.ready, sameModel.models, sameModel.members], [false, 1, 2]);
+  // A different model on a disabled or offline member does not count.
+  const other = {...cloud, model: 'other-unit'};
+  const inactive = fixture([], async () => [
+    roster[1],
+    {id: 'disabled', name: 'Off', enabled: false, connection: other},
+    {id: 'offline', name: 'Away', status: 'offline', connection: other}
+  ]);
+  const waiting = coordinatorReadiness(await inactive.runtime.members());
+  assert.deepEqual([waiting.ready, waiting.models], [false, 1]);
+  const ready = coordinatorReadiness(await fixture([]).runtime.members());
+  assert.deepEqual([ready.ready, ready.models, ready.members], [true, 2, 3]);
 });

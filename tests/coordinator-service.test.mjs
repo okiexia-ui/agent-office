@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {openCoordinator} from '../scripts/coordinator-engine.mjs';
 import {coordinatorService} from '../scripts/coordinator-service.mjs';
 import {localBackend} from '../scripts/office-upstream.mjs';
 
@@ -81,4 +85,38 @@ test('shared offices do not proxy or advertise local Coordinator routes', async 
   const mode = await (await backend.fetch(new Request('http://localhost/api/local-mode'))).json();
   assert.equal(mode.coordinator, undefined);
   assert.equal((await backend.fetch(new Request('http://localhost/api/coordinator/goals'))).status, 404);
+});
+test('without two distinct models the goal list reports why and creation answers 409 without saving', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-coordinator-ready-'));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  let roster = [{id: 'pi', name: 'Pi', modelKey: 'office-9b'}];
+  const members = async () => roster;
+  const never = async () => assert.fail('no model call before a goal exists');
+  const engine = await openCoordinator({dir, members, plan: never, execute: never, review: never, check: never});
+  const service = coordinatorService({engine, members});
+  t.after(() => service.close());
+  const fetch = (path, init) => service.fetch(new Request('http://localhost/api/coordinator/' + path, init));
+  const create = () =>
+    fetch('goals', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({goal: '整理一份摘要', token_budget: 8000, request_id: 'draft'})
+    });
+  const before = await (await fetch('goals')).json();
+  assert.deepEqual(before.goals, []);
+  assert.equal(before.readiness.ready, false);
+  assert.equal(before.readiness.models, 1);
+  const refused = await create();
+  assert.equal(refused.status, 409);
+  assert.equal(
+    (await refused.json()).error,
+    '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：1 种。'
+  );
+  assert.deepEqual(await engine.list(), []);
+  await assert.rejects(fs.access(path.join(dir, 'coordinator.json')), {code: 'ENOENT'});
+  roster = [...roster, {id: 'critic', name: '审校', modelKey: 'gpt-unit'}];
+  const after = await (await fetch('goals')).json();
+  assert.deepEqual(after.readiness, {ready: true, models: 2, members: 2, message: ''});
+  assert.equal((await create()).status, 201);
+  assert.equal((await engine.list()).length, 1);
 });

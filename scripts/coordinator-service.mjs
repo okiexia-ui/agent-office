@@ -1,4 +1,5 @@
 import {readForm} from './agent-studio.mjs';
+import {coordinatorReadiness} from './coordinator-engine.mjs';
 
 const json = (data, status = 200) =>
   Response.json(data, {status, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}});
@@ -95,11 +96,14 @@ export function coordinatorService({engine, members, onError = console.error}) {
         const [, id, download] = route;
         if (request.method === 'GET') {
           const goals = await engine.list();
-          if (!id)
+          if (!id) {
+            const roster = await members();
             return json({
               goals,
-              members: (await members()).map(m => ({id: m.id, name: m.name, modelKey: m.modelKey, role: m.role}))
+              members: roster.map(m => ({id: m.id, name: m.name, modelKey: m.modelKey, role: m.role})),
+              readiness: coordinatorReadiness(roster)
             });
+          }
           const goal = goals.find(g => g.id === id);
           if (!goal) return json({error: '目标不存在。'}, 404);
           return download ? delivery(goal) : json({goal});

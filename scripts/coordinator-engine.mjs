@@ -62,6 +62,27 @@ function fields(t) {
 function modelId(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
+// Planning, scheduling and the readiness check all pick executors and reviewers through these two
+// functions: a member counts only with a known model, and a reviewer needs another member on another model.
+function usable(members) {
+  return members.filter(m => m && modelId(m.modelKey));
+}
+function reviewers(members, agent, executionModel) {
+  return usable(members).filter(m => m.id !== agent && modelId(m.modelKey) !== modelId(executionModel));
+}
+export function coordinatorReadiness(members) {
+  const people = usable(Array.isArray(members) ? members : []);
+  const models = new Set(people.map(m => modelId(m.modelKey))).size;
+  const ready = people.some(m => reviewers(people, m.id, m.modelKey).length > 0);
+  return {
+    ready,
+    models,
+    members: people.length,
+    message: ready
+      ? ''
+      : '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：' + models + ' 种。'
+  };
+}
 function externalChecks(tasks) {
   return tasks.flatMap(t =>
     t.checks.flatMap(c => {
@@ -117,11 +138,9 @@ function makePlan(raw, w, members) {
   );
   const tasks = Array.from(specs.values(), spec => {
     if (reuse.get(spec.id)) return old.get(spec.id);
-    const member = members.find(m => m.id === spec.agent);
-    if (!member || !modelId(member.modelKey)) invalid('执行成员不可用：' + spec.agent);
-    if (
-      !members.some(m => m.id !== member.id && modelId(m.modelKey) && modelId(m.modelKey) !== modelId(member.modelKey))
-    )
+    const member = usable(members).find(m => m.id === spec.agent);
+    if (!member) invalid('执行成员不可用：' + spec.agent);
+    if (!reviewers(members, member.id, member.modelKey).length)
       invalid('任务 ' + spec.id + ' 找不到不同模型的审核人。');
     const previous = history.get(spec.id);
     if (
@@ -318,12 +337,15 @@ export async function openCoordinator({
     goal = nonempty(goal, '目标', 8000);
     integer(token_budget, 'token_budget', MAX_BUDGET);
     if (request_id !== undefined) request_id = nonempty(request_id, 'request_id', 128);
+    const readiness = coordinatorReadiness(await members());
     return mutate(rows => {
       const prior = request_id && rows.find(w => w.request_id === request_id);
       if (prior) {
         if (prior.goal !== goal || prior.token_budget !== token_budget) invalid('request_id 已用于另一目标。', 409);
         return currentView(prior);
       }
+      // A goal that could never be planned is refused before anything is written.
+      if (!readiness.ready) invalid(readiness.message, 409);
       const at = now();
       const w = {
         id: randomUUID(),
@@ -396,7 +418,7 @@ export async function openCoordinator({
     return mutate(rows => {
       const w = lookup(rows, id);
       if (w.status === 'planning' || w.status === 'replanning') {
-        if (new Set(roster.map(m => modelId(m.modelKey)).filter(Boolean)).size < 2) {
+        if (!coordinatorReadiness(roster).ready) {
           attention(w, '请配置使用不同模型的执行成员和独立验收成员。');
           return [];
         }
@@ -452,11 +474,9 @@ export async function openCoordinator({
         }
         const evaluating = t.status === 'reviewing',
           kind = evaluating ? 'review' : 'execute';
-        const candidates = roster.filter(
-          m =>
-            modelId(m.modelKey) &&
-            (evaluating ? m.id !== t.agent && modelId(m.modelKey) !== modelId(t.execution_model) : m.id === t.agent)
-        );
+        const candidates = evaluating
+          ? reviewers(roster, t.agent, t.execution_model)
+          : usable(roster).filter(m => m.id === t.agent);
         if (!candidates.length) {
           t.status = 'failed';
           t.feedback = evaluating ? '没有可用的不同模型进行独立审核。' : '执行成员当前不可用。';

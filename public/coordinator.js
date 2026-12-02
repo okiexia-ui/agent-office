@@ -156,8 +156,16 @@ export function createCoordinatorPanel(api) {
     view = get('goal'),
     empty = get('empty');
   const newGoal = get('new');
+  const submit = form.querySelector('button[type="submit"]');
+  // Explains why 生成计划 is unavailable; the goal text stays editable so a draft is never lost.
+  const notice = node('p', null, 'coordinator-reason');
+  notice.id = 'coordinator-readiness';
+  notice.setAttribute('role', 'status');
+  notice.hidden = true;
+  form.querySelector('.coordinator-form-row').before(notice);
   let goals = [],
     members = [],
+    readiness = null,
     selected = '',
     readSequence = 0,
     loading = false,
@@ -285,9 +293,19 @@ export function createCoordinatorPanel(api) {
     for (const box of view.querySelectorAll('details')) if (opened.has(box.dataset.key)) box.open = true;
     rendered = signature;
   }
+  const blocked = () => readiness?.ready === false;
+  function showReadiness() {
+    const text = blocked() ? (readiness.message || '') + '可点右上角「创建 Agent」添加成员。' : '';
+    if (notice.textContent !== text) notice.textContent = text;
+    notice.hidden = !text;
+    submit.disabled = busy || blocked();
+    if (text) submit.setAttribute('aria-describedby', notice.id);
+    else submit.removeAttribute('aria-describedby');
+  }
   function setBusy(value) {
     busy = value;
     for (const item of [...form.elements, picker, ...view.querySelectorAll('button,textarea')]) item.disabled = value;
+    showReadiness();
   }
   // The creation nonce survives a failed response. A successful action always uses the revision that the user saw.
   function apply(g) {
@@ -324,9 +342,11 @@ export function createCoordinatorPanel(api) {
       if (request !== readSequence) return;
       goals = data.goals.slice().sort((a, b) => b.created_at - a.created_at);
       members = data.members;
+      readiness = data.readiness || null;
       if (!goals.length && !loaded) newGoal.open = true;
       loaded = true;
       render();
+      showReadiness();
       message('sync-error', '');
     } catch (err) {
       if (request === readSequence) {
@@ -349,7 +369,7 @@ export function createCoordinatorPanel(api) {
     e.preventDefault();
     const goal = form.elements.goal.value.trim(),
       token_budget = Number(form.elements.token_budget.value);
-    if (busy || !goal || !form.reportValidity()) return;
+    if (busy || blocked() || !goal || !form.reportValidity()) return;
     const signature = JSON.stringify([goal, token_budget]);
     if (createDraft?.signature !== signature) createDraft = {signature, request_id: crypto.randomUUID()};
     setBusy(true);

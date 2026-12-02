@@ -143,3 +143,66 @@ test(
     assert.equal(await page.locator('#tab-coordinator').isHidden(), true);
   }
 );
+
+test(
+  'With fewer than two models the goal form explains what is missing, keeps the draft and re-enables after members change',
+  {timeout: 60000},
+  async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-coordinator-ready-ui-'));
+    const pi = {id: 'pi-local', name: 'Pi', modelKey: 'office-9b'};
+    const critic = {id: 'critic', name: '审校', modelKey: 'critic-model'};
+    let roster = [pi, critic];
+    const members = async () => roster;
+    const never = async () => assert.fail('no model call in this test');
+    const engine = await openCoordinator({dir, members, plan: never, execute: never, review: never, check: never});
+    // A record saved before the second model left keeps showing exactly as it was.
+    await engine.create({goal: '旧目标', token_budget: 8000});
+    roster = [pi];
+    await engine.tick();
+    assert.equal((await engine.list())[0].status, 'needs_attention');
+    const coordinator = coordinatorService({engine, members});
+    const server = await startOfficeServer({stateDir: dir, env: {OFFICE_PORT: '0'}, coordinator});
+    let browser;
+    t.after(async () => {
+      await browser?.close();
+      await coordinator.close();
+      await server.close();
+      await fs.rm(dir, {recursive: true, force: true});
+    });
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+      args: ['--enable-unsafe-swiftshader']
+    });
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}});
+    page.setDefaultTimeout(15000);
+    await page.goto(server.url);
+    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    const panel = page.locator('#panel-coordinator');
+    await panel.locator('.coordinator-status[data-state="needs_attention"]').waitFor();
+    await panel.getByText('请配置使用不同模型的执行成员和独立验收成员。', {exact: true}).waitFor();
+    await panel.getByText(/尚未生成有效计划/).waitFor();
+    await panel.locator('#coordinator-new > summary').click();
+    const note = panel.locator('#coordinator-readiness');
+    await note.waitFor();
+    assert.equal(
+      await note.innerText(),
+      '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：1 种。可点右上角「创建 Agent」添加成员。'
+    );
+    const submit = panel.getByRole('button', {name: '生成计划'});
+    assert.equal(await submit.isDisabled(), true);
+    const draft = panel.getByLabel('一句话目标');
+    await draft.fill('等第二位成员加入后再规划');
+    const refused = await page.request.post(server.url + '/api/coordinator/goals', {
+      data: {goal: '绕过按钮', token_budget: 8000}
+    });
+    assert.equal(refused.status(), 409);
+    assert.match((await refused.json()).error, /现在可用的模型：1 种/);
+    assert.equal((await engine.list()).length, 1);
+    // A second model joins; the next sync lifts the block without touching the draft.
+    roster = [pi, critic];
+    await note.waitFor({state: 'hidden'});
+    assert.equal(await submit.isEnabled(), true);
+    assert.equal(await draft.inputValue(), '等第二位成员加入后再规划');
+    assert.equal(await panel.locator('.coordinator-status[data-state="needs_attention"]').count(), 1);
+  }
+);
