@@ -100,6 +100,7 @@ export async function startOfficeServer({
     setAgentEnabled: backend.setAgentEnabled,
     setMemberProfile: backend.setMemberProfile,
     setMemberSeat: backend.setMemberSeat,
+    setMemberAppearance: backend.setMemberAppearance,
     close: () => new Promise(resolve => server.close(resolve))
   };
 }

@@ -3,6 +3,7 @@ import {BRIEFING_TOOLS, callBriefingTool, failBriefingTask} from './briefings.js
 import {DESKS, assignSeats} from '../public/layout.js';
 import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
+import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '2.14.0';
@@ -317,6 +318,30 @@ export async function setOfficeMemberSeat(env, agentId, seatId) {
     return {id: agent.id, seatId};
   });
   return result.result;
+}
+
+// A member's 3D look, stored on its office record with only the non-default parts (see public/appearance.js).
+// Only the loopback studio calls this, for any member; null restores the default look.
+export async function setOfficeMemberAppearance(env, agentId, appearance) {
+  if (!env.PI_OFFICE) throw new Problem('Local managed office required.', 403);
+  id(agentId, 'agent_id');
+  let look;
+  try {
+    look = checkedAppearance(appearance);
+  } catch (error) {
+    throw new Problem(error.message);
+  }
+  // Stored in one key order, so an unchanged look is recognized and not written again.
+  if (look)
+    look = Object.fromEntries(Object.keys(APPEARANCE_OPTIONS).flatMap(key => (look[key] ? [[key, look[key]]] : [])));
+  await mutate(env, s => {
+    const agent = s.agents.find(a => a.id === agentId);
+    if (!agent) throw new Problem('找不到这位成员，请让它先连接办公室。', 404);
+    if (JSON.stringify(agent.appearance ?? null) === JSON.stringify(look)) return NO_CHANGE;
+    if (look) agent.appearance = look;
+    else delete agent.appearance;
+  });
+  return {id: agentId, ...(look && {appearance: look})};
 }
 
 // Only the loopback studio calls this function. Registry packets and legacy board saves
@@ -863,7 +888,9 @@ export function validateReplacement(input, current) {
       role: str(a.role, 'role', 80),
       status: pick(a.status, STATUSES, 'status'),
       completed: 0,
-      lastSeen: previous?.lastSeen ?? null
+      lastSeen: previous?.lastSeen ?? null,
+      // The look is chosen in member settings only; a board save keeps it as stored.
+      ...(previous?.appearance && {appearance: previous.appearance})
     };
   });
   if (new Set(agents.map(a => a.id)).size !== agents.length) throw new Problem('Duplicate Agent IDs.');

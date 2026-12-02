@@ -1,6 +1,7 @@
 // Each mount edits exactly one selected office member. The parent controls navigation.
 import {DESKS, assignSeats} from './layout.js';
 import {MODELS} from './data.js';
+import {APPEARANCE_LABELS, APPEARANCE_OPTIONS, FACE_COLORS, appearanceOf, checkedAppearance} from './appearance.js';
 import {connectionForm, mountConnectionEditor} from './connection-editor.js';
 import {mountPiModelSetup} from './pi-model-setup.js';
 
@@ -41,12 +42,20 @@ const panel = `
         <button type="button" id="studio-edit-connection" hidden>编辑所选连接</button>
       </div>
       <label id="studio-seat-label" hidden>工位<select id="studio-seat"></select></label>
+      <fieldset id="studio-look" class="member-look" hidden>
+        <legend>外观</legend>
+        <div class="member-look-body">
+          <svg id="studio-look-preview" class="member-look-preview" viewBox="0 0 80 80" role="img"></svg>
+          <div id="studio-look-choices" class="member-look-choices"></div>
+        </div>
+        <div class="member-color" id="studio-color-row" hidden><label>成员颜色<input id="studio-color" type="color"></label><button type="button" id="studio-reset-color">使用默认颜色</button></div>
+        <button type="button" id="studio-reset-look">恢复默认外观</button>
+      </fieldset>
       <div id="studio-runtime" hidden><span class="member-field-title">模型</span><p id="studio-runtime-description"></p></div>
       <div id="studio-local-model" class="pi-model" hidden></div>
       <div id="studio-external-controls" hidden>
         <label>办公室说明<textarea id="studio-office-notes" rows="3" maxlength="4000" aria-describedby="studio-notes-hint"></textarea></label>
         <p id="studio-notes-hint" class="member-hint">客户端通过 MCP 读取这段说明，自行决定如何采用。</p>
-        <div class="member-color"><label>成员颜色<input id="studio-color" type="color"></label><button type="button" id="studio-reset-color">使用默认颜色</button></div>
         <label class="member-check"><input id="studio-enabled" type="checkbox">在办公室启用此成员</label>
       </div>
     </form>
@@ -56,6 +65,57 @@ const panel = `
   </fieldset>
   <button type="button" class="member-mcp" id="studio-external" hidden>通过 MCP 接入外部成员 ↗</button>
 </div>`;
+
+// A flat drawing of the round robot head from the office, to preview a look while choosing it.
+const INK = '#46584d';
+const HEADWEAR = {
+  antenna: color =>
+    `<path d="M40 18V9" stroke="${color}" stroke-width="2.6" stroke-linecap="round"/><circle cx="40" cy="8" r="3.4" fill="#e8d6a0"/>`,
+  none: () => '',
+  beanie: () =>
+    '<path d="M19 30Q19 10 40 10T61 30Z" fill="#d9826b"/><rect x="18" y="26" width="44" height="7" rx="3.5" fill="#c46f58"/><circle cx="40" cy="9" r="4" fill="#f4efe1"/>',
+  cap: () =>
+    '<path d="M21 28Q21 12 40 12T59 28Z" fill="#3f5f7a"/><path d="M40 25H64Q68 25 68 29H40Z" fill="#34506a"/><circle cx="40" cy="12.5" r="2" fill="#34506a"/>',
+  headphones: () =>
+    `<path d="M17 37Q17 12 40 12T63 37" fill="none" stroke="${INK}" stroke-width="3.5"/><rect x="12" y="31" width="9" height="14" rx="4.5" fill="${INK}"/><rect x="59" y="31" width="9" height="14" rx="4.5" fill="${INK}"/>`,
+  bow: () =>
+    '<path d="M52 17L44 11V23ZM52 17L60 11V23Z" fill="#e07a8a"/><circle cx="52" cy="17" r="2.8" fill="#c9637a"/>',
+  crown: () => '<path d="M29 21V10L34.5 15L40 8L45.5 15L51 10V21Z" fill="#e2b54a"/>'
+};
+const EYEWEAR = {
+  none: '',
+  round: `<g fill="none" stroke="${INK}" stroke-width="1.6"><circle cx="33" cy="41" r="5"/><circle cx="47" cy="41" r="5"/><path d="M38 41H42"/></g>`,
+  sunglasses: `<g fill="#2f3a34"><rect x="26.5" y="37.5" width="12" height="7.5" rx="3.5"/><rect x="41.5" y="37.5" width="12" height="7.5" rx="3.5"/></g><path d="M38.5 40H41.5" stroke="#2f3a34" stroke-width="1.6"/>`
+};
+const NECKWEAR = {
+  none: '',
+  scarf:
+    '<rect x="23" y="56" width="34" height="8" rx="4" fill="#d9826b"/><rect x="44" y="60" width="7" height="14" rx="2.5" fill="#c46f58"/>',
+  tie: '<path d="M37.5 58H42.5L41.5 62L44.5 72L40 76L35.5 72L38.5 62Z" fill="#3f5f7a"/>',
+  badge: `<path d="M30 58L40 69L50 58" fill="none" stroke="${INK}" stroke-width="1.5"/><rect x="34.5" y="67" width="11" height="9" rx="1.5" fill="#f4efe1" stroke="${INK}" stroke-width="1.2"/>`
+};
+function drawLook(svg, look, memberColor) {
+  const color = /^#[0-9a-f]{6}$/i.test(memberColor) ? memberColor : '#59756a';
+  svg.innerHTML =
+    `<ellipse cx="40" cy="82" rx="23" ry="19" fill="${color}"/>` +
+    `<ellipse cx="19" cy="38" rx="5" ry="7" fill="${color}"/><ellipse cx="61" cy="38" rx="5" ry="7" fill="${color}"/>` +
+    `<circle cx="40" cy="38" r="21" fill="${FACE_COLORS[look.face]}"/>` +
+    `<path d="M19.9 32A21 21 0 0 1 60.1 32Q40 25.5 19.9 32Z" fill="${color}"/>` +
+    `<circle cx="33" cy="41" r="2.3" fill="${INK}"/><circle cx="47" cy="41" r="2.3" fill="${INK}"/>` +
+    '<ellipse cx="27.5" cy="47" rx="3.2" ry="1.7" fill="#e7b6a2"/><ellipse cx="52.5" cy="47" rx="3.2" ry="1.7" fill="#e7b6a2"/>' +
+    '<path d="M38 49.5H42" stroke="#b8b9a5" stroke-width="1.4" stroke-linecap="round"/>' +
+    NECKWEAR[look.neckwear] +
+    EYEWEAR[look.eyewear] +
+    HEADWEAR[look.headwear](color);
+  for (const part of Object.keys(APPEARANCE_OPTIONS)) svg.dataset[part] = look[part];
+  svg.setAttribute(
+    'aria-label',
+    '外观预览：' +
+      Object.keys(APPEARANCE_OPTIONS)
+        .map(part => APPEARANCE_LABELS[part] + APPEARANCE_OPTIONS[part][look[part]])
+        .join('，')
+  );
+}
 
 export function unmountMemberSettings(root) {
   mounts.delete(root);
@@ -99,7 +159,33 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
   const external = Boolean(agent && !managedId && !builtin);
   let profile = managedId ? catalog.agents.find(a => a.id === managedId) : builtin ? catalog.builtin || agent : agent;
   let customColor = null;
+  const defaultColor = MODELS[profile?.model]?.color || '#59756a';
   const source = field('agent-connection');
+  // The look: studio members keep it in their profile, Pi and external members on their office record.
+  const lookFields = Object.keys(APPEARANCE_OPTIONS).map(part => {
+    const select = document.createElement('select');
+    select.id = 'studio-look-' + part;
+    select.append(...Object.entries(APPEARANCE_OPTIONS[part]).map(([value, label]) => new Option(label, value)));
+    const label = document.createElement('label');
+    label.append(APPEARANCE_LABELS[part], select);
+    field('look-choices').append(label);
+    return [part, select];
+  });
+  const chosenLook = () => Object.fromEntries(lookFields.map(([part, select]) => [part, select.value]));
+  function previewLook(look = chosenLook()) {
+    for (const [part, select] of lookFields) select.value = look[part];
+    // Studio members take Pi's or the API avatar color from their model; only external members pick one.
+    const color = external
+      ? customColor || defaultColor
+      : MODELS[builtin || source.value === 'local' ? 'Pi' : 'API'].color;
+    drawLook(field('look-preview'), look, color);
+  }
+  previewLook(appearanceOf(managedId ? profile.appearance : agent?.appearance));
+  let savedLook = JSON.stringify(checkedAppearance(chosenLook()));
+  field('look-choices').onchange = () => previewLook();
+  field('reset-look').onclick = () => previewLook(appearanceOf(null));
+  field('look').hidden = false;
+  field('color-row').hidden = !external;
   async function work(label, action) {
     if (!active() || controls.disabled) return;
     controls.disabled = true;
@@ -130,6 +216,7 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
           : '添加模型连接后即可创建成员。';
     }
     field('edit-connection').hidden = !connection;
+    previewLook();
     field('save-agent').disabled =
       !external &&
       !builtin &&
@@ -175,16 +262,18 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
     field('runtime-description').textContent = (profile.model || '外部 Agent') + ' · 模型和系统指令在客户端中配置。';
     field('office-notes').value = profile.officeNotes || '';
     field('enabled').checked = !profile.managedDisabled;
-    const defaultColor = MODELS[profile.model]?.color || '#59756a';
     customColor = profile.color || null;
     field('color').value = customColor || defaultColor;
     field('color').oninput = e => {
       customColor = e.target.value;
+      previewLook();
     };
     field('reset-color').onclick = () => {
       customColor = null;
       field('color').value = defaultColor;
+      previewLook();
     };
+    previewLook();
   } else if (builtin) {
     field('runtime').hidden = true;
     field('agent-status').textContent = catalog.localAvailable ? '已就绪' : '模型离线';
@@ -235,6 +324,8 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
     if (!active()) return;
     // A member that has not connected yet has no desk to move.
     field('seat-label').hidden = !seats.some(a => a.id === profile.id);
+    // Pi and external members show their look at their desk; studio members keep it in the profile.
+    field('look').hidden = !managedId && field('seat-label').hidden;
     const seatId = seats.find(a => a.id === profile.id)?.seatId || profile.seatId;
     const options = DESKS.map(d => {
       const occupant = seats.find(a => a.id !== profile.id && a.seatId === d.id);
@@ -274,6 +365,15 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
         await request('/members/' + encodeURIComponent(agent.id) + '/seat', 'PUT', {seatId: field('seat').value});
         if (!active()) return;
         savedSeat = field('seat').value;
+      }
+      // The look is saved like the desk, also for a member this form has just created.
+      const look = checkedAppearance(chosenLook());
+      if (!field('look').hidden && JSON.stringify(look) !== savedLook) {
+        await request('/members/' + encodeURIComponent((agent || saved).id) + '/appearance', 'PUT', {
+          appearance: look
+        });
+        if (!active()) return;
+        savedLook = JSON.stringify(look);
       }
       if (managedId) {
         profile = saved;

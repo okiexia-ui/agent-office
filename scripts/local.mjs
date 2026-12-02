@@ -493,6 +493,7 @@ try {
       stopProjects: id => projects?.stopAgent(id),
       updateMember: (id, fields) => office.setMemberProfile(id, fields),
       moveMember: (id, seatId) => office.setMemberSeat(id, seatId),
+      styleMember: (id, appearance) => office.setMemberAppearance(id, appearance),
       markOffline: (id, profile) =>
         office.setAgentEnabled(id, false, {
           name: profile.name,

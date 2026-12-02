@@ -375,6 +375,80 @@ test('any member can move to a free desk, and the desk survives a restart', asyn
   assert.deepEqual(await seats(), {...before, 'pi-local': 'desk-07', 'agent-writer': 'desk-09'});
 });
 
+test('every member can change their look, and it survives a restart', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'office-member-look-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  let backend, studio;
+  const rpc = async (name, args) =>
+    (
+      await (
+        await backend.fetch(
+          write('/mcp', {jsonrpc: '2.0', id: 1, method: 'tools/call', params: {name, arguments: args}})
+        )
+      ).json()
+    ).result.structuredContent;
+  const reopen = async () => {
+    await studio?.close();
+    studio = await openAgentStudio({
+      dir: path.join(dir, 'studio'),
+      localAvailable: () => true,
+      startAgent: async (agent, connection) => {
+        await backend.setAgentEnabled(agent.id, true);
+        await rpc('office_register_agent', {agent_id: agent.id, name: agent.name, model: connection ? 'API' : 'Pi'});
+        return async () => {};
+      },
+      updateMember: (id, fields) => backend.setMemberProfile(id, fields),
+      styleMember: (id, appearance) => backend.setMemberAppearance(id, appearance)
+    });
+    backend = await localBackend(createWorker(), dir, {OFFICE_PI_LOCAL: '1'}, req => studio.fetch(req));
+  };
+  t.after(() => studio?.close());
+  await reopen();
+  const style = (id, appearance) =>
+    backend.fetch(write('/api/studio/members/' + id + '/appearance', {appearance}, {}, 'PUT'));
+  const looks = async () =>
+    Object.fromEntries(
+      (await (await backend.fetch(get('/api/sync'))).json()).state.agents.map(a => [a.id, a.appearance])
+    );
+  await studio.syncBuiltin();
+  await rpc('office_register_agent', {agent_id: 'claude', name: 'CLI', model: 'Claude'});
+  const made = await backend.fetch(
+    write('/api/studio/agents', {name: '编辑', role: '写文案', instructions: '', connectionId: 'local'})
+  );
+  const writer = (await made.json()).agent.id;
+  await studio.restore();
+
+  assert.equal((await style('pi-local', {headwear: 'crown', eyewear: 'round'})).status, 200);
+  assert.equal((await style('claude', {neckwear: 'tie', face: 'peach'})).status, 200);
+  assert.equal((await style(writer, {headwear: 'beanie'})).status, 200);
+  const bad = await style('claude', {headwear: 'top-hat'});
+  assert.equal(bad.status, 400);
+  assert.equal((await bad.json()).error, '请为「头饰」选择列表中的选项。');
+  assert.equal((await style('nobody', {face: 'sand'})).status, 404);
+  const expected = {
+    'pi-local': {headwear: 'crown', eyewear: 'round'},
+    claude: {neckwear: 'tie', face: 'peach'},
+    [writer]: {headwear: 'beanie'}
+  };
+  assert.deepEqual(await looks(), expected);
+
+  // Saving the rest of the settings and restarting keep every look.
+  const profile = {name: 'CLI', role: '复核', enabled: true};
+  assert.equal((await backend.fetch(write('/api/studio/members/claude', profile, {}, 'PUT'))).status, 200);
+  const pi = {name: 'Pi', role: '本机助手', instructions: ''};
+  assert.equal((await backend.fetch(write('/api/studio/members/pi-local', pi, {}, 'PUT'))).status, 200);
+  await reopen();
+  await studio.syncBuiltin();
+  await studio.restore();
+  await rpc('office_register_agent', {agent_id: 'claude', name: 'CLI', model: 'Claude'});
+  assert.deepEqual(await looks(), expected);
+
+  // The default look clears the record.
+  assert.equal((await style('pi-local', null)).status, 200);
+  assert.equal((await style(writer, {headwear: 'antenna'})).status, 200);
+  assert.deepEqual(await looks(), {'pi-local': undefined, claude: expected.claude, [writer]: undefined});
+});
+
 test('shared mode forwards briefing reads and operator writes to the configured office', async () => {
   const {proxy, calls} = sharedOffice();
   const res = await proxy.fetch(get('/api/briefings?date=2026-12-02'));

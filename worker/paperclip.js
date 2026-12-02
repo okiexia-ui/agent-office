@@ -56,7 +56,8 @@ function agentView(a, state) {
     lastHeartbeatAt: isoDate(a.lastSeen),
     officeStatus: a.status,
     officeCompleted: a.completed,
-    officeModel: a.model
+    officeModel: a.model,
+    ...(a.appearance && {officeAppearance: a.appearance})
   };
 }
 

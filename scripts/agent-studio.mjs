@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {generateApi, listApiModels, ModelServiceError, validateBaseUrl} from './studio-provider.mjs';
+import {checkedAppearance} from '../public/appearance.js';
 
 export class StudioError extends Error {
   constructor(message, status = 400) {
@@ -104,6 +105,8 @@ export async function openAgentStudio({
   localRole = () => '本机 Pi 助手',
   updateMember,
   moveMember,
+  // Sets any member's look on its office record; studio members also keep it in their profile.
+  styleMember,
   stopProjects,
   testConnection = defaultTest,
   listModels = listApiModels
@@ -184,7 +187,7 @@ export async function openAgentStudio({
 
   const runners = new Map();
   function visibleAgent(agent) {
-    const {id, name, role, instructions, connectionId, enabled} = agent;
+    const {id, name, role, instructions, connectionId, enabled, appearance} = agent;
     const {status = enabled ? 'starting' : 'disabled', error} = runners.get(id) ?? {};
     return {
       id,
@@ -194,6 +197,7 @@ export async function openAgentStudio({
       connectionId,
       enabled,
       status,
+      ...(appearance ? {appearance} : {}),
       ...(error ? {error} : {}),
       ...(usage[id] ? {usage: usage[id]} : {})
     };
@@ -212,13 +216,31 @@ export async function openAgentStudio({
       local: localStatus()
     };
   }
-  async function updateRoster(id, fields) {
+  async function updateRoster(id, fields, update = updateMember) {
     try {
-      return await updateMember?.(id, fields);
+      return await update?.(id, fields);
     } catch (error) {
       if (Number.isInteger(error.status)) throw new StudioError(error.message, error.status);
       throw error;
     }
+  }
+  // A studio member's look lives in its profile; the office record shows it once the member has a desk.
+  async function showLook(agent) {
+    try {
+      await updateRoster(agent.id, agent.appearance ?? null, styleMember);
+    } catch (error) {
+      if (error.status !== 404) throw error;
+    }
+  }
+  async function setLook(id, appearance) {
+    if (!styleMember) throw new StudioError('当前办公室无法更换外观。', 503);
+    const managed = data.agents.find(a => a.id === id);
+    if (!managed) return updateRoster(id, appearance, styleMember);
+    const {appearance: previous, ...rest} = managed;
+    const agent = appearance ? {...rest, appearance} : rest;
+    await save('agents', agent);
+    await showLook(agent);
+    return {id, ...(appearance && {appearance})};
   }
   function publishBuiltin({name, role} = builtin(), starting = false) {
     return updateRoster('pi-local', {name, role, ...(starting && {starting})});
@@ -265,6 +287,7 @@ export async function openAgentStudio({
       try {
         await markOffline?.(agent.id, agent);
         runners.set(agent.id, {status: 'disabled'});
+        await showLook(agent).catch(() => {});
       } catch {
         runners.set(agent.id, {status: 'error', error: '运行已停止，尚未同步办公室状态。请重试停用。'});
       }
@@ -288,7 +311,10 @@ export async function openAgentStudio({
       if (run.status === 'starting') run.status = 'running';
     } catch {
       stopped();
+      return;
     }
+    // A desk created or restored on start shows the look saved in the profile.
+    await showLook(agent).catch(() => {});
   }
 
   async function mutation(request, group, id, action) {
@@ -328,7 +354,8 @@ export async function openAgentStudio({
         role: textField(fields.role, '职责', 80),
         instructions: textField(fields.instructions, '工作指令', 6000, true),
         enabled: previous?.enabled ?? true,
-        connectionId
+        connectionId,
+        ...(previous?.appearance && {appearance: previous.appearance})
       };
       await save(group, agent);
       await reconcile(agent);
@@ -394,6 +421,24 @@ export async function openAgentStudio({
               if (Number.isInteger(error.status)) throw new StudioError(error.message, error.status);
               throw error;
             }
+          });
+        }
+        // Any member's 3D look, saved like the desk: Pi and external members on their office record.
+        const look = /^\/api\/studio\/members\/([\w-]{1,64})\/appearance$/.exec(url.pathname);
+        if (look) {
+          if (request.method !== 'PUT') throw new StudioError('请使用 PUT 保存外观。', 405);
+          const fields = await readForm(request);
+          if (!Object.hasOwn(fields, 'appearance')) throw new StudioError('请提交外观设置。');
+          if (Object.keys(fields).length > 1) throw new StudioError('外观设置包含未知项目。');
+          let appearance;
+          try {
+            appearance = checkedAppearance(fields.appearance);
+          } catch (error) {
+            throw new StudioError(error.message);
+          }
+          return await enqueue(async () => {
+            if (closed) throw new StudioError('办公室正在关闭。', 503);
+            return json({member: await setLook(look[1], appearance)});
           });
         }
         const member = /^\/api\/studio\/members\/([\w-]{1,64})$/.exec(url.pathname);

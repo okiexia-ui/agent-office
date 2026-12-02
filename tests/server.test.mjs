@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {createWorker, callTool, seedState, TOOLS} from '../worker/index.js';
+import {createWorker, callTool, seedState, setOfficeMemberAppearance, TOOLS} from '../worker/index.js';
 import {MemoryBucket} from './memory-bucket.mjs';
 const env = () => ({BUCKET: new MemoryBucket()});
 const origin = 'https://office.example';
@@ -315,4 +315,59 @@ test('Unchanged static assets revalidate with 304 instead of being sent again', 
   const stale = await ask('"v0"');
   assert.equal(stale.status, 200);
   assert.equal(await stale.text(), 'office');
+});
+
+test('A member look is validated, stored without defaults, kept by board saves and sent with the office', async () => {
+  const e = {...env(), PI_OFFICE: true},
+    w = createWorker();
+  await register(e, 'alpha');
+  await register(e, 'beta');
+  const look = {face: 'sand', headwear: 'headphones', eyewear: 'none'};
+  assert.deepEqual(await setOfficeMemberAppearance(e, 'alpha', look), {
+    id: 'alpha',
+    appearance: {headwear: 'headphones', face: 'sand'}
+  });
+  const revision = (await callTool('office_get_state', {}, e)).revision;
+  // The same look in another key order is not written again.
+  await setOfficeMemberAppearance(e, 'alpha', {headwear: 'headphones', face: 'sand'});
+  assert.equal((await callTool('office_get_state', {}, e)).revision, revision);
+  for (const [value, message] of [
+    [{hat: 'cap'}, '外观设置包含未知项目。'],
+    [{neckwear: 'cape'}, '请为「颈饰」选择列表中的选项。'],
+    [{face: 3}, '请为「脸色」选择列表中的选项。'],
+    ['crown', '外观设置格式不正确。']
+  ])
+    await assert.rejects(setOfficeMemberAppearance(e, 'alpha', value), {status: 400, message});
+  await assert.rejects(setOfficeMemberAppearance(e, 'nobody', look), {status: 404});
+  await assert.rejects(setOfficeMemberAppearance(env(), 'alpha', look), {status: 403});
+
+  const sync = await (await w.fetch(req('/api/sync'), e)).json();
+  assert.deepEqual(sync.state.agents.find(a => a.id === 'alpha').appearance, {headwear: 'headphones', face: 'sand'});
+  assert.equal(sync.state.agents.find(a => a.id === 'beta').appearance, undefined);
+  // A task board save sends the members back without looks; the stored look stays.
+  const board = {
+    ...sync.state,
+    agents: sync.state.agents.map(({appearance, ...a}) => ({...a, appearance: {face: 'cocoa'}}))
+  };
+  const saved = await w.fetch(
+    new Request(origin + '/api/state', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(board)
+    }),
+    e
+  );
+  assert.equal(saved.status, 200);
+  const after = await callTool('office_get_state', {}, e);
+  assert.deepEqual(after.agents.find(a => a.id === 'alpha').appearance, {headwear: 'headphones', face: 'sand'});
+  assert.equal(after.agents.find(a => a.id === 'beta').appearance, undefined);
+  const listed = await (await w.fetch(req('/api/agents/alpha'), e)).json();
+  assert.deepEqual(listed.officeAppearance, {headwear: 'headphones', face: 'sand'});
+
+  // The default look, or null, clears it.
+  assert.deepEqual(await setOfficeMemberAppearance(e, 'alpha', {headwear: 'antenna', face: 'cream'}), {id: 'alpha'});
+  assert.equal((await callTool('office_get_state', {}, e)).agents[0].appearance, undefined);
+  await setOfficeMemberAppearance(e, 'alpha', {eyewear: 'round'});
+  await setOfficeMemberAppearance(e, 'alpha', null);
+  assert.equal((await callTool('office_get_state', {}, e)).agents[0].appearance, undefined);
 });

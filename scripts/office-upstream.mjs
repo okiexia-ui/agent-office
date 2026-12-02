@@ -1,6 +1,12 @@
 // Local servers serve their own UI. In shared mode the Sites credential belongs to
 // the Node process, and only office data requests can use it.
-import {normalizeState, setManagedAgentEnabled, setOfficeMemberProfile, setOfficeMemberSeat} from '../worker/index.js';
+import {
+  normalizeState,
+  setManagedAgentEnabled,
+  setOfficeMemberAppearance,
+  setOfficeMemberProfile,
+  setOfficeMemberSeat
+} from '../worker/index.js';
 import {paperclipRead, paperclipResource} from '../worker/paperclip.js';
 import {localBucket} from './local-bucket.mjs';
 
@@ -189,6 +195,7 @@ export async function localBackend(
     setAgentEnabled: (id, enabled, profile) => setManagedAgentEnabled(bindings, id, enabled, profile),
     setMemberProfile: (id, profile) => setOfficeMemberProfile(bindings, id, profile),
     setMemberSeat: (id, seatId) => setOfficeMemberSeat(bindings, id, seatId),
+    setMemberAppearance: (id, appearance) => setOfficeMemberAppearance(bindings, id, appearance),
     async fetch(request) {
       const url = new URL(request.url);
       const path = url.pathname;

@@ -340,3 +340,85 @@ test('the built-in Pi reports what its local model is doing', async t => {
   assert.deepEqual(builtin.local, {state: 'failed', error: 'llama-server 已退出（1）。'});
   assert.equal(builtin.status, 'offline');
 });
+
+test('a studio member keeps its look in the profile, shows it at its desk and rejects unknown choices', async t => {
+  const looks = [];
+  let desks = new Set();
+  // Like the office: a member without a desk cannot show a look yet.
+  const styleMember = async (id, appearance) => {
+    if (!desks.has(id)) throw Object.assign(new Error('找不到这位成员，请让它先连接办公室。'), {status: 404});
+    looks.push([id, appearance]);
+    return {id, ...(appearance && {appearance})};
+  };
+  const startAgent = async a => {
+    desks.add(a.id);
+    return async () => {};
+  };
+  const {studio, dir} = await fixture(t, {startAgent, styleMember});
+  const {agent: made} = await (await send(studio, 'POST', '/agents', agent)).json();
+  const route = '/members/' + made.id + '/appearance';
+  for (const [body, message] of [
+    [{appearance: {hat: 'cap'}}, '外观设置包含未知项目。'],
+    [{appearance: {headwear: 'helmet'}}, '请为「头饰」选择列表中的选项。'],
+    [{appearance: ['cap']}, '外观设置格式不正确。'],
+    [{appearance: {headwear: 'cap'}, color: '#123456'}, '外观设置包含未知项目。'],
+    [{}, '请提交外观设置。']
+  ]) {
+    const res = await send(studio, 'PUT', route, body);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error, message);
+  }
+  assert.equal((await send(studio, 'POST', route, {appearance: null})).status, 405);
+  assert.equal(looks.length, 1, 'only the start showed the (default) look');
+
+  const look = {headwear: 'cap', eyewear: 'round', neckwear: 'none', face: 'cocoa'};
+  const expected = {headwear: 'cap', eyewear: 'round', face: 'cocoa'};
+  const saved = await send(studio, 'PUT', route, {appearance: look});
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await saved.json()).member, {id: made.id, appearance: expected});
+  assert.deepEqual(looks.at(-1), [made.id, expected]);
+  // Saving the rest of the profile keeps the look, and the runner restart shows it again.
+  assert.equal((await send(studio, 'PUT', '/agents/' + made.id, {...agent, role: '校对'})).status, 200);
+  assert.deepEqual(looks.at(-1), [made.id, expected]);
+  const stored = JSON.parse(await readFile(path.join(dir, 'profiles.json'), 'utf8')).agents[0];
+  assert.deepEqual(stored.appearance, expected);
+  assert.equal(stored.role, '校对');
+
+  // After a restart the profile restores the look, also on a desk the office no longer had.
+  await studio.close();
+  desks = new Set();
+  looks.length = 0;
+  const reopened = await openAgentStudio({dir, startAgent, styleMember, localAvailable: () => true});
+  t.after(() => reopened.close());
+  await reopened.restore();
+  assert.deepEqual((await (await send(reopened, 'GET')).json()).agents[0].appearance, expected);
+  assert.deepEqual(looks, [[made.id, expected]]);
+
+  // A member that has not started yet keeps the look for later; the default look clears it.
+  desks = new Set();
+  assert.equal((await send(reopened, 'PUT', route, {appearance: {face: 'peach'}})).status, 200);
+  assert.deepEqual((await (await send(reopened, 'GET')).json()).agents[0].appearance, {face: 'peach'});
+  desks.add(made.id);
+  assert.equal((await send(reopened, 'PUT', route, {appearance: {headwear: 'antenna', face: 'cream'}})).status, 200);
+  assert.deepEqual(looks.at(-1), [made.id, null]);
+  assert.equal((await (await send(reopened, 'GET')).json()).agents[0].appearance, undefined);
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'profiles.json'), 'utf8')).agents[0].appearance, undefined);
+});
+
+test('other members save their look on the office record, and an office without it says so', async t => {
+  const calls = [];
+  const {studio} = await fixture(t, {
+    styleMember: async (id, appearance) => {
+      if (id === 'nobody') throw Object.assign(new Error('找不到这位成员，请让它先连接办公室。'), {status: 404});
+      calls.push([id, appearance]);
+      return {id, ...(appearance && {appearance})};
+    }
+  });
+  const res = await send(studio, 'PUT', '/members/pi-local/appearance', {appearance: {headwear: 'crown'}});
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls, [['pi-local', {headwear: 'crown'}]]);
+  assert.equal((await send(studio, 'PUT', '/members/nobody/appearance', {appearance: null})).status, 404);
+  const {studio: plain} = await fixture(t);
+  const missing = await send(plain, 'PUT', '/members/pi-local/appearance', {appearance: null});
+  assert.equal(missing.status, 503);
+});

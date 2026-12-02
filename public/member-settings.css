@@ -148,6 +148,43 @@
   height: 34px;
   min-width: 54px;
 }
+/* A member's look: four choices beside a small drawing of the head as the office shows it. */
+.member-settings .member-look {
+  gap: 10px;
+}
+.member-look legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.member-look-body {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.member-look-preview {
+  width: 76px;
+  height: 76px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.member-look-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.member-settings .member-look-choices select {
+  padding: 6px 8px;
+  font-size: 13px;
+}
+#studio-reset-look {
+  justify-self: start;
+}
 .member-settings .member-connection {
   padding: 12px;
   border: 1px solid var(--line);
