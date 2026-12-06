@@ -17,6 +17,28 @@ const number = value => Number(value || 0).toLocaleString('zh-CN');
 const stamp = value =>
   new Date(value).toLocaleString('zh-CN', {month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit'});
 const display = value => (typeof value === 'string' ? value : JSON.stringify(value, null, 2));
+const modes = {project: '项目任务', mcp: '外部 MCP'};
+function shortPath(full = '') {
+  const value = String(full).replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
+  if (value.length <= 56) return value;
+  const parts = value.split(/[\\/]/).filter(Boolean);
+  if (parts.length <= 3) return value;
+  const prefix = value.startsWith('/') ? '/' : '';
+  return prefix + parts[0] + '/…/' + parts.slice(-2).join('/');
+}
+function formatCheck(check) {
+  if (!check || typeof check !== 'object') return display(check);
+  if (check.type === 'file_exists') return '文件存在 · ' + check.path;
+  if (check.type === 'file_contains') return '文件内容 · ' + check.path + ' 包含「' + check.value + '」';
+  if (check.type === 'auto_project_test') return '自动运行项目测试（npm test）';
+  if (check.type === 'project_test') return '项目测试记录通过 · ' + String(check.run_id || '').slice(0, 8);
+  if (check.type === 'contains') return '产出包含 · 「' + check.value + '」';
+  if (check.type === 'json') return '产出为有效 JSON';
+  if (check.type === 'json_equals')
+    return 'JSON 断言 · ' + (check.pointer || '/') + ' = ' + JSON.stringify(check.value);
+  if (check.type === 'link') return '链接可访问 · ' + check.url;
+  return display(check);
+}
 function node(tag, content, className) {
   const item = document.createElement(tag);
   if (content != null) item.textContent = content;
@@ -40,24 +62,34 @@ function badge(status) {
   span.dataset.state = status;
   return span;
 }
+function modeBadge(mode) {
+  if (!modes[mode]) return null;
+  const span = node('span', modes[mode], 'coordinator-mode-badge');
+  span.dataset.mode = mode;
+  return span;
+}
 function asPlan(tasks) {
   return {
-    tasks: tasks.map(({id, title, agent, depends_on, acceptance_criteria, max_attempts, token_budget, checks}) => ({
-      id,
-      title,
-      agent,
-      depends_on,
-      acceptance_criteria,
-      max_attempts,
-      token_budget,
-      checks
-    }))
+    tasks: tasks.map(
+      ({id, title, agent, mode, depends_on, acceptance_criteria, max_attempts, token_budget, checks}) => ({
+        id,
+        title,
+        agent,
+        ...(mode && mode !== 'text' ? {mode} : {}),
+        depends_on,
+        acceptance_criteria,
+        max_attempts,
+        token_budget,
+        checks
+      })
+    )
   };
 }
 function taskDetails(task, memberName) {
   const box = details('task:' + task.id, task.id + ' · ' + task.title);
   box.className = 'coordinator-task';
-  box.firstChild.append(node('small', memberName(task.agent)), badge(task.status));
+  const modeTag = modeBadge(task.mode);
+  box.firstChild.append(...(modeTag ? [modeTag] : []), node('small', memberName(task.agent)), badge(task.status));
   box.append(
     node(
       'p',
@@ -78,8 +110,10 @@ function taskDetails(task, memberName) {
   for (const text of task.acceptance_criteria) criteria.append(node('li', text));
   box.append(criteria);
   if (task.checks?.length) {
-    const checks = details('checks:' + task.id, '程序检查规则');
-    checks.append(node('pre', display(task.checks)));
+    const checks = details('checks:' + task.id, '程序检查规则（' + task.checks.length + '）');
+    const list = node('ul', null, 'coordinator-checks');
+    for (const check of task.checks) list.append(node('li', formatCheck(check)));
+    checks.append(list);
     box.append(checks);
   }
   if (task.execution_model) box.append(node('p', '执行模型 ' + task.execution_model));
@@ -156,6 +190,9 @@ export function createCoordinatorPanel(api) {
     view = get('goal'),
     empty = get('empty');
   const newGoal = get('new');
+  const projectInput = form.elements.project_path;
+  const pickFolder = get('pick-folder');
+  const workspaceHint = get('workspace-hint');
   const submit = form.querySelector('button[type="submit"]');
   // Explains why 生成计划 is unavailable; the goal text stays editable so a draft is never lost.
   const notice = node('p', null, 'coordinator-reason');
@@ -166,6 +203,7 @@ export function createCoordinatorPanel(api) {
   let goals = [],
     members = [],
     readiness = null,
+    workspaceRoot = '',
     selected = '',
     readSequence = 0,
     loading = false,
@@ -174,6 +212,26 @@ export function createCoordinatorPanel(api) {
     createDraft = null,
     rejectDraft = null,
     loaded = false;
+  const desktopPicker = () =>
+    typeof window.webkit?.messageHandlers?.chooseProjectFolder?.postMessage === 'function'
+      ? () => window.webkit.messageHandlers.chooseProjectFolder.postMessage(null)
+      : typeof window.agentOfficeDesktop?.chooseProjectFolder === 'function'
+        ? () => window.agentOfficeDesktop.chooseProjectFolder()
+        : null;
+  if (pickFolder) {
+    pickFolder.hidden = !desktopPicker();
+    pickFolder.onclick = async () => {
+      const choose = desktopPicker();
+      if (!choose || busy || !projectInput) return;
+      try {
+        const chosen = await choose();
+        if (typeof chosen === 'string' && chosen.trim()) {
+          projectInput.value = chosen.trim();
+          projectInput.focus();
+        }
+      } catch {}
+    };
+  }
   function message(id, text) {
     const p = get(id);
     p.textContent = text;
@@ -237,6 +295,24 @@ export function createCoordinatorPanel(api) {
         'coordinator-meta'
       )
     ];
+    if (typeof g.project_path === 'string' && g.project_path.trim()) {
+      const pill = node('p', null, 'coordinator-project-pill');
+      pill.title = g.project_path;
+      pill.append(node('span', '绑定项目'), node('code', shortPath(g.project_path)));
+      out.push(pill);
+      if (g.status === 'awaiting_approval') {
+        const warn = node(
+          'p',
+          '批准后，计划中的项目任务将有权在已授权目录「' +
+            shortPath(g.project_path) +
+            '」内修改文件并运行测试，请先核对任务图与检查规则。',
+          'coordinator-approval-warn'
+        );
+        warn.title = g.project_path;
+        warn.setAttribute('role', 'note');
+        out.push(warn);
+      }
+    }
     if (g.reason) out.push(node('p', g.reason, 'coordinator-reason'));
     if (g.tasks.length) out.push(graph(g.tasks, memberName));
     if (['awaiting_acceptance', 'delivered'].includes(g.status)) {
@@ -286,7 +362,12 @@ export function createCoordinatorPanel(api) {
     const same = selected === selectedGoal.id;
     selected = selectedGoal.id;
     picker.value = selected;
-    const signature = JSON.stringify([selected, selectedGoal.revision, members.map(m => [m.id, m.name])]);
+    const signature = JSON.stringify([
+      selected,
+      selectedGoal.revision,
+      selectedGoal.project_path || '',
+      members.map(m => [m.id, m.name])
+    ]);
     if (signature === rendered) return;
     const opened = new Set(same ? [...view.querySelectorAll('details[open]')].map(d => d.dataset.key) : []);
     view.replaceChildren(...goalContent(selectedGoal));
@@ -294,6 +375,13 @@ export function createCoordinatorPanel(api) {
     rendered = signature;
   }
   const blocked = () => readiness?.ready === false;
+  function showWorkspaceHint() {
+    if (!workspaceHint) return;
+    const text = workspaceRoot ? '已授权工作区根目录：' + shortPath(workspaceRoot) : '';
+    if (workspaceHint.textContent !== text) workspaceHint.textContent = text;
+    workspaceHint.title = workspaceRoot || '';
+    workspaceHint.hidden = !text;
+  }
   function showReadiness() {
     const text = blocked() ? (readiness.message || '') + '可点右上角「创建 Agent」添加成员。' : '';
     if (notice.textContent !== text) notice.textContent = text;
@@ -343,9 +431,11 @@ export function createCoordinatorPanel(api) {
       goals = data.goals.slice().sort((a, b) => b.created_at - a.created_at);
       members = data.members;
       readiness = data.readiness || null;
+      workspaceRoot = typeof data.workspaceRoot === 'string' ? data.workspaceRoot.trim() : '';
       if (!goals.length && !loaded) newGoal.open = true;
       loaded = true;
       render();
+      showWorkspaceHint();
       showReadiness();
       message('sync-error', '');
     } catch (err) {
@@ -368,20 +458,27 @@ export function createCoordinatorPanel(api) {
   form.onsubmit = async e => {
     e.preventDefault();
     const goal = form.elements.goal.value.trim(),
-      token_budget = Number(form.elements.token_budget.value);
+      token_budget = Number(form.elements.token_budget.value),
+      project_path = form.elements.project_path?.value.trim() || '';
     if (busy || blocked() || !goal || !form.reportValidity()) return;
-    const signature = JSON.stringify([goal, token_budget]);
+    const signature = JSON.stringify([goal, token_budget, project_path]);
     if (createDraft?.signature !== signature) createDraft = {signature, request_id: crypto.randomUUID()};
     setBusy(true);
     readSequence++;
     try {
-      const data = await api(endpoint, {goal, token_budget, request_id: createDraft.request_id});
+      const data = await api(endpoint, {
+        goal,
+        token_budget,
+        request_id: createDraft.request_id,
+        ...(project_path ? {project_path} : {})
+      });
       selected = data.goal.id;
       createDraft = null;
       rejectDraft = null;
       view.replaceChildren();
       rendered = '';
       form.elements.goal.value = '';
+      if (form.elements.project_path) form.elements.project_path.value = '';
       newGoal.open = false;
       message('action-error', '');
       apply(data.goal);

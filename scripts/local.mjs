@@ -19,6 +19,7 @@ import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
+import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
 import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
 import {createPiFiles} from './pi-files.mjs';
@@ -643,6 +644,58 @@ try {
       }
     });
   if (studio) {
+    const projectExecutor = createProjectTaskExecutor({
+      validateFolder: rawPath => projects.validateFolder(rawPath),
+      tempDir: path.join(stateDir, 'coordinator', 'tmp'),
+      generateProject: async (prompt, {signal: runSignal, project, instructions, profile, connection, onUsage}) => {
+        try {
+          if (profile?.connectionId !== 'local' && connection) {
+            return await generateApiProject(connection, prompt, {
+              signal: runSignal,
+              project,
+              instructions,
+              onUsage
+            });
+          }
+          if (!model || model.stopped?.aborted) throw new Error('本机模型暂不可用或正在切换，请稍后重试。');
+          const signals = [runSignal, signal, model.stopped].filter(Boolean);
+          return await generatePi(prompt, {
+            signal: AbortSignal.any(signals),
+            project,
+            instructions,
+            env: model.env
+          });
+        } finally {
+          eventBus?.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()});
+        }
+      }
+    });
+    const mcpExecutor = createMcpTaskExecutor({
+      officeCall: (name, args) => {
+        if (!call) throw new Error('办公室 MCP 通道尚未就绪。');
+        return call(name, args);
+      },
+      subscribeWake: eventBus
+        ? cb =>
+            eventBus.subscribe(event => {
+              if (event.type === 'office.changed') cb();
+            })
+        : undefined
+    });
+    const externalMembers = async () => {
+      if (!call) return [];
+      const state = await call('office_get_state', {}).catch(() => null);
+      if (!Array.isArray(state?.agents)) return [];
+      const nowMs = state.serverTime ?? Date.now();
+      const ttlMs = (state.presenceTtlSeconds ?? 300) * 1000;
+      return state.agents
+        .filter(a => {
+          if (!a?.id || a.managedDisabled) return false;
+          if (a.id === 'pi-local' || studio.projectAgent(a.id)) return false;
+          return a.lastSeen != null && nowMs - a.lastSeen <= ttlMs;
+        })
+        .map(a => ({id: a.id, name: a.name, role: a.role || ''}));
+    };
     const callbacks = createCoordinatorRuntime({
       profiles: () => studio.coordinatorProfiles(),
       localModel: () => (localAvailable() ? model : null),
@@ -651,9 +704,18 @@ try {
         eventBus?.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()});
       },
       projectTest: (sessionId, runId) => projects.testEvidence(sessionId, runId),
+      runProjectTest: (projectPath, testSignal) => projects.runProjectTest(projectPath, testSignal),
+      externalMembers,
+      executeProject: projectExecutor.execute,
+      executeMcp: mcpExecutor.execute,
       signal
     });
-    const rawEngine = await openCoordinator({dir: path.join(stateDir, 'coordinator'), ...callbacks, signal});
+    const rawEngine = await openCoordinator({
+      dir: path.join(stateDir, 'coordinator'),
+      ...callbacks,
+      validateProjectPath: rawPath => projects.validateFolder(rawPath),
+      signal
+    });
     const engine = eventBus
       ? {
           ...rawEngine,
@@ -667,7 +729,12 @@ try {
           }
         }
       : rawEngine;
-    coordinator = coordinatorService({engine, members: callbacks.members});
+    coordinator = coordinatorService({
+      engine,
+      members: callbacks.members,
+      workspaceRoot,
+      onChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/goals', at: Date.now()})
+    });
   }
   office = await startOfficeServer({
     coordinator,

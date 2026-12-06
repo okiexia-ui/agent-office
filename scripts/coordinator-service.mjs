@@ -24,11 +24,19 @@ function delivery(goal) {
   });
 }
 
-export function coordinatorService({engine, members, onError = console.error}) {
+export function coordinatorService({engine, members, workspaceRoot = null, onChange = null, onError = console.error}) {
   let timer,
     current,
     again = false,
     stopped = false;
+  function notify() {
+    if (!onChange) return;
+    try {
+      onChange();
+    } catch (error) {
+      if (!stopped) onError(error);
+    }
+  }
   function wake() {
     if (!timer || stopped) return;
     if (current) {
@@ -39,6 +47,7 @@ export function coordinatorService({engine, members, onError = console.error}) {
       do {
         again = false;
         await engine.tick();
+        if (!stopped) notify();
       } while (again && !stopped);
     })()
       .catch(error => {
@@ -74,9 +83,19 @@ export function coordinatorService({engine, members, onError = console.error}) {
       try {
         if (url.pathname === '/api/coordinator/activity' && request.method === 'GET') {
           const activities = [];
+          const links = [];
+          const seenLinks = new Set();
+          function addLink(link) {
+            if (!link.from || !link.to || link.from === link.to) return;
+            const key = `${link.from}->${link.to}:${link.kind}:${link.taskId}`;
+            if (seenLinks.has(key)) return;
+            seenLinks.add(key);
+            links.push(link);
+          }
           for (const g of await engine.list()) {
             if (g.status !== 'running') continue;
-            for (const t of g.tasks) {
+            const tasksById = new Map((g.tasks || []).map(t => [t.id, t]));
+            for (const t of g.tasks || []) {
               if (!['running', 'reviewing'].includes(t.status)) continue;
               const agentId = t.status === 'running' ? t.agent : t.reviewer;
               if (agentId)
@@ -87,9 +106,44 @@ export function coordinatorService({engine, members, onError = console.error}) {
                   step: t.attempts,
                   detail: t.status === 'running' ? '执行目标任务' : '独立验收'
                 });
+              if (t.status === 'running') {
+                for (const depId of t.depends_on || []) {
+                  const upstream = tasksById.get(depId);
+                  if (upstream?.status === 'succeeded' && upstream.agent && upstream.agent !== t.agent)
+                    addLink({
+                      from: upstream.agent,
+                      to: t.agent,
+                      kind: 'handoff',
+                      label: t.title,
+                      goalId: g.id,
+                      taskId: t.id
+                    });
+                }
+                if (t.attempts > 1 && Array.isArray(t.records) && t.records.length >= 2) {
+                  const prevReviewer = t.records.at(-2)?.reviewer;
+                  if (prevReviewer && prevReviewer !== t.agent)
+                    addLink({
+                      from: prevReviewer,
+                      to: t.agent,
+                      kind: 'rework',
+                      label: '退回修改 · ' + t.title,
+                      goalId: g.id,
+                      taskId: t.id
+                    });
+                }
+              } else if (t.status === 'reviewing' && t.reviewer && t.agent && t.reviewer !== t.agent) {
+                addLink({
+                  from: t.agent,
+                  to: t.reviewer,
+                  kind: 'review',
+                  label: '独立验收 · ' + t.title,
+                  goalId: g.id,
+                  taskId: t.id
+                });
+              }
             }
           }
-          return json({activities});
+          return json({activities, links});
         }
         const route = /^\/api\/coordinator\/goals(?:\/([a-zA-Z0-9_-]{1,80})(\/delivery)?)?$/.exec(url.pathname);
         if (!route) return json({error: '目标地址不存在。'}, 404);
@@ -98,10 +152,24 @@ export function coordinatorService({engine, members, onError = console.error}) {
           const goals = await engine.list();
           if (!id) {
             const roster = await members();
+            const root = typeof workspaceRoot === 'function' ? await workspaceRoot() : workspaceRoot;
             return json({
               goals,
-              members: roster.map(m => ({id: m.id, name: m.name, modelKey: m.modelKey, role: m.role})),
-              readiness: coordinatorReadiness(roster)
+              members: roster.map(m => ({
+                id: m.id,
+                name: m.name,
+                modelKey: m.modelKey,
+                role: m.role,
+                kind: m.kind || 'api',
+                capabilities: Array.isArray(m.capabilities)
+                  ? m.capabilities
+                  : m.kind === 'external'
+                    ? ['mcp']
+                    : ['text'],
+                reviewable: m.reviewable !== false
+              })),
+              readiness: coordinatorReadiness(roster),
+              workspaceRoot: root || null
             });
           }
           const goal = goals.find(g => g.id === id);
@@ -116,6 +184,7 @@ export function coordinatorService({engine, members, onError = console.error}) {
         )
           return json({error: '请提交当前计划版本。'}, 400);
         const goal = id ? await engine.act(id, fields) : await engine.create(fields);
+        notify();
         wake();
         return json({goal}, id ? 200 : 201);
       } catch (err) {

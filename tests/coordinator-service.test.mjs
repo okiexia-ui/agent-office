@@ -120,3 +120,169 @@ test('without two distinct models the goal list reports why and creation answers
   assert.equal((await create()).status, 201);
   assert.equal((await engine.list()).length, 1);
 });
+
+test('coordinator service exposes workspaceRoot, member capabilities, activity links and triggers onChange', async t => {
+  let rootValue = '/tmp/authorized-ws';
+  const goals = [
+    {
+      id: 'g-running',
+      goal: '端到端项目交付',
+      status: 'running',
+      plan_version: 1,
+      project_path: '/tmp/authorized-ws/demo',
+      tasks: [
+        {id: 't1', agent: 'planner', status: 'succeeded', title: '拆解需求', depends_on: [], attempts: 1},
+        {id: 't2', agent: 'planner', status: 'succeeded', title: '补充清单', depends_on: [], attempts: 1},
+        {id: 't3', agent: 'writer', status: 'succeeded', title: '自依赖', depends_on: [], attempts: 1},
+        {
+          id: 't4',
+          agent: 'writer',
+          status: 'running',
+          title: '实现核心模块',
+          depends_on: ['t1', 't2', 't3'],
+          attempts: 2,
+          records: [
+            {attempt: 1, agent: 'writer', reviewer: 'reviewer', passed: false, reason: '补充边界测试'},
+            {attempt: 2, agent: 'writer'}
+          ]
+        },
+        {
+          id: 't5',
+          agent: 'ext-claude',
+          status: 'reviewing',
+          reviewer: 'reviewer',
+          title: '生成架构说明',
+          depends_on: ['t1'],
+          attempts: 1
+        }
+      ]
+    },
+    {
+      id: 'g-idle',
+      goal: '已交付',
+      status: 'delivered',
+      plan_version: 1,
+      tasks: [{id: 'done', agent: 'planner', status: 'running', title: '忽略', depends_on: [], attempts: 1}]
+    }
+  ];
+  let changes = 0,
+    ticks = 0;
+  const tickDone = Promise.withResolvers();
+  const engine = {
+    list: async () => goals,
+    create: async fields => ({id: 'g-new', ...fields}),
+    act: async (goalId, fields) => ({id: goalId, ...fields}),
+    tick: async () => {
+      ticks++;
+      if (ticks === 1) tickDone.resolve();
+    }
+  };
+  const service = coordinatorService({
+    engine,
+    workspaceRoot: () => rootValue,
+    onChange: () => changes++,
+    members: async () => [
+      {
+        id: 'writer',
+        name: 'Pi',
+        modelKey: 'office-9b',
+        role: '实现',
+        kind: 'pi',
+        capabilities: ['text', 'project'],
+        reviewable: true,
+        connection: {apiKey: 'secret'}
+      },
+      {
+        id: 'ext-claude',
+        name: 'Claude',
+        modelKey: 'external:ext-claude',
+        role: '外部代理',
+        kind: 'external',
+        capabilities: ['mcp'],
+        reviewable: false
+      }
+    ]
+  });
+  t.after(() => service.close());
+  const fetch = (p, init) => service.fetch(new Request('http://localhost/api/coordinator/' + p, init));
+
+  // GET /api/coordinator/goals includes workspaceRoot and member capabilities without leaking connection.
+  const listRes = await (await fetch('goals')).json();
+  assert.equal(listRes.workspaceRoot, '/tmp/authorized-ws');
+  assert.equal(listRes.members[0].connection, undefined);
+  assert.deepEqual(listRes.members[0], {
+    id: 'writer',
+    name: 'Pi',
+    modelKey: 'office-9b',
+    role: '实现',
+    kind: 'pi',
+    capabilities: ['text', 'project'],
+    reviewable: true
+  });
+  assert.deepEqual(listRes.members[1], {
+    id: 'ext-claude',
+    name: 'Claude',
+    modelKey: 'external:ext-claude',
+    role: '外部代理',
+    kind: 'external',
+    capabilities: ['mcp'],
+    reviewable: false
+  });
+
+  // GET /api/coordinator/activity returns handoff (deduped, no self-link), rework, and review links.
+  const actRes = await (await fetch('activity')).json();
+  assert.equal(actRes.activities.length, 2);
+  assert.deepEqual(actRes.links, [
+    {
+      from: 'planner',
+      to: 'writer',
+      kind: 'handoff',
+      label: '实现核心模块',
+      goalId: 'g-running',
+      taskId: 't4'
+    },
+    {
+      from: 'reviewer',
+      to: 'writer',
+      kind: 'rework',
+      label: '退回修改 · 实现核心模块',
+      goalId: 'g-running',
+      taskId: 't4'
+    },
+    {
+      from: 'ext-claude',
+      to: 'reviewer',
+      kind: 'review',
+      label: '独立验收 · 生成架构说明',
+      goalId: 'g-running',
+      taskId: 't5'
+    }
+  ]);
+
+  // onChange fires after create, act, and tick().
+  const created = await fetch('goals', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({goal: '新目标', token_budget: 5000, project_path: '/tmp/authorized-ws/demo'})
+  });
+  assert.equal(created.status, 201);
+  assert.equal(changes, 1);
+
+  const acted = await fetch('goals/g-running', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action: 'approve', plan_version: 1})
+  });
+  assert.equal(acted.status, 200);
+  assert.equal(changes, 2);
+
+  service.start();
+  await tickDone.promise;
+  // Wait a microtask tick for post-tick notify() to execute.
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(changes >= 3);
+
+  rootValue = '';
+  const emptyRoot = await (await fetch('goals')).json();
+  assert.equal(emptyRoot.workspaceRoot, null);
+});

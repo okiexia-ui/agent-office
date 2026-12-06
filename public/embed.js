@@ -16,6 +16,7 @@ const post = message => {
 };
 let scene = null,
   state = null,
+  links = [],
   focus = null,
   view = 'overview',
   momentTimer;
@@ -79,6 +80,10 @@ window.addEventListener('message', event => {
     state = data.state;
     scene?.updateAgents(state.agents);
   }
+  if (data.type === 'office-links' && Array.isArray(data.links)) {
+    links = data.links;
+    scene?.updateLinks(links);
+  }
   if (data.type === 'office-theme' && typeof data.night === 'boolean') {
     document.body.classList.toggle('night', data.night);
     scene?.setNight(data.night);
@@ -118,6 +123,7 @@ try {
   );
   scene.setNight(document.body.classList.contains('night'));
   if (state) scene.updateAgents(state.agents);
+  if (links.length) scene.updateLinks(links);
   scene.select(focus);
   fitControls();
   new ResizeObserver(fitControls).observe($('.scene-viewport'));

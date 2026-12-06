@@ -32,6 +32,7 @@
     "scripts/agent-studio.mjs",
     "scripts/dev.mjs",
     "scripts/coordinator-*.mjs",
+    "scripts/coordinator-executors.mjs",
     "scripts/local.mjs",
     "scripts/local-events.mjs",
     "scripts/local-bucket.mjs",

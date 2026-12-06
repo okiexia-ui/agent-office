@@ -59,6 +59,23 @@ async function readCommand(request) {
   }
 }
 
+function summarizeFailure(run) {
+  const lines = run.output
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+  const snippet = lines.slice(-8).join(' | ');
+  const prefix =
+    run.status === 'stopped'
+      ? 'npm test 已停止'
+      : run.exitCode === null
+        ? 'npm test 执行失败'
+        : `npm test 失败（退出码 ${run.exitCode}）`;
+  const raw = snippet ? `${prefix}：${snippet}` : `${prefix}。`;
+  if (raw.length <= 600) return raw;
+  return raw.slice(0, 599).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
 // This runner only accepts the user's explicit test action. Pi has no tool for invoking it.
 export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} = {}) {
   const store = evidenceDir ? projectEvidenceStore(evidenceDir) : null;
@@ -160,6 +177,55 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
   }
   return {
     isRunning,
+    async runDirect(projectPath, abortSignal) {
+      if (closed) return {passed: false, exitCode: null, status: 'stopped', output: '', reason: '工作台正在关闭。'};
+      if (abortSignal?.aborted)
+        return {passed: false, exitCode: null, status: 'stopped', output: '', reason: 'npm test 已取消。'};
+      const script = await testScript(projectPath);
+      if (!script)
+        return {
+          passed: false,
+          exitCode: null,
+          status: 'failed',
+          output: '',
+          reason: '项目的 package.json 中没有可运行的 test 脚本。'
+        };
+      if (closed) return {passed: false, exitCode: null, status: 'stopped', output: '', reason: '工作台正在关闭。'};
+      if (abortSignal?.aborted)
+        return {passed: false, exitCode: null, status: 'stopped', output: '', reason: 'npm test 已取消。'};
+      if (isRunning(projectPath))
+        return {passed: false, exitCode: null, status: 'failed', output: '', reason: '该项目已有测试正在运行。'};
+      const run = {
+        id: randomUUID(),
+        status: 'running',
+        exitCode: null,
+        output: '',
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+      const directId = 'direct-' + run.id;
+      start(projectPath, directId, run, null);
+      const record = records.get(directId);
+      const onAbort = () => record?.stop('stopped');
+      if (abortSignal) {
+        if (abortSignal.aborted) onAbort();
+        else abortSignal.addEventListener('abort', onAbort, {once: true});
+      }
+      try {
+        await record.done;
+      } finally {
+        abortSignal?.removeEventListener('abort', onAbort);
+        records.delete(directId);
+      }
+      const passed = run.status === 'passed' && run.exitCode === 0;
+      return {
+        passed,
+        exitCode: run.exitCode,
+        status: run.status,
+        output: run.output,
+        reason: passed ? 'npm test 通过（退出码 0）。' : summarizeFailure(run)
+      };
+    },
     async evidence(session, runId) {
       const label = 'npm test（会话 ' + session.id + '，运行 ' + runId + '）';
       const reject = reason => ({passed: false, reason: label + '：' + reason});

@@ -282,3 +282,141 @@ test('readiness sees only enabled, connected members and counts each underlying 
   const ready = coordinatorReadiness(await fixture([]).runtime.members());
   assert.deepEqual([ready.ready, ready.models, ready.members], [true, 2, 3]);
 });
+
+test('runtime exposes member kind/capabilities/reviewable and dispatches text, project, mcp, and auto_project_test', async () => {
+  const projectCalls = [];
+  const mcpCalls = [];
+  const testRuns = [];
+  const requests = [];
+  const ledger = [];
+  const now = Date.now();
+  const runtime = createCoordinatorRuntime({
+    localModel: () => ({coordinatorConnection: local}),
+    profiles: async () => roster,
+    externalMembers: async () => [
+      {id: 'hermes', name: 'Hermes', role: '研究员', lastSeen: now},
+      {id: 'writer', name: 'Duplicate Studio', lastSeen: now},
+      {id: 'disabled-ext', name: 'Disabled', managedDisabled: true, lastSeen: now},
+      {id: 'offline-ext', name: 'Offline', lastSeen: now - 600000}
+    ],
+    recordUsage: (id, usage) => ledger.push({id, ...usage}),
+    executeProject: async args => {
+      projectCalls.push(args);
+      return {value: 'project diff artifact', usage: 42, modelKey: args.key};
+    },
+    executeMcp: async args => {
+      mcpCalls.push(args);
+      return {value: 'mcp result artifact', usage: 1, modelKey: args.member.modelKey};
+    },
+    runProjectTest: async projectPath => {
+      testRuns.push(projectPath);
+      return {passed: true, exitCode: 0, status: 'passed', output: 'ok', reason: 'npm test 通过（退出码 0）。'};
+    },
+    send: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      requests.push(body);
+      const reply = requests.length === 1 ? '{"tasks":[]}' : 'plain text deliverable';
+      return Response.json({
+        model: body.model,
+        usage: {prompt_tokens: 80, completion_tokens: 20, total_tokens: 100},
+        choices: [{message: {content: reply}}]
+      });
+    }
+  });
+
+  const members = await runtime.members();
+  assert.deepEqual(
+    members.map(m => ({id: m.id, kind: m.kind, capabilities: m.capabilities, reviewable: m.reviewable})),
+    [
+      {id: 'pi', kind: 'pi', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'writer', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'another-writer', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'hermes', kind: 'external', capabilities: ['mcp'], reviewable: false}
+    ]
+  );
+  assert.equal(members[3].modelKey, 'external:hermes');
+  assert.equal(members[3].local, false);
+
+  // Plan includes project_path and external member in payload, and system prompt describes project/mcp modes
+  await runtime.plan({
+    goal: 'deliver feature',
+    budget: 12000,
+    members,
+    project_path: '/tmp/workspace/app',
+    limit: 5000
+  });
+  const planSystem = requests[0].messages[0].content;
+  const planPayload = JSON.parse(requests[0].messages[1].content);
+  assert.match(planSystem, /"mode":"project"/);
+  assert.match(planSystem, /"mode":"mcp"/);
+  assert.match(planSystem, /auto_project_test/);
+  assert.equal(planPayload.project_path, '/tmp/workspace/app');
+  assert.ok(planPayload.members.some(m => m.id === 'hermes' && m.kind === 'external'));
+
+  // Text mode uses standard /chat/completions path
+  const textRes = await runtime.execute({
+    goal: 'g',
+    task: {title: 'draft', mode: 'text', acceptance_criteria: ['write']},
+    member: members[1],
+    limit: 3000
+  });
+  assert.equal(textRes.value, 'plain text deliverable');
+  assert.equal(requests.length, 2);
+
+  // Project mode resolves live connection/profile entry and delegates to executeProject
+  const projRes = await runtime.execute({
+    goal: 'g',
+    task: {id: 'p1', title: 'edit code', mode: 'project', acceptance_criteria: ['fix bug']},
+    member: members[1],
+    project_path: '/tmp/workspace/app',
+    project_identity: '1:2',
+    limit: 3000
+  });
+  assert.equal(projRes.value, 'project diff artifact');
+  assert.equal(projectCalls.length, 1);
+  assert.equal(projectCalls[0].connection.baseUrl, cloud.baseUrl);
+  assert.equal(projectCalls[0].profile.id, 'writer');
+  assert.equal(typeof projectCalls[0].recordUsage, 'function');
+
+  // Stale modelKey rejected before calling executeProject
+  await assert.rejects(
+    runtime.execute({
+      goal: 'g',
+      task: {id: 'p2', title: 'stale', mode: 'project', acceptance_criteria: ['fix']},
+      member: {...members[1], modelKey: 'outdated-model'},
+      limit: 3000
+    }),
+    err => err.usage === 0 && /变更或不可用/.test(err.message)
+  );
+
+  // MCP mode delegates to executeMcp for live external member and rejects offline external member
+  const mcpRes = await runtime.execute({
+    goal: 'g',
+    task: {id: 'm1', title: 'external research', mode: 'mcp', acceptance_criteria: ['summarize']},
+    member: members[3],
+    limit: 3000
+  });
+  assert.equal(mcpRes.value, 'mcp result artifact');
+  assert.equal(mcpRes.modelKey, 'external:hermes');
+  assert.equal(mcpCalls.length, 1);
+  assert.equal(mcpCalls[0].member.id, 'hermes');
+
+  await assert.rejects(
+    runtime.execute({
+      goal: 'g',
+      task: {id: 'm2', title: 'missing ext', mode: 'mcp', acceptance_criteria: ['summarize']},
+      member: {id: 'offline-ext', modelKey: 'external:offline-ext', kind: 'external'},
+      limit: 3000
+    }),
+    err => err.usage === 0 && /离线或不可用/.test(err.message)
+  );
+
+  // runtime.check forwards projectPath and runProjectTest for auto_project_test
+  const checked = await runtime.check({
+    task: {checks: [{type: 'auto_project_test'}]},
+    artifact: 'diff summary',
+    projectPath: '/tmp/workspace/app'
+  });
+  assert.equal(checked.passed, true);
+  assert.deepEqual(testRuns, ['/tmp/workspace/app']);
+});

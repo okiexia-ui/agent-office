@@ -5,6 +5,7 @@ import {DESKS, assignSeats, seatOf} from './layout.js';
 import {CAMERA_LIMITS, CAMERA_PRESETS, cameraFrame, boundedZoom, orbitPosition} from './camera.js';
 import {placeLabels} from './labels.js';
 import {appearanceOf, FACE_COLORS} from './appearance.js';
+import {createSceneLinks} from './scene-links.js';
 
 // People, the cat and the vacuum move along these floor lanes so nobody walks through a desk.
 const FLOOR_Y = 0.17,
@@ -240,6 +241,7 @@ export class OfficeScene {
     this.swayTime = {value: 0};
     this.meshes = [];
     this.buildOffice();
+    this.links = createSceneLinks(THREE, this.scene);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     // Stop drawing while the office is scrolled out of view (also inside an iframe).
@@ -1638,6 +1640,9 @@ export class OfficeScene {
     });
     this.refreshLights();
   }
+  updateLinks(links) {
+    this.links.setLinks(links);
+  }
   moveTo(obj, spot, instant) {
     if (obj.spot?.key === spot.key) return;
     if (instant || !obj.spot || this.reducedMotion) {
@@ -1743,6 +1748,7 @@ export class OfficeScene {
     this.sun.color.set(night ? '#e8d6ba' : '#fff5dd');
     this.fill.intensity = night ? 2 : 0.9;
     this.fill.color.set(night ? '#94a4e4' : '#e2eeff');
+    this.links.setNight(night);
     this.refreshLights();
   }
   pick(event) {
@@ -2127,6 +2133,7 @@ export class OfficeScene {
     const idle = !this.reducedMotion;
     for (const obj of this.characters.values()) this.animateCharacter(obj, t, dt, idle);
     this.animatePingPong(dt, idle);
+    this.links.update(this.reducedMotion ? 0 : dt, id => this.characters.get(id)?.group.position || null);
     this.animateCat(t, dt);
     this.animateVacuum(t, dt);
     this.animateBursts(t);

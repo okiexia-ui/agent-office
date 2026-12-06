@@ -429,6 +429,35 @@ export async function openProjectSessions({
     await job?.promise;
   }
   return {
+    validateFolder(rawPath) {
+      return folderFor(rawPath);
+    },
+    async runProjectTest(projectPath, signal) {
+      if (closed) return {passed: false, exitCode: null, status: 'stopped', output: '', reason: '办公室正在关闭。'};
+      let folder;
+      try {
+        folder = await folderFor(projectPath);
+      } catch (error) {
+        return {
+          passed: false,
+          exitCode: null,
+          status: 'failed',
+          output: '',
+          reason: error?.message || '项目文件夹无效或已变更。'
+        };
+      }
+      if (folder.projectPath !== path.resolve(projectPath))
+        return {passed: false, exitCode: null, status: 'failed', output: '', reason: '项目文件夹已更换。'};
+      if (busy(folder.projectPath))
+        return {
+          passed: false,
+          exitCode: null,
+          status: 'failed',
+          output: '',
+          reason: '当前项目有工作正在运行，请等待完成后再运行测试。'
+        };
+      return checks.runDirect(folder.projectPath, signal);
+    },
     async testEvidence(sessionId, runId) {
       return enqueue(async () => {
         const s = sessions.get(sessionId);

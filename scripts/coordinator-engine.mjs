@@ -8,10 +8,13 @@ import {validateCoordinatorCheck} from './coordinator-checks.mjs';
 const MAX_BUDGET = 10_000_000;
 const MAX_PLAN_CALLS = 3;
 const MAX_REPLANS = 1;
+const VALID_MODES = new Set(['text', 'project', 'mcp']);
+const PROJECT_CHECK_TYPES = new Set(['file_exists', 'file_contains', 'auto_project_test']);
 const PLAN_FIELDS = [
   'id',
   'title',
   'agent',
+  'mode',
   'depends_on',
   'acceptance_criteria',
   'max_attempts',
@@ -38,9 +41,21 @@ function stringList(value, label, allowEmpty) {
 }
 function graphTask(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('任务必须是对象。');
-  const {id, title, agent, depends_on, acceptance_criteria, max_attempts, token_budget, checks = []} = raw;
+  const {
+    id,
+    title,
+    agent,
+    mode = 'text',
+    depends_on,
+    acceptance_criteria,
+    max_attempts,
+    token_budget,
+    checks = []
+  } = raw;
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
     invalid('任务 ID 必须是 1–64 位字母、数字、下划线或横线。');
+  if (typeof mode !== 'string' || !VALID_MODES.has(mode))
+    invalid('任务 ' + id + ' 的 mode 必须是 text、project 或 mcp。');
   if (!Array.isArray(checks) || checks.length > 16) invalid('checks 需要最多 16 项程序检查。');
   for (const c of checks) validateCoordinatorCheck(c);
   const deps = stringList(depends_on, 'depends_on', true);
@@ -49,6 +64,7 @@ function graphTask(raw) {
     id,
     title: nonempty(title, 'title', 500),
     agent: nonempty(agent, 'agent', 64),
+    mode,
     depends_on: deps,
     acceptance_criteria: stringList(acceptance_criteria, 'acceptance_criteria', false),
     max_attempts: integer(max_attempts, 'max_attempts', 10),
@@ -57,30 +73,53 @@ function graphTask(raw) {
   };
 }
 function fields(t) {
-  return Object.fromEntries(PLAN_FIELDS.map(k => [k, t[k]]));
+  return Object.fromEntries(PLAN_FIELDS.map(k => [k, k === 'mode' ? (t.mode ?? 'text') : t[k]]));
 }
 function modelId(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
-// Planning, scheduling and the readiness check all pick executors and reviewers through these two
-// functions: a member counts only with a known model, and a reviewer needs another member on another model.
+function memberKind(m) {
+  return m?.kind || 'api';
+}
+function memberCapabilities(m) {
+  if (Array.isArray(m?.capabilities)) return m.capabilities;
+  return memberKind(m) === 'external' ? ['mcp'] : ['text'];
+}
+function isReviewable(m) {
+  return m?.reviewable !== false;
+}
+function canExecuteMode(m, mode) {
+  const caps = memberCapabilities(m);
+  if (mode === 'project') return caps.includes('project');
+  if (mode === 'mcp') return memberKind(m) === 'external' || caps.includes('mcp');
+  return caps.includes('text');
+}
+function executable(m) {
+  return ['text', 'project', 'mcp'].some(mode => canExecuteMode(m, mode));
+}
+// Planning, scheduling and the readiness check all pick executors and reviewers through these
+// functions: a member counts only with a known model, and a reviewer needs another reviewable member on another model.
 function usable(members) {
   return members.filter(m => m && modelId(m.modelKey));
 }
 function reviewers(members, agent, executionModel) {
-  return usable(members).filter(m => m.id !== agent && modelId(m.modelKey) !== modelId(executionModel));
+  return usable(members).filter(
+    m => isReviewable(m) && m.id !== agent && modelId(m.modelKey) !== modelId(executionModel)
+  );
 }
 export function coordinatorReadiness(members) {
   const people = usable(Array.isArray(members) ? members : []);
   const models = new Set(people.map(m => modelId(m.modelKey))).size;
-  const ready = people.some(m => reviewers(people, m.id, m.modelKey).length > 0);
+  const ready = people.some(exec => executable(exec) && reviewers(people, exec.id, exec.modelKey).length > 0);
   return {
     ready,
     models,
     members: people.length,
     message: ready
       ? ''
-      : '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：' + models + ' 种。'
+      : models >= 2
+        ? '需要至少一位可独立验收的成员，且与执行成员使用不同模型。现在可用的模型：' + models + ' 种。'
+        : '需要至少两位已连接、使用不同模型的成员：一位执行，一位独立验收。现在可用的模型：' + models + ' 种。'
   };
 }
 function externalChecks(tasks) {
@@ -88,6 +127,9 @@ function externalChecks(tasks) {
     t.checks.flatMap(c => {
       if (c.type === 'link') return [new URL(c.url).href];
       if (c.type === 'project_test') return ['project_test/' + c.session_id + '/' + c.run_id];
+      if (c.type === 'auto_project_test') return ['auto_project_test'];
+      if (c.type === 'file_exists') return ['file_exists/' + path.posix.normalize(c.path)];
+      if (c.type === 'file_contains') return ['file_contains/' + path.posix.normalize(c.path)];
       return [];
     })
   );
@@ -96,8 +138,12 @@ function available(w) {
   return w.token_budget - w.tokens_used - w.inflight.reduce((n, op) => n + op.limit, 0);
 }
 function currentView(w) {
-  const {inflight, request_id, approved_links, plan_calls, planning_note, ...view} = w;
-  return {...structuredClone(view), tokens_reserved: inflight.reduce((n, op) => n + op.limit, 0)};
+  const {inflight, request_id, approved_links, plan_calls, planning_note, project_identity, ...view} = w;
+  return {
+    ...structuredClone(view),
+    project_path: w.project_path ?? null,
+    tokens_reserved: inflight.reduce((n, op) => n + op.limit, 0)
+  };
 }
 
 function makePlan(raw, w, members) {
@@ -138,8 +184,17 @@ function makePlan(raw, w, members) {
   );
   const tasks = Array.from(specs.values(), spec => {
     if (reuse.get(spec.id)) return old.get(spec.id);
+    if (!w.project_path && spec.checks.some(c => PROJECT_CHECK_TYPES.has(c.type)))
+      invalid('任务 ' + spec.id + ' 使用了项目文件或自动测试检查，但目标未绑定项目目录。');
+    if (spec.mode === 'project' && !w.project_path) invalid('任务 ' + spec.id + ' 为项目任务，但目标未绑定项目目录。');
     const member = usable(members).find(m => m.id === spec.agent);
     if (!member) invalid('执行成员不可用：' + spec.agent);
+    if (spec.mode === 'project' && !canExecuteMode(member, 'project'))
+      invalid('执行成员 ' + spec.agent + ' 不支持项目任务。');
+    if (spec.mode === 'mcp' && !canExecuteMode(member, 'mcp'))
+      invalid('执行成员 ' + spec.agent + ' 不支持外部 MCP 任务。');
+    if (spec.mode === 'text' && !canExecuteMode(member, 'text'))
+      invalid('执行成员 ' + spec.agent + ' 不支持文本任务。');
     if (!reviewers(members, member.id, member.modelKey).length)
       invalid('任务 ' + spec.id + ' 找不到不同模型的审核人。');
     const previous = history.get(spec.id);
@@ -204,6 +259,7 @@ export async function openCoordinator({
   execute,
   review,
   check,
+  validateProjectPath,
   now = Date.now,
   signal: externalSignal
 }) {
@@ -333,15 +389,35 @@ export async function openCoordinator({
     }
     return true;
   }
-  const create = async ({goal, token_budget, request_id} = {}) => {
+  const create = async ({goal, token_budget, request_id, project_path} = {}) => {
     goal = nonempty(goal, '目标', 8000);
     integer(token_budget, 'token_budget', MAX_BUDGET);
     if (request_id !== undefined) request_id = nonempty(request_id, 'request_id', 128);
+    let rawProjectPath = null;
+    if (project_path !== undefined && project_path !== null) {
+      if (typeof project_path !== 'string') invalid('project_path 必须是字符串路径。');
+      const trimmed = project_path.trim();
+      if (trimmed) rawProjectPath = trimmed;
+    }
+    let validated = null;
+    if (rawProjectPath !== null) {
+      if (typeof validateProjectPath !== 'function') invalid('当前办公室未启用项目目录绑定。', 409);
+      validated = await validateProjectPath(rawProjectPath);
+      if (!validated || typeof validated.projectPath !== 'string' || !validated.projectPath.trim())
+        invalid('无法校验项目目录。', 400);
+    }
+    const normalizedProjectPath = validated?.projectPath ?? null;
+    const projectIdentity = validated?.identity ?? null;
     const readiness = coordinatorReadiness(await members());
     return mutate(rows => {
       const prior = request_id && rows.find(w => w.request_id === request_id);
       if (prior) {
-        if (prior.goal !== goal || prior.token_budget !== token_budget) invalid('request_id 已用于另一目标。', 409);
+        if (
+          prior.goal !== goal ||
+          prior.token_budget !== token_budget ||
+          (prior.project_path ?? null) !== normalizedProjectPath
+        )
+          invalid('request_id 已用于另一目标。', 409);
         return currentView(prior);
       }
       // A goal that could never be planned is refused before anything is written.
@@ -351,6 +427,8 @@ export async function openCoordinator({
         id: randomUUID(),
         request_id,
         goal,
+        project_path: normalizedProjectPath,
+        project_identity: projectIdentity,
         token_budget,
         tokens_used: 0,
         status: 'planning',
@@ -434,7 +512,10 @@ export async function openCoordinator({
           {
             op,
             input: {
+              goalId: w.id,
               goal: w.goal,
+              project_path: w.project_path ?? null,
+              project_identity: w.project_identity ?? null,
               members: roster,
               previous: w.tasks.length ? w.tasks : w.plans.at(-1)?.tasks || [],
               feedback: [...new Set([w.planning_note, w.reason].filter(Boolean))].join('\n'),
@@ -464,19 +545,42 @@ export async function openCoordinator({
         }
       const batch = [],
         busy = new Set();
+      let projectBusy = w.inflight.some(op => {
+        const inflightTask = w.tasks.find(x => x.id === op.task_id);
+        if (!inflightTask) return false;
+        if (op.kind === 'execute' && (inflightTask.mode ?? 'text') === 'project') return true;
+        if (op.kind === 'check' && inflightTask.checks?.some(c => PROJECT_CHECK_TYPES.has(c.type))) return true;
+        return false;
+      });
       // Review work already produced before starting additional work. One job per member per wave.
+      // At most one mode === 'project' execution (or project disk check) runs at a time per goal.
       for (const t of w.tasks.filter(t => t.status === 'reviewing').concat(w.tasks.filter(t => t.status === 'ready'))) {
         const checking = t.status === 'reviewing' && !t.check_result;
         if (checking) {
+          const projectCheck = t.checks?.some(c => PROJECT_CHECK_TYPES.has(c.type));
+          if (projectCheck && projectBusy) continue;
+          if (projectCheck) projectBusy = true;
           const op = reserve(w, 'check', 0, t);
-          batch.push({op, input: {task: structuredClone(t), artifact: t.artifact}});
+          batch.push({
+            op,
+            input: {
+              goalId: w.id,
+              task: structuredClone(t),
+              artifact: t.artifact,
+              projectPath: w.project_path ?? null,
+              project_path: w.project_path ?? null,
+              project_identity: w.project_identity ?? null
+            }
+          });
           continue;
         }
         const evaluating = t.status === 'reviewing',
           kind = evaluating ? 'review' : 'execute';
+        const mode = t.mode ?? 'text';
+        if (!evaluating && mode === 'project' && projectBusy) continue;
         const candidates = evaluating
           ? reviewers(roster, t.agent, t.execution_model)
-          : usable(roster).filter(m => m.id === t.agent);
+          : usable(roster).filter(m => m.id === t.agent && canExecuteMode(m, mode));
         if (!candidates.length) {
           t.status = 'failed';
           t.feedback = evaluating ? '没有可用的不同模型进行独立审核。' : '执行成员当前不可用。';
@@ -494,6 +598,7 @@ export async function openCoordinator({
           continue;
         }
         busy.add(member.id);
+        if (!evaluating && mode === 'project') projectBusy = true;
         if (evaluating) {
           t.reviewer = member.id;
         } else {
@@ -513,7 +618,10 @@ export async function openCoordinator({
         batch.push({
           op,
           input: {
+            goalId: w.id,
             goal: w.goal,
+            project_path: w.project_path ?? null,
+            project_identity: w.project_identity ?? null,
             task: structuredClone(t),
             member,
             dependencies: deps,
@@ -524,7 +632,7 @@ export async function openCoordinator({
           }
         });
       }
-      if (!batch.length && !w.tasks.some(t => t.status === 'failed'))
+      if (!batch.length && !w.inflight.length && !w.tasks.some(t => t.status === 'failed'))
         attention(w, '当前计划无法调度，请检查依赖与成员。');
       return batch;
     });

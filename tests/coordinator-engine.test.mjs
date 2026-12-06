@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {checkCoordinatorArtifact, validateCoordinatorCheck} from '../scripts/coordinator-checks.mjs';
 import {coordinatorReadiness, openCoordinator} from '../scripts/coordinator-engine.mjs';
 
 const members = async () => [
@@ -482,4 +483,556 @@ test('a revised plan cannot swap an approved project test for a passing run from
   assert.equal(w.status, 'needs_attention');
   assert.match(w.reason, /未经批准的外部检查/);
   assert.equal(w.plan_version, 1);
+});
+
+test('file_exists, file_contains and auto_project_test validate paths, block symlink escapes and enforce size caps', async t => {
+  for (const good of [
+    {type: 'file_exists', path: 'src/index.js'},
+    {type: 'file_exists', path: 'notes..v2.txt'},
+    {type: 'file_contains', path: 'README.md', value: 'Agent Office'},
+    {type: 'auto_project_test'}
+  ])
+    assert.deepEqual(validateCoordinatorCheck(good), good);
+
+  for (const bad of [
+    {type: 'file_exists', path: ''},
+    {type: 'file_exists', path: '   '},
+    {type: 'file_exists', path: '/etc/passwd'},
+    {type: 'file_exists', path: '../secret.txt'},
+    {type: 'file_exists', path: 'src/../secret.txt'},
+    {type: 'file_exists', path: 'src/..'},
+    {type: 'file_exists', path: 'src\\index.js'},
+    {type: 'file_exists', path: 'src/\u0000bad.js'},
+    {type: 'file_exists', path: 'a'.repeat(513)},
+    {type: 'file_contains', path: '../secret.txt', value: 'x'},
+    {type: 'file_contains', path: 'README.md', value: '   '},
+    {type: 'file_contains', path: 'README.md', value: 'x'.repeat(4097)},
+    {type: 'auto_project_test', extra: true}
+  ])
+    assert.throws(() => validateCoordinatorCheck(bad));
+
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'office-proj-checks-'));
+  t.after(() => fs.rm(root, {recursive: true, force: true}));
+  const project = path.join(root, 'proj');
+  const outside = path.join(root, 'outside');
+  await fs.mkdir(path.join(project, 'src'), {recursive: true});
+  await fs.mkdir(outside, {recursive: true});
+  await fs.writeFile(path.join(project, 'src', 'app.js'), 'export const answer = 42;\n', 'utf8');
+  await fs.writeFile(path.join(project, 'huge.txt'), 'a'.repeat(1024 * 1024 + 1), 'utf8');
+  await fs.writeFile(path.join(outside, 'secret.txt'), 'TOP_SECRET', 'utf8');
+  await fs.symlink(path.join(project, 'src', 'app.js'), path.join(project, 'internal-link.js'));
+  await fs.symlink(path.join(outside, 'secret.txt'), path.join(project, 'escape-file.txt'));
+  await fs.symlink(outside, path.join(project, 'escape-dir'));
+
+  const ok = await checkCoordinatorArtifact(
+    {
+      task: {
+        checks: [
+          {type: 'file_exists', path: 'src/app.js'},
+          {type: 'file_exists', path: 'internal-link.js'},
+          {type: 'file_contains', path: 'src/app.js', value: 'answer = 42'},
+          {type: 'auto_project_test'}
+        ]
+      },
+      artifact: 'done',
+      projectPath: project
+    },
+    undefined,
+    undefined,
+    {
+      runProjectTest: async p => {
+        assert.equal(p, project);
+        return {passed: true, reason: 'npm test 全部通过。'};
+      }
+    }
+  );
+  assert.equal(ok.passed, true);
+  assert.match(ok.reason, /4 项程序检查通过/);
+  assert.match(ok.reason, /npm test 全部通过/);
+
+  // Missing file, directory target, and missing projectPath fail cleanly.
+  assert.equal(
+    (
+      await checkCoordinatorArtifact({
+        task: {checks: [{type: 'file_exists', path: 'src/missing.js'}]},
+        artifact: 'done',
+        projectPath: project
+      })
+    ).passed,
+    false
+  );
+  assert.equal(
+    (
+      await checkCoordinatorArtifact({
+        task: {checks: [{type: 'file_exists', path: 'src'}]},
+        artifact: 'done',
+        projectPath: project
+      })
+    ).passed,
+    false
+  );
+  assert.equal(
+    (
+      await checkCoordinatorArtifact({
+        task: {checks: [{type: 'file_exists', path: 'src/app.js'}]},
+        artifact: 'done'
+      })
+    ).passed,
+    false
+  );
+
+  // Symlink escapes (direct file and directory traversal) are rejected for both file_exists and file_contains.
+  for (const check of [
+    {type: 'file_exists', path: 'escape-file.txt'},
+    {type: 'file_contains', path: 'escape-file.txt', value: 'TOP_SECRET'},
+    {type: 'file_exists', path: 'escape-dir/secret.txt'},
+    {type: 'file_contains', path: 'escape-dir/secret.txt', value: 'TOP_SECRET'}
+  ]) {
+    const res = await checkCoordinatorArtifact({task: {checks: [check]}, artifact: 'done', projectPath: project});
+    assert.equal(res.passed, false);
+    assert.match(res.reason, /符号链接|项目目录之外/);
+  }
+
+  // file_contains enforces 1 MiB limit and literal match.
+  const tooBig = await checkCoordinatorArtifact({
+    task: {checks: [{type: 'file_contains', path: 'huge.txt', value: 'aaa'}]},
+    artifact: 'done',
+    projectPath: project
+  });
+  assert.equal(tooBig.passed, false);
+  assert.match(tooBig.reason, /1 MiB/);
+
+  const missingText = await checkCoordinatorArtifact({
+    task: {checks: [{type: 'file_contains', path: 'src/app.js', value: 'not-present'}]},
+    artifact: 'done',
+    projectPath: project
+  });
+  assert.equal(missingText.passed, false);
+
+  // auto_project_test failures and missing helper/projectPath fail cleanly.
+  const failedTest = await checkCoordinatorArtifact(
+    {task: {checks: [{type: 'auto_project_test'}]}, artifact: 'done', projectPath: project},
+    undefined,
+    undefined,
+    {runProjectTest: async () => ({passed: false, reason: '退出码 1'})}
+  );
+  assert.equal(failedTest.passed, false);
+  assert.match(failedTest.reason, /退出码 1/);
+
+  const noHelper = await checkCoordinatorArtifact({
+    task: {checks: [{type: 'auto_project_test'}]},
+    artifact: 'done',
+    projectPath: project
+  });
+  assert.equal(noHelper.passed, false);
+});
+
+test('project_path binding validates folders, preserves idempotency and propagates context to callbacks', async t => {
+  const seen = [];
+  const {engine, dir} = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', kind: 'pi', capabilities: ['text', 'project'], reviewable: true}
+    ],
+    validateProjectPath: async raw => {
+      if (raw.includes('outside')) throw Object.assign(new Error('位于工作区之外'), {status: 403});
+      return {projectPath: raw.replace(/\/+$/, ''), identity: 'dev1:ino9'};
+    },
+    plan: async args => {
+      seen.push({kind: 'plan', goalId: args.goalId, project_path: args.project_path, id: args.project_identity});
+      return {value: {tasks: [spec('code', {mode: 'project', checks: [{type: 'auto_project_test'}]})]}, usage: 5};
+    },
+    execute: async args => {
+      seen.push({kind: 'execute', goalId: args.goalId, project_path: args.project_path, id: args.project_identity});
+      return {value: 'diff summary', usage: 5};
+    },
+    check: async args => {
+      seen.push({
+        kind: 'check',
+        goalId: args.goalId,
+        projectPath: args.projectPath,
+        project_path: args.project_path,
+        id: args.project_identity
+      });
+      return {passed: true, reason: 'ok'};
+    },
+    review: async args => {
+      seen.push({kind: 'review', goalId: args.goalId, project_path: args.project_path});
+      return {value: {passed: true, reason: 'ok'}, usage: 5};
+    }
+  });
+
+  // Blank project_path normalizes to null without calling validateProjectPath.
+  const plain = await engine.create({goal: '纯文本目标', token_budget: 4000, request_id: 'plain', project_path: '   '});
+  assert.equal(plain.project_path, null);
+  assert.equal(plain.project_identity, undefined);
+
+  // Outside workspace fails with 403 before saving.
+  await assert.rejects(
+    engine.create({goal: '越界目标', token_budget: 4000, project_path: '/outside/repo'}),
+    e => e.status === 403
+  );
+
+  // Valid project binding stores canonical path, hides internal identity, and enforces idempotency.
+  const bound = await engine.create({
+    goal: '修改项目',
+    token_budget: 8000,
+    request_id: 'bound-1',
+    project_path: '/ws/demo/'
+  });
+  assert.equal(bound.project_path, '/ws/demo');
+  assert.equal(bound.project_identity, undefined);
+
+  const replay = await engine.create({
+    goal: '修改项目',
+    token_budget: 8000,
+    request_id: 'bound-1',
+    project_path: '/ws/demo'
+  });
+  assert.equal(replay.id, bound.id);
+
+  await assert.rejects(
+    engine.create({goal: '修改项目', token_budget: 8000, request_id: 'bound-1', project_path: '/ws/other'}),
+    e => e.status === 409
+  );
+  await assert.rejects(
+    engine.create({goal: '修改项目', token_budget: 8000, request_id: 'bound-1'}),
+    e => e.status === 409
+  );
+
+  // Without validateProjectPath configured, project_path binding is refused with 409.
+  const unsupportedDir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-no-proj-'));
+  t.after(() => fs.rm(unsupportedDir, {recursive: true, force: true}));
+  const plainEngine = await openCoordinator({
+    dir: unsupportedDir,
+    members,
+    plan: async () => ({value: {tasks: [spec('a')]}, usage: 1}),
+    execute: async () => ({value: 'x', usage: 1}),
+    check: async () => ({passed: true, reason: 'ok'}),
+    review: async () => ({value: {passed: true, reason: 'ok'}, usage: 1})
+  });
+  t.after(() => plainEngine.close());
+  await assert.rejects(
+    plainEngine.create({goal: '绑定项目', token_budget: 4000, project_path: '/ws/demo'}),
+    e => e.status === 409
+  );
+  await assert.rejects(fs.access(path.join(unsupportedDir, 'coordinator.json')), {code: 'ENOENT'});
+
+  // Drive the bound goal end-to-end and verify callbacks received project context.
+  await engine.tick();
+  const goals = await engine.list();
+  const target = goals.find(g => g.id === bound.id);
+  await engine.act(target.id, {action: 'approve', revision: target.revision, plan_version: target.plan_version});
+  await engine.tick();
+  const final = (await engine.list()).find(g => g.id === bound.id);
+  assert.equal(final.status, 'awaiting_acceptance');
+  assert.ok(seen.some(s => s.kind === 'plan' && s.goalId === bound.id && s.project_path === '/ws/demo'));
+  assert.ok(
+    seen.some(
+      s => s.kind === 'execute' && s.goalId === bound.id && s.project_path === '/ws/demo' && s.id === 'dev1:ino9'
+    )
+  );
+  assert.ok(seen.some(s => s.kind === 'check' && s.goalId === bound.id && s.projectPath === '/ws/demo'));
+  assert.ok(seen.some(s => s.kind === 'review' && s.goalId === bound.id && s.project_path === '/ws/demo'));
+  assert.ok(dir);
+});
+
+test('mode: project rejects unbound goals or non-project members and serializes concurrent project executions', async t => {
+  // 1) Reject mode: project and project checks when goal has no project_path.
+  const unboundFeedback = [];
+  const unbound = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', kind: 'api', capabilities: ['text'], reviewable: true}
+    ],
+    plan: async ({feedback}) => {
+      unboundFeedback.push(feedback);
+      const tasks =
+        unboundFeedback.length === 1
+          ? [spec('p', {mode: 'project'})]
+          : unboundFeedback.length === 2
+            ? [spec('c', {checks: [{type: 'file_exists', path: 'README.md'}]})]
+            : [spec('ok')];
+      return {value: {tasks}, usage: 2};
+    }
+  });
+  await unbound.start();
+  assert.match(unboundFeedback[1], /未绑定项目目录/);
+  assert.match(unboundFeedback[2], /未绑定项目目录/);
+  assert.equal((await unbound.read()).status, 'awaiting_approval');
+
+  // 2) Reject mode: project for a member without 'project' capability (including legacy mock without capabilities).
+  const capFeedback = [];
+  const noCap = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a'},
+      {id: 'reader', modelKey: 'model-b', capabilities: ['text', 'project']}
+    ],
+    validateProjectPath: async p => ({projectPath: p, identity: 'id:1'}),
+    plan: async ({feedback}) => {
+      capFeedback.push(feedback);
+      const tasks =
+        capFeedback.length === 1
+          ? [spec('p', {agent: 'writer', mode: 'project'})]
+          : [spec('p', {agent: 'reader', mode: 'project'})];
+      return {value: {tasks}, usage: 2};
+    }
+  });
+  await noCap.engine.create({goal: '改代码', token_budget: 8000, project_path: '/ws/repo'});
+  await noCap.engine.tick();
+  assert.match(capFeedback[1], /不支持项目任务/);
+  assert.equal((await noCap.read()).status, 'awaiting_approval');
+
+  // 3) Serial lock: two parallel project tasks run one per wave while an independent text task runs alongside.
+  let activeProject = 0,
+    maxActiveProject = 0,
+    sawParallelTextWithProject = false;
+  const projectGate = Promise.withResolvers(),
+    textGate = Promise.withResolvers();
+  const serial = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', kind: 'pi', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'scribe', modelKey: 'model-c', kind: 'api', capabilities: ['text'], reviewable: true}
+    ],
+    validateProjectPath: async p => ({projectPath: p, identity: 'id:2'}),
+    plan: async () => ({
+      value: {
+        tasks: [
+          spec('p1', {agent: 'writer', mode: 'project'}),
+          spec('p2', {agent: 'reader', mode: 'project'}),
+          spec('doc', {agent: 'scribe', mode: 'text'})
+        ]
+      },
+      usage: 5
+    }),
+    execute: async ({task}) => {
+      if (task.mode === 'project') {
+        activeProject++;
+        maxActiveProject = Math.max(maxActiveProject, activeProject);
+        if (task.id === 'p1') {
+          projectGate.resolve();
+          await textGate.promise;
+        }
+        activeProject--;
+        return {value: 'edited ' + task.id, usage: 5};
+      }
+      await projectGate.promise;
+      if (activeProject === 1) sawParallelTextWithProject = true;
+      textGate.resolve();
+      return {value: 'doc text', usage: 5};
+    }
+  });
+  await serial.engine.create({goal: '并行项目与文档', token_budget: 8000, project_path: '/ws/app'});
+  await serial.engine.tick();
+  await serial.approve();
+  await serial.engine.tick();
+  assert.equal((await serial.read()).status, 'awaiting_acceptance');
+  assert.equal(maxActiveProject, 1);
+  assert.equal(sawParallelTextWithProject, true);
+});
+
+test('automatic replanning preserves approved project checks and blocks unapproved auto_project_test additions', async t => {
+  let version = 0;
+  const dropAttempt = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', capabilities: ['text', 'project'], reviewable: true}
+    ],
+    validateProjectPath: async p => ({projectPath: p, identity: 'id:3'}),
+    plan: async () => {
+      version++;
+      if (version === 1)
+        return {
+          value: {
+            tasks: [
+              spec('orig', {
+                mode: 'project',
+                max_attempts: 1,
+                checks: [{type: 'file_exists', path: 'src/app.js'}, {type: 'auto_project_test'}]
+              })
+            ]
+          },
+          usage: 3
+        };
+      if (version === 2)
+        return {
+          value: {
+            tasks: [spec('rep', {mode: 'project', checks: [{type: 'file_exists', path: 'src/app.js'}]})]
+          },
+          usage: 3
+        };
+      return {
+        value: {
+          tasks: [
+            spec('rep', {
+              mode: 'project',
+              checks: [{type: 'file_exists', path: 'src/app.js'}, {type: 'auto_project_test'}]
+            })
+          ]
+        },
+        usage: 3
+      };
+    },
+    check: async ({task}) => ({passed: task.id !== 'orig', reason: task.id === 'orig' ? '测试失败' : 'ok'})
+  });
+  await dropAttempt.engine.create({goal: '修复构建', token_budget: 8000, project_path: '/ws/repo'});
+  await dropAttempt.engine.tick();
+  await dropAttempt.approve();
+  await dropAttempt.engine.tick();
+  const done = await dropAttempt.read();
+  assert.equal(done.status, 'awaiting_acceptance');
+  assert.equal(done.history.filter(h => h.event === 'plan_rejected').length, 1);
+
+  // Adding auto_project_test during replan when v1 did not approve it is blocked.
+  let addVer = 0;
+  const addAttempt = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', capabilities: ['text', 'project'], reviewable: true}
+    ],
+    validateProjectPath: async p => ({projectPath: p, identity: 'id:4'}),
+    plan: async () => {
+      addVer++;
+      return {
+        value: {
+          tasks: [
+            spec(addVer === 1 ? 'v1' : 'v2', {
+              mode: 'project',
+              max_attempts: 1,
+              checks: addVer === 1 ? [] : [{type: 'auto_project_test'}]
+            })
+          ]
+        },
+        usage: 3
+      };
+    },
+    check: async () => ({passed: false, reason: '需要重试'})
+  });
+  await addAttempt.engine.create({goal: '无需测试的任务', token_budget: 8000, project_path: '/ws/repo'});
+  await addAttempt.engine.tick();
+  await addAttempt.approve();
+  await addAttempt.engine.tick();
+  const blocked = await addAttempt.read();
+  assert.equal(blocked.status, 'needs_attention');
+  assert.match(blocked.reason, /未经批准的外部检查/);
+});
+
+test('mode: mcp assigns external non-reviewable member while an independent reviewable member reviews it', async t => {
+  // Readiness rejects two external non-reviewable members, but accepts 1 external + 1 different-model reviewable member.
+  const onlyExternal = coordinatorReadiness([
+    {id: 'ext1', modelKey: 'external:ext1', kind: 'external', capabilities: ['mcp'], reviewable: false},
+    {id: 'ext2', modelKey: 'external:ext2', kind: 'external', capabilities: ['mcp'], reviewable: false}
+  ]);
+  assert.equal(onlyExternal.ready, false);
+  assert.equal(onlyExternal.models, 2);
+
+  const mixed = coordinatorReadiness([
+    {id: 'claude-ext', modelKey: 'external:claude-ext', kind: 'external', capabilities: ['mcp'], reviewable: false},
+    {id: 'reviewer', modelKey: 'gpt-5', kind: 'api', capabilities: ['text', 'project'], reviewable: true}
+  ]);
+  assert.equal(mixed.ready, true);
+
+  const reviewersUsed = [];
+  const planFeedback = [];
+  let planTurn = 0;
+  const {engine, start, approve, read} = await fixture(t, {
+    members: async () => [
+      {id: 'claude-ext', modelKey: 'external:claude-ext', kind: 'external', capabilities: ['mcp'], reviewable: false},
+      {id: 'codex-ext', modelKey: 'external:codex-ext', kind: 'external', capabilities: ['mcp'], reviewable: false},
+      {id: 'local-rev', modelKey: 'office-9b', kind: 'pi', capabilities: ['text', 'project'], reviewable: true}
+    ],
+    plan: async ({feedback}) => {
+      planFeedback.push(feedback);
+      planTurn++;
+      // First attempt wrongly assigns mode: 'mcp' to local-rev; second wrongly assigns mode: 'text' to claude-ext; third succeeds.
+      const tasks =
+        planTurn === 1
+          ? [spec('m', {agent: 'local-rev', mode: 'mcp'})]
+          : planTurn === 2
+            ? [spec('m', {agent: 'claude-ext', mode: 'text'})]
+            : [spec('m', {agent: 'claude-ext', mode: 'mcp'})];
+      return {value: {tasks}, usage: 4};
+    },
+    execute: async ({task, member}) => {
+      assert.equal(task.mode, 'mcp');
+      assert.equal(member.id, 'claude-ext');
+      return {value: 'external mcp result', usage: 1, modelKey: member.modelKey};
+    },
+    review: async ({member, task}) => {
+      reviewersUsed.push(member.id);
+      assert.equal(member.id, 'local-rev');
+      assert.notEqual(member.modelKey, task.execution_model);
+      return {value: {passed: true, reason: '独立审核通过'}, usage: 5};
+    }
+  });
+  await start();
+  assert.match(planFeedback[1], /不支持外部 MCP 任务/);
+  assert.match(planFeedback[2], /不支持文本任务/);
+  await approve();
+  await engine.tick();
+  const w = await read();
+  assert.equal(w.status, 'awaiting_acceptance');
+  assert.deepEqual(reviewersUsed, ['local-rev']);
+  assert.equal(w.tasks[0].mode, 'mcp');
+  assert.equal(w.tasks[0].records[0].reviewer, 'local-rev');
+});
+
+test('project disk checks and auto_project_test serialize across tasks and never overlap project executions', async t => {
+  let activeProjectOps = 0,
+    maxActiveProjectOps = 0,
+    activeChecks = 0,
+    maxActiveChecks = 0,
+    checkCalls = 0;
+  const {engine, approve, read} = await fixture(t, {
+    members: async () => [
+      {id: 'writer', modelKey: 'model-a', kind: 'api', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'reader', modelKey: 'model-b', kind: 'pi', capabilities: ['text', 'project'], reviewable: true},
+      {id: 'scribe', modelKey: 'model-c', kind: 'api', capabilities: ['text'], reviewable: true}
+    ],
+    validateProjectPath: async p => ({projectPath: p, identity: 'id:serial-check'}),
+    plan: async () => ({
+      value: {
+        tasks: [
+          spec('p1', {agent: 'writer', mode: 'project', checks: [{type: 'auto_project_test'}]}),
+          spec('t2', {agent: 'scribe', mode: 'text', checks: [{type: 'auto_project_test'}]}),
+          spec('p2', {agent: 'reader', mode: 'project', checks: [{type: 'auto_project_test'}]})
+        ]
+      },
+      usage: 5
+    }),
+    execute: async ({task}) => {
+      if (task.mode === 'project') {
+        activeProjectOps++;
+        maxActiveProjectOps = Math.max(maxActiveProjectOps, activeProjectOps);
+        await new Promise(resolve => setTimeout(resolve, 15));
+        activeProjectOps--;
+      }
+      return {value: 'artifact ' + task.id, usage: 5};
+    },
+    check: async () => {
+      checkCalls++;
+      activeChecks++;
+      activeProjectOps++;
+      maxActiveChecks = Math.max(maxActiveChecks, activeChecks);
+      maxActiveProjectOps = Math.max(maxActiveProjectOps, activeProjectOps);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        if (activeChecks > 1) return {passed: false, reason: '该项目已有测试正在运行。'};
+        return {passed: true, reason: 'npm test 通过'};
+      } finally {
+        activeChecks--;
+        activeProjectOps--;
+      }
+    }
+  });
+  await engine.create({goal: '串行项目检查', token_budget: 8000, project_path: '/ws/repo'});
+  await engine.tick();
+  await approve();
+  await engine.tick();
+  const final = await read();
+  assert.equal(final.status, 'awaiting_acceptance');
+  assert.equal(checkCalls, 3);
+  assert.equal(maxActiveChecks, 1);
+  assert.equal(maxActiveProjectOps, 1);
 });

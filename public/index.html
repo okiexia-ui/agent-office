@@ -43,6 +43,7 @@
         <section id="panel-coordinator" role="tabpanel" aria-labelledby="tab-coordinator" class="visual-body" hidden>
           <details id="coordinator-new"><summary>新建协作目标</summary>
             <form id="coordinator-form"><label>一句话目标<textarea name="goal" rows="2" maxlength="8000" required placeholder="希望团队交付什么？"></textarea></label>
+              <div class="coordinator-project-field"><label for="coordinator-project-path">绑定项目目录（可选）</label><div class="coordinator-project-row"><input id="coordinator-project-path" name="project_path" type="text" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="留空按纯文本协作；填入工作区内项目路径可改文件并跑测试"><button type="button" id="coordinator-pick-folder" hidden>选择目录</button></div><p id="coordinator-workspace-hint" class="coordinator-meta" hidden></p></div>
               <div class="coordinator-form-row"><label>总 token 预算<input name="token_budget" type="number" min="1" max="10000000" step="1" value="64000" required></label><button type="submit">生成计划</button></div>
             </form>
           </details>

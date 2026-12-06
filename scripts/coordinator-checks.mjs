@@ -1,7 +1,73 @@
 import {lookup} from 'node:dns/promises';
+import {constants} from 'node:fs';
+import fs from 'node:fs/promises';
 import {request} from 'node:https';
 import {isIP} from 'node:net';
+import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+
+const MAX_FILE_BYTES = 1024 * 1024;
+
+function normalizeCase(value) {
+  return process.platform === 'darwin' || process.platform === 'win32' ? value.toLowerCase() : value;
+}
+
+function isInside(child, parent) {
+  const c = normalizeCase(child);
+  const p = normalizeCase(parent);
+  const prefix = p.endsWith(path.sep) ? p : p + path.sep;
+  return c === p || c.startsWith(prefix);
+}
+
+function relativeProjectPath(value, label) {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > 512 ||
+    value.startsWith('/') ||
+    value.includes('\\') ||
+    value.includes('\u0000') ||
+    /^[a-zA-Z]:/.test(value) ||
+    value.split('/').some(segment => segment === '..')
+  )
+    throw new Error(label + ' 需要项目内的有效相对路径。');
+  return value;
+}
+
+async function readProjectFile(projectPath, relPath, {readContent = false} = {}) {
+  if (typeof projectPath !== 'string' || !projectPath.trim()) throw new Error('当前目标未绑定项目目录。');
+  let root;
+  try {
+    root = await fs.realpath(projectPath);
+  } catch {
+    throw new Error('绑定的项目目录不存在或无法访问。');
+  }
+  const candidate = path.resolve(root, relPath);
+  if (!isInside(candidate, root)) throw new Error('路径超出项目目录范围。');
+  let target;
+  try {
+    target = await fs.realpath(candidate);
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error('找不到指定文件：' + relPath);
+    throw new Error('无法访问指定文件：' + relPath);
+  }
+  if (!isInside(target, root) || target === root) throw new Error('符号链接指向项目目录之外：' + relPath);
+  let handle;
+  try {
+    handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error('指定路径不是普通文件：' + relPath);
+    if (!readContent) return null;
+    if (stat.size > MAX_FILE_BYTES) throw new Error('文件超过 1 MiB 大小限制：' + relPath);
+    return await handle.readFile('utf8');
+  } catch (error) {
+    if (error?.code === 'EISDIR') throw new Error('指定路径不是普通文件：' + relPath);
+    if (error?.code === 'ELOOP') throw new Error('符号链接指向项目目录之外：' + relPath);
+    throw error;
+  } finally {
+    await handle?.close();
+  }
+}
 
 function publicIPv4(ip) {
   if (isIP(ip) !== 4) return false;
@@ -53,7 +119,10 @@ export function validateCoordinatorCheck(check) {
     contains: ['value'],
     json_equals: ['pointer', 'value'],
     link: ['url'],
-    project_test: ['session_id', 'run_id']
+    project_test: ['session_id', 'run_id'],
+    file_exists: ['path'],
+    file_contains: ['path', 'value'],
+    auto_project_test: []
   };
   if (
     !Object.hasOwn(fields, check.type) ||
@@ -62,10 +131,11 @@ export function validateCoordinatorCheck(check) {
   )
     throw new Error('无效的程序检查类型或字段。');
   if (
-    check.type === 'contains' &&
+    (check.type === 'contains' || check.type === 'file_contains') &&
     (typeof check.value !== 'string' || !check.value.trim() || check.value.length > 4096)
   )
-    throw new Error('contains 检查需要 1–4096 字符文本。');
+    throw new Error(check.type + ' 检查需要 1–4096 字符文本。');
+  if (check.type === 'file_exists' || check.type === 'file_contains') relativeProjectPath(check.path, check.type);
   if (check.type === 'json_equals') {
     pointerTokens(check.pointer);
     const value = JSON.stringify(check.value);
@@ -140,9 +210,10 @@ export async function checkCoordinatorLink(source, signal, {resolveHost = lookup
 }
 
 export async function checkCoordinatorArtifact(
-  {task, artifact, signal},
+  {task, artifact, signal, projectPath},
   verifyLink = checkCoordinatorLink,
-  projectTest
+  projectTest,
+  projectHelpers = null
 ) {
   const measured = [];
   const checks = task.checks || [];
@@ -176,6 +247,21 @@ export async function checkCoordinatorArtifact(
       if (check.type === 'link') {
         if (!artifact.includes(check.url)) throw new Error('交付物未包含计划指定的链接。');
         await verifyLink(check.url, signal);
+      }
+      if (check.type === 'file_exists') {
+        await readProjectFile(projectPath, check.path);
+      }
+      if (check.type === 'file_contains') {
+        const content = await readProjectFile(projectPath, check.path, {readContent: true});
+        if (!content.includes(check.value)) throw new Error('文件 ' + check.path + ' 缺少指定文本。');
+      }
+      if (check.type === 'auto_project_test') {
+        if (typeof projectPath !== 'string' || !projectPath.trim())
+          throw new Error('当前目标未绑定项目目录，无法运行自动项目测试。');
+        if (typeof projectHelpers?.runProjectTest !== 'function') throw new Error('当前办公室无法自动运行项目测试。');
+        const result = await projectHelpers.runProjectTest(projectPath, signal);
+        if (result?.passed !== true) throw new Error(result?.reason || '自动项目测试未通过。');
+        if (result.reason) measured.push(result.reason);
       }
     } catch (error) {
       signal?.throwIfAborted();

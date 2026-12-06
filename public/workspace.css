@@ -2435,7 +2435,7 @@ summary:focus-visible {
   color: var(--green);
   font-size: 12px;
 }
-#panel-coordinator :is(.coordinator-primary, #coordinator-form button) {
+#panel-coordinator :is(.coordinator-primary, #coordinator-form button[type='submit']) {
   font-weight: 600;
   background: var(--pale);
   border-color: var(--green);
@@ -2449,6 +2449,101 @@ summary:focus-visible {
   display: grid;
   gap: 8px;
   padding: 5px 0;
+}
+.coordinator-project-field {
+  display: grid;
+  gap: 5px;
+}
+.coordinator-project-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.coordinator-project-row input {
+  flex: 1 1 auto;
+}
+.coordinator-project-row button {
+  flex: none;
+  white-space: nowrap;
+  background: var(--surface);
+}
+.coordinator-project-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--pale);
+  font-size: 11px;
+  color: var(--ink);
+}
+.coordinator-project-pill span {
+  flex: none;
+  color: var(--green);
+  font-weight: 600;
+}
+.coordinator-project-pill code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.coordinator-approval-warn {
+  padding: 8px 10px;
+  border: 1px solid #d9b882;
+  border-left: 3px solid #c8883a;
+  border-radius: 6px;
+  background: #fbf4e6;
+  color: #6b4b1e;
+  font-size: 12px;
+  line-height: 1.55;
+}
+body.night .coordinator-approval-warn {
+  border-color: #6e5530;
+  border-left-color: #f0b35e;
+  background: #2f281b;
+  color: #edd5a9;
+}
+.coordinator-mode-badge {
+  display: inline-block;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.45;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--pale);
+  color: var(--green);
+  vertical-align: middle;
+}
+.coordinator-mode-badge[data-mode='project'] {
+  border-color: #b7d1c6;
+  background: #e7f1ec;
+  color: #2f6b58;
+}
+.coordinator-mode-badge[data-mode='mcp'] {
+  border-color: #d9c5a3;
+  background: #f6efe2;
+  color: #8a5c22;
+}
+body.night .coordinator-mode-badge[data-mode='project'] {
+  border-color: #3a5c50;
+  background: #1f332c;
+  color: #8fd3bc;
+}
+body.night .coordinator-mode-badge[data-mode='mcp'] {
+  border-color: #6b5431;
+  background: #312718;
+  color: #f0be74;
+}
+.coordinator-checks {
+  margin: 4px 0;
+  padding-left: 20px;
+  font-size: 12px;
+  line-height: 1.55;
 }
 .coordinator-form-row {
   display: flex;

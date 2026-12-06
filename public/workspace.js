@@ -59,6 +59,8 @@ const initialLink = new URL(location.href);
 let profiles = [],
   projectRuns = [],
   coordinatorRuns = [],
+  coordinatorLinks = [],
+  linksSignature = '',
   projectRead = false,
   refreshAgain = false;
 const people = () => [...state.agents, ...profiles.filter(p => !state.agents.some(a => a.id === p.id))];
@@ -158,6 +160,8 @@ async function loadProjectRuns() {
         ? (projects.value?.sessions || []).filter(s => s.progress || s.status === 'running')
         : [];
     coordinatorRuns = coordinator.status === 'fulfilled' ? coordinator.value?.activities || [] : [];
+    coordinatorLinks =
+      coordinator.status === 'fulfilled' && Array.isArray(coordinator.value?.links) ? coordinator.value.links : [];
   } finally {
     projectRead = false;
     sendOfficeState();
@@ -241,8 +245,18 @@ function frameVisibility() {
       (!board.classList.contains('results-expanded') || compactScreen.matches);
   frame.contentWindow?.postMessage({type: 'office-visibility', visible}, location.origin);
 }
+function sendOfficeLinks(force = false) {
+  if (!frame.contentWindow) return;
+  const links = coordinatorLinks
+    .filter(l => l && typeof l === 'object')
+    .map(({from, to, kind, label}) => ({from, to, kind, label}));
+  const signature = JSON.stringify(links);
+  if (!force && signature === linksSignature) return;
+  linksSignature = signature;
+  frame.contentWindow.postMessage({type: 'office-links', links}, location.origin);
+}
 // The embedded office has no connection of its own; it shows exactly what this page has.
-function sendOfficeState() {
+function sendOfficeState(forceLinks = false) {
   const agents = state.agents.map(a => {
     const activity = activityFor(a);
     return {
@@ -252,9 +266,10 @@ function sendOfficeState() {
     };
   });
   frame.contentWindow?.postMessage({type: 'office-state', state: {...state, agents}}, location.origin);
+  sendOfficeLinks(forceLinks);
 }
 function syncOfficeFrame() {
-  sendOfficeState();
+  sendOfficeState(true);
   frame.contentWindow?.postMessage(
     {type: 'office-theme', night: document.body.classList.contains('night')},
     location.origin
@@ -1492,8 +1507,10 @@ function openLocalEvents() {
       if (sseEverReady) scheduleOfficeSync();
       sseEverReady = true;
     },
-    onOfficeChanged() {
+    onOfficeChanged(evt) {
       scheduleOfficeSync();
+      if (selectedTab === 'coordinator' && typeof evt?.path === 'string' && evt.path.startsWith('/api/coordinator/'))
+        void coordinatorPanel?.refresh();
     },
     onDelta(evt) {
       streamStore.applyDelta(evt);
