@@ -90,6 +90,8 @@ export async function runOfficePi({
   heartbeatMs = 45000,
   subscribeWake,
   handoff = null,
+  getMemoryContext = null,
+  onToolStep = null,
   onStream,
   onReady,
   onError = console.error
@@ -169,14 +171,59 @@ export async function runOfficePi({
           }
         }
       : undefined;
+    const link = task ? {task_id: key} : {message_id: key};
+    let stepSeq = 0;
+    const stepWrites = [];
+    const handleToolStep = step => {
+      if (!step || typeof step !== 'object') return;
+      try {
+        onToolStep?.(step);
+      } catch {
+        // Tool step observer errors must not interrupt reply generation.
+      }
+      if (!reportVisualSteps || turnSignal.aborted) return;
+      const stepStatus = ['started', 'completed', 'failed', 'info'].includes(step.status) ? step.status : 'info';
+      const toolName = typeof step.name === 'string' ? step.name.slice(0, 100) : '';
+      const label =
+        stepStatus === 'started'
+          ? '调用工具 '
+          : stepStatus === 'completed'
+            ? '工具完成 '
+            : stepStatus === 'failed'
+              ? '工具失败 '
+              : '工具 ';
+      const title = bounded(label + (toolName || 'MCP'), 120);
+      const detail = typeof step.summary === 'string' && step.summary.trim() ? bounded(step.summary.trim(), 1000) : '';
+      const reqId = replyKey(agentId, `tool-step-${queue}-${++stepSeq}`, key);
+      stepWrites.push(
+        office('office_report_step', {
+          ...link,
+          request_id: reqId,
+          status: stepStatus,
+          title,
+          ...(detail ? {detail} : {}),
+          ...(toolName ? {tool_name: toolName} : {})
+        }).catch(() => {})
+      );
+    };
     try {
+      let finalPrompt = prompt;
+      if (!kind && (queue === 'private' || queue === 'channel') && typeof getMemoryContext === 'function') {
+        try {
+          const memoryText = String((await getMemoryContext(request || '')) || '').trim();
+          if (memoryText) finalPrompt = prompt + '\n' + memoryText;
+        } catch {
+          // Memory lookup failures must not interrupt chat generation.
+        }
+      }
       const useWorkspace = !kind && queue !== 'channel';
       const text = (
-        await generate(prompt, {
+        await generate(finalPrompt, {
           signal: turnSignal,
           useWorkspace,
           request: useWorkspace ? request : undefined,
-          ...(onDelta ? {onDelta} : {})
+          ...(onDelta ? {onDelta} : {}),
+          onToolStep: handleToolStep
         })
       ).trim();
       turnSignal.throwIfAborted();
@@ -198,6 +245,7 @@ export async function runOfficePi({
         else pending = null;
         emit({scope, agentId, agentName: name, messageId: key, done: true});
       }
+      if (stepWrites.length) await Promise.allSettled(stepWrites);
       status = 'resting';
     }
     return drafts[queue].value;

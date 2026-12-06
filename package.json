@@ -37,6 +37,8 @@
     "scripts/local-events.mjs",
     "scripts/channel-handoff.mjs",
     "scripts/local-bucket.mjs",
+    "scripts/mcp-client-hub.mjs",
+    "scripts/office-memory.mjs",
     "scripts/office-upstream.mjs",
     "scripts/office-location.mjs",
     "scripts/workspace-*.mjs",

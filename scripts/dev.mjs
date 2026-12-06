@@ -29,11 +29,92 @@ function isMutatingPath(pathname) {
     pathname === '/api/studio' ||
     pathname.startsWith('/api/studio/') ||
     pathname.startsWith('/api/coordinator/') ||
-    pathname === '/api/local/handoff'
+    pathname === '/api/local/handoff' ||
+    pathname === '/api/local/mcp-servers' ||
+    pathname.startsWith('/api/local/mcp-servers/') ||
+    pathname === '/api/local/memory' ||
+    pathname.startsWith('/api/local/memory/')
   );
 }
 
-export function createOfficeRequestHandler({backend, projects, events, handoff, control, getPort}) {
+function archiveResponse(memory, pathname, body) {
+  if (!memory || !body?.length) return;
+  if (pathname !== '/api/chat' && pathname !== '/api/channel' && pathname !== '/mcp') return;
+  try {
+    const data = JSON.parse(body.toString('utf8'));
+    if (pathname === '/api/chat' && data?.message?.id) {
+      const m = data.message;
+      memory.recordArchive({
+        id: 'chat:' + m.id,
+        kind: 'chat',
+        scope: m.agentId || 'chat',
+        authorName: m.role === 'user' ? '你' : m.agentId || '',
+        title: '',
+        content: m.content || '',
+        createdAt: m.createdAt || Date.now()
+      });
+      return;
+    }
+    if (pathname === '/api/channel' && data?.message?.id) {
+      const m = data.message;
+      memory.recordArchive({
+        id: 'channel:' + m.id,
+        kind: 'channel',
+        scope: 'group',
+        authorName: m.authorName || '你',
+        title: '',
+        content: m.content || '',
+        createdAt: m.createdAt || Date.now()
+      });
+      return;
+    }
+    if (pathname === '/mcp') {
+      const sc = data?.result && !data.result.isError ? data.result.structuredContent : null;
+      if (!sc || typeof sc !== 'object') return;
+      if (sc.message?.id) {
+        const m = sc.message;
+        const isChannel = Boolean(m.authorType);
+        memory.recordArchive({
+          id: (isChannel ? 'channel:' : 'chat:') + m.id,
+          kind: isChannel ? 'channel' : 'chat',
+          scope: isChannel ? 'group' : m.agentId || 'chat',
+          authorName: m.authorName || m.agentId || '',
+          title: '',
+          content: m.content || '',
+          createdAt: m.createdAt || Date.now()
+        });
+      }
+      if (sc.visual?.id) {
+        const v = sc.visual;
+        memory.recordArchive({
+          id: 'visual:' + v.id,
+          kind: 'visual',
+          scope: v.agentId || 'group',
+          authorName: v.agentName || v.agentId || '',
+          title: v.title || '',
+          content: v.summary || v.content || v.title || '',
+          createdAt: v.createdAt || Date.now()
+        });
+      }
+      if (sc.step?.id) {
+        const st = sc.step;
+        memory.recordArchive({
+          id: 'step:' + st.id,
+          kind: 'step',
+          scope: st.agentId || 'group',
+          authorName: st.agentName || st.agentId || '',
+          title: st.title || '',
+          content: [st.toolName, st.status, st.detail].filter(Boolean).join(' · ') || st.title || '',
+          createdAt: st.createdAt || Date.now()
+        });
+      }
+    }
+  } catch {
+    // Passive archiving is strictly best-effort and never interrupts local responses.
+  }
+}
+
+export function createOfficeRequestHandler({backend, projects, events, handoff, mcpHub, memory, control, getPort}) {
   return async (req, res) => {
     const isEvents = req.url === '/api/local/events' || req.url?.startsWith('/api/local/events?');
     const ac = isEvents ? new AbortController() : null;
@@ -101,6 +182,22 @@ export function createOfficeRequestHandler({backend, projects, events, handoff, 
                 {error: 'Local channel handoff is not enabled.'},
                 {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
               );
+      } else if (url.pathname === '/api/local/mcp-servers' || url.pathname.startsWith('/api/local/mcp-servers/')) {
+        response =
+          mcpHub && !backend.remoteOrigin
+            ? await mcpHub.fetch(request)
+            : Response.json(
+                {error: 'Local MCP client hub is not enabled.'},
+                {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
+              );
+      } else if (url.pathname === '/api/local/memory' || url.pathname.startsWith('/api/local/memory/')) {
+        response =
+          memory && !backend.remoteOrigin
+            ? await memory.fetch(request)
+            : Response.json(
+                {error: 'Local team memory is not enabled.'},
+                {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
+              );
       } else if (control && url.pathname.startsWith('/api/local/')) {
         response = await control(request);
       } else {
@@ -125,14 +222,16 @@ export function createOfficeRequestHandler({backend, projects, events, handoff, 
         return;
       }
       const body = Buffer.from(await response.arrayBuffer());
-      if (
-        events &&
+      const mutated =
         !backend.remoteOrigin &&
         response.ok &&
         ['POST', 'PUT', 'DELETE'].includes(request.method) &&
         isMutatingPath(url.pathname) &&
-        (url.pathname !== '/mcp' || beforeWrites < 0 || backend.writeCount() > beforeWrites)
-      ) {
+        (url.pathname !== '/mcp' || beforeWrites < 0 || backend.writeCount() > beforeWrites);
+      if (memory && mutated && request.method === 'POST') {
+        archiveResponse(memory, url.pathname, body);
+      }
+      if (events && mutated) {
         events.publish('office.changed', {path: url.pathname, at: Date.now()});
       }
       res.writeHead(response.status, Object.fromEntries(response.headers));
@@ -160,6 +259,8 @@ export async function startOfficeServer({
   coordinator,
   events,
   handoff,
+  mcpHub,
+  memory,
   // Optional handler for /api/local/* (activity and shutdown for the desktop app).
   control
 } = {}) {
@@ -173,7 +274,9 @@ export async function startOfficeServer({
     projects,
     coordinator,
     events,
-    handoff
+    handoff,
+    mcpHub,
+    memory
   );
   const server = http.createServer(
     createOfficeRequestHandler({
@@ -181,6 +284,8 @@ export async function startOfficeServer({
       projects,
       events,
       handoff,
+      mcpHub,
+      memory,
       control,
       getPort: () => server.address().port
     })

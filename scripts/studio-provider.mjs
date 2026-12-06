@@ -196,7 +196,23 @@ function reportUsage(usage, onUsage) {
   if (input || output) onUsage({input, output});
 }
 
-export async function streamApi(connection, prompt, {signal, instructions = '', send = fetch, onUsage, onDelta} = {}) {
+export async function streamApi(
+  connection,
+  prompt,
+  {signal, instructions = '', send = fetch, onUsage, onDelta, tools, executeTool, onToolStep} = {}
+) {
+  if (Array.isArray(tools) && tools.length > 0 && typeof executeTool === 'function') {
+    return runApiWithTools(connection, prompt, {
+      signal,
+      instructions,
+      send,
+      onUsage,
+      onDelta,
+      tools,
+      executeTool,
+      onToolStep
+    });
+  }
   const baseUrl = validateBaseUrl(connection.baseUrl);
   const url = baseUrl + '/chat/completions';
   const origin = new URL(baseUrl).origin;
@@ -415,8 +431,115 @@ export async function streamApi(connection, prompt, {signal, instructions = '', 
   return finalContent;
 }
 
+async function runApiWithTools(
+  connection,
+  prompt,
+  {signal, instructions = '', send = fetch, onUsage, onDelta, tools, executeTool, onToolStep}
+) {
+  const messages = buildMessages(prompt, instructions);
+  const allowedToolNames = new Set(tools.map(t => t?.function?.name).filter(n => typeof n === 'string' && n));
+  const deadline = AbortSignal.timeout(240000);
+  const runSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
+  let totalInput = 0;
+  let totalOutput = 0;
+  const collectUsage = usage => {
+    if (!usage || typeof usage !== 'object') return;
+    totalInput += Math.max(0, Number(usage.prompt_tokens ?? usage.input_tokens) || 0);
+    totalOutput += Math.max(0, Number(usage.completion_tokens ?? usage.output_tokens) || 0);
+  };
+  const emitStep = step => {
+    try {
+      onToolStep?.(step);
+    } catch {
+      // Tool step observer errors must not interrupt reply generation.
+    }
+  };
+  try {
+    for (let round = 0; round < 8; round++) {
+      runSignal.throwIfAborted();
+      const data = await providerRequest(connection, '/chat/completions', {
+        signal: runSignal,
+        send,
+        timeout: 120000,
+        body: {model: connection.model, messages, tools, stream: false}
+      });
+      collectUsage(data?.usage);
+      const message = data?.choices?.[0]?.message;
+      const calls = message?.tool_calls;
+      if (!Array.isArray(calls) || !calls.length) {
+        const parsed = stripThinking(typeof message?.content === 'string' ? message.content : '');
+        const extraReasoning = readReasoning(message).trim();
+        const reasoning = [extraReasoning, parsed.reasoning].filter(Boolean).join('\n');
+        if (!parsed.content) {
+          if (parsed.unclosed) throw new ModelServiceError('模型回复中的思考块未闭合，未输出最终回复。');
+          throw new ModelServiceError('模型服务未返回文本回复，请检查模型和接口格式。');
+        }
+        onDelta?.({content: parsed.content, reasoning, contentDelta: parsed.content, reasoningDelta: reasoning});
+        return parsed.content;
+      }
+      if (
+        calls.length > 8 ||
+        calls.some(c => !c || typeof c.id !== 'string' || typeof c.function?.name !== 'string' || !c.function.name)
+      ) {
+        throw new ModelServiceError('模型返回了格式无效的工具调用。');
+      }
+      messages.push({
+        role: 'assistant',
+        content: typeof message.content === 'string' ? message.content : null,
+        tool_calls: calls
+      });
+      for (const call of calls) {
+        runSignal.throwIfAborted();
+        const toolName = call.function.name;
+        const rawArgs = call.function.arguments ?? '{}';
+        emitStep({name: toolName, status: 'started', summary: '正在调用工具 ' + toolName});
+        let output = '';
+        let failed = false;
+        if (!allowedToolNames.has(toolName)) {
+          failed = true;
+          output = '该工具未在当前授权列表中。';
+        } else {
+          try {
+            let parsedArgs = {};
+            if (typeof rawArgs === 'string' && rawArgs.trim()) {
+              parsedArgs = JSON.parse(rawArgs);
+            } else if (rawArgs && typeof rawArgs === 'object') {
+              parsedArgs = rawArgs;
+            }
+            const result = await executeTool(toolName, parsedArgs, {signal: runSignal});
+            if (typeof result === 'string') {
+              output = result;
+            } else if (result && typeof result === 'object') {
+              if (result.ok === false) failed = true;
+              output = typeof result.text === 'string' ? result.text : JSON.stringify(result);
+            } else {
+              output = String(result ?? '');
+            }
+          } catch (error) {
+            runSignal.throwIfAborted();
+            failed = true;
+            output = '工具调用失败：' + (error?.message || '未知错误');
+          }
+        }
+        const capped = output.slice(0, 20000);
+        emitStep({
+          name: toolName,
+          status: failed ? 'failed' : 'completed',
+          summary: capped.slice(0, 160)
+        });
+        messages.push({role: 'tool', tool_call_id: call.id, content: capped});
+      }
+    }
+    throw new ModelServiceError('这轮已达到外部工具调用上限，可以分步继续。');
+  } finally {
+    if (onUsage && (totalInput || totalOutput)) onUsage({input: totalInput, output: totalOutput});
+  }
+}
+
 export async function generateApi(connection, prompt, opts = {}) {
   const options = opts || {};
+  if (Array.isArray(options.tools) && options.tools.length > 0 && typeof options.executeTool === 'function')
+    return runApiWithTools(connection, prompt, options);
   if (typeof options.onDelta === 'function') return streamApi(connection, prompt, options);
   const {signal, instructions = '', send = fetch, onUsage} = options;
   const messages = buildMessages(prompt, instructions);

@@ -51,6 +51,11 @@ const panel = `
         <div class="member-color" id="studio-color-row" hidden><label>成员颜色<input id="studio-color" type="color"></label><button type="button" id="studio-reset-color">使用默认颜色</button></div>
         <button type="button" id="studio-reset-look">恢复默认外观</button>
       </fieldset>
+      <fieldset id="studio-mcp-tools" class="member-mcp-tools" hidden>
+        <legend>外部 MCP 工具授权</legend>
+        <p class="member-hint">仅勾选后的外部工具会开放给该成员调用。</p>
+        <div id="studio-mcp-list" class="member-mcp-list"></div>
+      </fieldset>
       <div id="studio-runtime" hidden><span class="member-field-title">模型</span><p id="studio-runtime-description"></p></div>
       <div id="studio-local-model" class="pi-model" hidden></div>
       <div id="studio-external-controls" hidden>
@@ -306,6 +311,45 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
   }
   // Every existing member has a desk in the scene; only free desks can be chosen.
   let savedSeat = '';
+  let mcpToolsLoaded = false;
+  if (!external && !builtin) {
+    try {
+      const res = await fetch('/api/local/mcp-servers', {
+        cache: 'no-store',
+        redirect: 'error',
+        signal: AbortSignal.timeout(4000)
+      });
+      if (res.ok && active()) {
+        const {servers = []} = await res.json();
+        const selected = new Set(Array.isArray(profile?.mcpTools) ? profile.mcpTools : []);
+        const items = [];
+        for (const s of servers) {
+          if (s.enabled === false || !Array.isArray(s.tools) || !s.tools.length) continue;
+          for (const t of s.tools) {
+            const value = `${s.id}:${t.name}`;
+            const label = document.createElement('label');
+            label.className = 'member-check member-mcp-item';
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.value = value;
+            input.checked = selected.has(value);
+            const text = document.createElement('span');
+            text.textContent = `${s.name} · ${t.name}`;
+            if (t.description) label.title = t.description;
+            label.append(input, text);
+            items.push(label);
+          }
+        }
+        if (items.length) {
+          field('mcp-list').replaceChildren(...items);
+          field('mcp-tools').hidden = false;
+          mcpToolsLoaded = true;
+        }
+      }
+    } catch {
+      /* Hosted mode or MCP Client Hub unavailable: keep hidden. */
+    }
+  }
   if (agent) {
     field('seat-label').hidden = false;
     let seats;
@@ -350,7 +394,11 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
         });
       else {
         body.instructions = field('agent-instructions').value.trim();
-        if (!builtin) body.connectionId = source.value;
+        if (!builtin) {
+          body.connectionId = source.value;
+          if (mcpToolsLoaded)
+            body.mcpTools = [...field('mcp-list').querySelectorAll('input:checked')].map(i => i.value).slice(0, 32);
+        }
       }
       const route =
         external || builtin

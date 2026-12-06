@@ -1,4 +1,5 @@
 'use strict';
+const {constants: fsConstants} = require('node:fs');
 const fs = require('node:fs/promises');
 const {createHash} = require('node:crypto');
 const {spawn} = require('node:child_process');
@@ -16,6 +17,16 @@ async function exists(file) {
   } catch (e) {
     if (e.code !== 'ENOENT') throw e;
     return false;
+  }
+}
+
+async function isExecutable(file) {
+  try {
+    await fs.access(file, fsConstants.X_OK);
+    return true;
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'EACCES') return false;
+    throw e;
   }
 }
 
@@ -135,15 +146,15 @@ async function launchOffice({
   for (const key of ['OFFICE_PI_BIN', 'OFFICE_LLAMA_BIN', 'CHROMIUM_EXECUTABLE_PATH']) {
     if (env[key]?.includes('/')) env[key] = path.resolve(configRoot, env[key]);
   }
-  env.PATH = [path.dirname(process.execPath), '/opt/homebrew/bin', '/usr/local/bin', env.PATH || '/usr/bin:/bin'].join(
-    ':'
-  );
+  const bundledNode = path.join(__dirname, 'bin', 'node');
+  const nodeExec = (await isExecutable(bundledNode)) ? bundledNode : process.execPath;
+  env.PATH = [path.dirname(nodeExec), '/opt/homebrew/bin', '/usr/local/bin', env.PATH || '/usr/bin:/bin'].join(':');
   env.OFFICE_OPEN = '0';
   env.PYTHONDONTWRITEBYTECODE = '1';
   const log = await fs.open(path.join(support, 'office.log'), 'a', 0o600);
   let child;
   try {
-    child = spawn(process.execPath, [path.join(runtime, 'scripts', 'local.mjs')], {
+    child = spawn(nodeExec, [path.join(runtime, 'scripts', 'local.mjs')], {
       cwd: runtime,
       env,
       detached: true,

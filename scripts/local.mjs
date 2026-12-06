@@ -11,6 +11,8 @@ import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
 import {createLocalEventBus} from './local-events.mjs';
 import {createChannelHandoff} from './channel-handoff.mjs';
+import {openMcpClientHub} from './mcp-client-hub.mjs';
+import {formatMemoryContext, openOfficeMemory} from './office-memory.mjs';
 import {VERSION} from '../worker/index.js';
 import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
@@ -195,6 +197,8 @@ let office,
   projects,
   coordinator,
   files,
+  mcpHub,
+  memory,
   stopPi,
   unlock,
   call,
@@ -483,6 +487,9 @@ async function startAgent(profile, connection, onStopped = () => {}) {
           })
       : undefined,
     handoff,
+    getMemoryContext: memory
+      ? queryText => formatMemoryContext(memory.relevantForPrompt(queryText, {limit: 5}))
+      : undefined,
     onStream: eventBus
       ? evt => {
           if (evt.done) {
@@ -507,31 +514,43 @@ async function startAgent(profile, connection, onStopped = () => {}) {
         }
       : undefined,
     onReady: ready.resolve,
-    generate: (prompt, {signal, useWorkspace, request, onDelta}) =>
-      connection
-        ? generateApi(connection, prompt, {
+    generate: (prompt, {signal, useWorkspace, request, onDelta, onToolStep}) => {
+      if (connection) {
+        const allowedToolIds = Array.isArray(profile.mcpTools) ? profile.mcpTools : [];
+        const tools = mcpHub && allowedToolIds.length ? mcpHub.toolsForMember(allowedToolIds) : [];
+        return generateApi(connection, prompt, {
+          signal,
+          instructions: instructions(),
+          onUsage: used => studio?.recordUsage(profile.id, used),
+          ...(onDelta ? {onDelta} : {}),
+          ...(tools.length
+            ? {
+                tools,
+                executeTool: (mappedName, args, {signal: toolSignal}) =>
+                  mcpHub.callAuthorizedTool(allowedToolIds, mappedName, args, {signal: toolSignal}),
+                onToolStep
+              }
+            : {})
+        });
+      }
+      return !model
+        ? Promise.reject(new Error('本机模型正在切换，请稍后重试。'))
+        : generatePi(prompt, {
             signal,
             instructions: instructions(),
-            onUsage: used => studio?.recordUsage(profile.id, used),
-            ...(onDelta ? {onDelta} : {})
-          })
-        : !model
-          ? Promise.reject(new Error('本机模型正在切换，请稍后重试。'))
-          : generatePi(prompt, {
-              signal,
-              instructions: instructions(),
-              env: model.env,
-              workspace: useWorkspace ? workspace : undefined,
-              allowHostRead: false,
-              nativeApps: Boolean(
-                !workspaceRoot &&
-                useWorkspace &&
-                workspace &&
-                /\b(?:TextEdit|Finder|Preview|Mac|macOS)\b|访达|文本编辑|预览(?:应用|程序|中|里|打开|查看)/i.test(
-                  request || ''
-                )
+            env: model.env,
+            workspace: useWorkspace ? workspace : undefined,
+            allowHostRead: false,
+            nativeApps: Boolean(
+              !workspaceRoot &&
+              useWorkspace &&
+              workspace &&
+              /\b(?:TextEdit|Finder|Preview|Mac|macOS)\b|访达|文本编辑|预览(?:应用|程序|中|里|打开|查看)/i.test(
+                request || ''
               )
-            }),
+            )
+          });
+    },
     onError: error => console.error(profile.name + '：' + error.message)
   }).then(() => {
     if (!lifetime.signal.aborted && !signal.aborted) throw new Error('Agent 运行已中断。');
@@ -743,6 +762,16 @@ try {
       onChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/goals', at: Date.now()})
     });
   }
+  if (!shared) {
+    mcpHub = openMcpClientHub({
+      dir: path.join(stateDir, 'studio'),
+      onChange: () => eventBus?.publish('office.changed', {path: '/api/local/mcp-servers', at: Date.now()})
+    });
+    memory = openOfficeMemory({
+      dir: stateDir,
+      onChange: () => eventBus?.publish('office.changed', {path: '/api/local/memory', at: Date.now()})
+    });
+  }
   office = await startOfficeServer({
     coordinator,
     stateDir,
@@ -751,6 +780,8 @@ try {
     projects,
     events: eventBus,
     handoff,
+    mcpHub,
+    memory,
     control: desktopControl,
     studioFetch:
       studio && (req => (call ? studio.fetch(req) : Response.json({error: '办公室正在启动。'}, {status: 503})))
@@ -798,13 +829,16 @@ try {
   handoff?.stop();
   try {
     await coordinator?.close();
-    await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.()]);
+    await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.(), mcpHub?.close()]);
     await model?.close();
   } finally {
     try {
       eventBus?.close();
       await office?.close();
     } finally {
+      try {
+        memory?.close();
+      } catch {}
       await unlock?.();
     }
   }

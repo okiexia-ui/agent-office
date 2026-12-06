@@ -43,6 +43,14 @@ node macos/smoke.mjs "release/Agent Office.app"
 
 构建时选择尚不存在的输出路径。App 使用构建机的架构和本机签名，运行程序随 App 提供。配置和日志位于 `~/Library/Application Support/Agent Office`。将 App 放到「应用程序」、「下载」或将要授权的工作区，再打开。
 
+如需在应用包内随附指定版本的 Node.js 运行时，可额外传入可选参数 `--bundle-node`（不传时构建结果与默认完全一致）：
+
+```sh
+python3 macos/build.py --output "release/Agent Office.app" --bundle-node "$(which node)"
+```
+
+传入 `--bundle-node <路径>` 后，构建脚本会将该可执行文件复制到 `Contents/Resources/bin/node`（权限 `0755` 并随包 ad-hoc 签名）。本机启动器 `Contents/Resources/start-office.cjs` 在拉起办公室服务（`scripts/local.mjs`）时会优先使用 `Contents/Resources/bin/node` 并将其目录置于子进程 `PATH` 首位，未随附时自动回退到系统 Node。原生桌面入口 `OfficeWindow` 仍按 `Info.plist` 中的 `OfficeNodePath` 或 `/opt/homebrew/bin/node`、`/usr/local/bin/node` 启动 `start-office.cjs`。
+
 ## 浏览器安装版（PWA）
 
 Agent Office 可以像应用一样安装（PWA）：出现在主屏幕、程序坞或开始菜单，在独立窗口里打开，没有浏览器地址栏。它打开的仍是你的办公室网站，登录状态、权限和数据都与网页版相同。

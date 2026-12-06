@@ -72,14 +72,15 @@ let profiles = [],
 const handoffEnabled = localConfig?.handoff === true;
 const people = () => [...state.agents, ...profiles.filter(p => !state.agents.some(a => a.id === p.id))];
 const currentAgent = () => people().find(a => a.id === current);
+const refreshOffice = async () => {
+  await loadProfiles();
+  syncTag = null;
+  await poll();
+};
 const panel = createMemberPanel({
   config: localConfig,
   select: selectConversation,
-  refresh: async () => {
-    await loadProfiles();
-    syncTag = null;
-    await poll();
-  },
+  refresh: refreshOffice,
   connect: () => $('#connect-dialog').showModal(),
   prompt: appendFilePrompt,
   openVisual: chooseVisual,
@@ -370,8 +371,10 @@ function onboarding() {
         ([key, t]) =>
           `<button data-template="${key}"><span class="template-name">${esc(t.name)}<small>${esc(t.role)}</small></span><span>创建 ↗</span></button>`
       )
-      .join('')}</div><button class="onboarding-blank" data-template="">从空白开始创建</button></div>`;
-  return `<div class="empty-chat onboarding"><span class="empty-symbol" aria-hidden="true">✳</span><h2>还没有伙伴加入</h2><p>让已经运行的 Agent 通过 MCP 连接这个办公室。它登记后会坐进左边的办公室，消息、任务和成果都在这里。</p><div class="suggestions"><button data-connect>查看连接方式 <span>↗</span></button></div></div>`;
+      .join(
+        ''
+      )}</div><div class="onboarding-links"><button type="button" class="onboarding-blank" data-template="">从空白开始创建</button><button type="button" class="onboarding-blank" data-team-presets>一键建队</button><button type="button" class="onboarding-blank" data-case-replay>观看 30 秒协作回放</button></div></div>`;
+  return `<div class="empty-chat onboarding"><span class="empty-symbol" aria-hidden="true">✳</span><h2>还没有伙伴加入</h2><p>让已经运行的 Agent 通过 MCP 连接这个办公室。它登记后会坐进左边的办公室，消息、任务和成果都在这里。</p><div class="suggestions"><button data-connect>查看连接方式 <span>↗</span></button><button type="button" data-case-replay>观看 30 秒协作回放 <span>↗</span></button></div></div>`;
 }
 // An empty private chat explains this member's state, with the next step when it cannot reply yet.
 function directEmpty(a) {
@@ -650,7 +653,7 @@ function renderMessages() {
                   ? '已回复'
                   : '已保存 · 等待回复'
               : 'Agent 回复';
-      return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${esc(m.id)}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${esc(m.id)}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
+      return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${esc(m.id)}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${!m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${esc(m.id)}" aria-label="存入团队记忆">记住</button>` : ''}${current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${esc(m.id)}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
     })
     .join('');
   syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
@@ -1126,8 +1129,38 @@ try {
 } catch {}
 $('#composer-input').value = drafts.get(current) || '';
 $('#connection-code').textContent = 'mcp_servers:\n  agent_office:\n    url: "' + location.origin + '/mcp"';
+let v3Mod;
+const loadV3 = () => (v3Mod ??= import('./v3-extras.js'));
+const closeMenu = () => ($('.office-options').open = false);
+const openPresets = () =>
+  loadV3().then(m =>
+    m.openTeamPresetsModal({
+      dialog: $('#v3-dialog'),
+      api,
+      refresh: refreshOffice,
+      notify: toast,
+      onCreateConnection: () => openStudio()
+    })
+  );
+const openReplay = () => loadV3().then(m => m.openCaseReplayModal({dialog: $('#v3-dialog')}));
+const openToolsMemory = () =>
+  loadV3().then(m => m.openToolsMemoryModal({dialog: $('#v3-dialog'), api, config: localConfig, notify: toast}));
+$('#open-team-presets').hidden = !studioMode();
+$('#open-tools-memory').hidden = !(localConfig?.mcpClient || localConfig?.memory);
+$('#open-team-presets').onclick = () => {
+  closeMenu();
+  void openPresets();
+};
+$('#open-tools-memory').onclick = () => {
+  closeMenu();
+  void openToolsMemory();
+};
+$('#open-case-replay').onclick = () => {
+  closeMenu();
+  void openReplay();
+};
 $('#open-connection-guide').onclick = () => {
-  document.querySelector('.office-options').open = false;
+  closeMenu();
   $('#connect-dialog').showModal();
 };
 $('#mcp-address').value = location.origin + '/mcp';
@@ -1244,6 +1277,32 @@ $('#message-log').onclick = e => {
   }
   if (e.target.closest('[data-connect]')) {
     $('#connect-dialog').showModal();
+    return;
+  }
+  if (e.target.closest('[data-team-presets]')) {
+    void openPresets();
+    return;
+  }
+  if (e.target.closest('[data-case-replay]')) {
+    void openReplay();
+    return;
+  }
+  const rem = e.target.closest('[data-remember]');
+  if (rem) {
+    const m = currentMessages().find(item => item.id === rem.dataset.remember);
+    if (!m?.content) return;
+    rem.disabled = true;
+    const text = String(m.content).trim();
+    const who = (m.role || m.authorType) === 'user' ? '你' : m.authorName || '伙伴';
+    api('/api/local/memory', {
+      title: `${who}：${text.replace(/\s+/g, ' ')}`.slice(0, 60),
+      content: text.slice(0, 4000),
+      source: current === 'group' ? 'channel' : 'direct',
+      pinned: true
+    })
+      .then(() => toast('已存入团队记忆'))
+      .catch(err => toast(err.message || '存入记忆失败'))
+      .finally(() => (rem.disabled = false));
     return;
   }
   if (e.target.closest('[data-member-settings]')) {

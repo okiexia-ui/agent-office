@@ -87,10 +87,21 @@ def write_icon(destination, temp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "release/Agent Office.app")
+    parser.add_argument(
+        "--bundle-node",
+        type=Path,
+        default=None,
+        help="Optional path to a Node.js executable to copy into Contents/Resources/bin/node",
+    )
     args = parser.parse_args()
     output = args.output.expanduser().absolute()
     if output.exists() or output.is_symlink() or output.suffix != ".app":
         parser.error("Choose an unused .app output path")
+    bundled_node = None
+    if args.bundle_node is not None:
+        bundled_node = args.bundle_node.expanduser().resolve()
+        if not bundled_node.is_file() or not os.access(bundled_node, os.X_OK):
+            parser.error("--bundle-node must point to an executable Node.js binary")
     node = shutil.which("node")
     if node is None:
         parser.error("Install Node.js 22.19 or later and run npm ci in this checkout")
@@ -103,6 +114,12 @@ def main():
         resources.mkdir(parents=True)
         (contents / "MacOS").mkdir()
         write_runtime(resources)
+        bundled_target = None
+        if bundled_node is not None:
+            bundled_target = resources / "bin" / "node"
+            bundled_target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled_node, bundled_target)
+            bundled_target.chmod(0o755)
         write_icon(resources / "AgentOffice.icns", temp)
         package = json.loads((ROOT / "package.json").read_text())
         with (contents / "Info.plist").open("wb") as target:
@@ -127,6 +144,8 @@ def main():
                         str(MACOS / "OfficeWindow.swift"),
                         str(MACOS / "DocumentsWorkspace.swift"), str(temp / "WorkspaceSandbox.o"),
                         "-o", str(contents / "MacOS/OfficeWindow")], check=True)
+        if bundled_target is not None:
+            subprocess.run(["codesign", "--force", "--sign", "-", str(bundled_target)], check=True)
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
         app.rename(output)

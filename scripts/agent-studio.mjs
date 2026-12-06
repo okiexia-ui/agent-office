@@ -80,6 +80,23 @@ function connectionInput(data, previous) {
   };
 }
 
+const MCP_TOOL_ID_RE = /^[a-zA-Z0-9_-]{1,64}:[a-zA-Z0-9_.:-]{1,128}$/;
+
+function checkedMcpTools(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 32) throw new StudioError('外部 MCP 工具授权最多选择 32 项。');
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || !MCP_TOOL_ID_RE.test(item)) throw new StudioError('外部 MCP 工具授权项格式无效。');
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 function visibleConnection({id, name, baseUrl, model, apiKey}) {
   return {id, name, baseUrl, model, hasKey: !!apiKey};
 }
@@ -187,7 +204,7 @@ export async function openAgentStudio({
 
   const runners = new Map();
   function visibleAgent(agent) {
-    const {id, name, role, instructions, connectionId, enabled, appearance} = agent;
+    const {id, name, role, instructions, connectionId, enabled, appearance, mcpTools} = agent;
     const {status = enabled ? 'starting' : 'disabled', error} = runners.get(id) ?? {};
     return {
       id,
@@ -197,6 +214,7 @@ export async function openAgentStudio({
       connectionId,
       enabled,
       status,
+      mcpTools: Array.isArray(mcpTools) ? mcpTools : [],
       ...(appearance ? {appearance} : {}),
       ...(error ? {error} : {}),
       ...(usage[id] ? {usage: usage[id]} : {})
@@ -348,6 +366,8 @@ export async function openAgentStudio({
         throw new StudioError('工作室已保存 16 个 Agent，已达到上限。可以编辑已有 Agent 的职责和模型。', 409);
       const connectionId = textField(fields.connectionId, '模型连接', 64);
       if (connectionId !== 'local') findRecord(data.connections, connectionId, 'API 连接');
+      const parsedMcpTools = checkedMcpTools(fields.mcpTools);
+      const mcpTools = parsedMcpTools !== undefined ? parsedMcpTools : previous?.mcpTools;
       const agent = {
         id: previous?.id ?? 'agent-' + randomUUID(),
         name: textField(fields.name, 'Agent 名称', 24),
@@ -355,6 +375,7 @@ export async function openAgentStudio({
         instructions: textField(fields.instructions, '工作指令', 6000, true),
         enabled: previous?.enabled ?? true,
         connectionId,
+        ...(mcpTools?.length ? {mcpTools} : {}),
         ...(previous?.appearance && {appearance: previous.appearance})
       };
       await save(group, agent);
