@@ -1,6 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {generateApi, listApiModels, validateBaseUrl} from '../scripts/studio-provider.mjs';
+import {
+  clearStreamOptionsCache,
+  createThinkParser,
+  generateApi,
+  listApiModels,
+  ModelServiceError,
+  streamApi,
+  stripThinking,
+  validateBaseUrl
+} from '../scripts/studio-provider.mjs';
 import {providerFor, providerGroups, providers} from '../public/model-providers.js';
 
 const connection = {baseUrl: 'https://provider.test/v1/', model: 'custom-model', apiKey: 'sample-test-credential'};
@@ -200,4 +209,368 @@ test('generation reports the tokens the service counted, in either naming', asyn
     {input: 11, output: 4},
     {input: 7, output: 2}
   ]);
+});
+
+function sseResponse(chunks, {status = 200, headers = {}} = {}) {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(typeof chunk === 'string' ? encoder.encode(chunk) : chunk);
+      }
+      controller.close();
+    }
+  });
+  return new Response(body, {status, headers: {'Content-Type': 'text/event-stream; charset=utf-8', ...headers}});
+}
+
+function sseFrame(payload) {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+test('createThinkParser and stripThinking handle case-insensitivity, multiple blocks, partial tags and unclosed blocks', () => {
+  const parser = createThinkParser();
+  const pieces = ['Hi <Th', 'inK>step 1</tHi', 'nk> mid <THINK>step 2', '</think> end <th'];
+  let content = '';
+  let reasoning = '';
+  for (const piece of pieces) {
+    const out = parser.push(piece);
+    content += out.contentDelta;
+    reasoning += out.reasoningDelta;
+  }
+  const tail = parser.flush();
+  content += tail.contentDelta;
+  reasoning += tail.reasoningDelta;
+  assert.equal(content, 'Hi  mid  end <th');
+  assert.equal(reasoning, 'step 1step 2');
+  assert.equal(tail.unclosed, false);
+
+  // Character-by-character streaming with false tag starts and Turkish dotted I (length-changing lowercase).
+  const charParser = createThinkParser();
+  const sample = 'İ 1 < 2 <thinking>keep</thinking> <think>inner </thing> ok</think> done';
+  let c2 = '';
+  let r2 = '';
+  for (const ch of sample) {
+    const out = charParser.push(ch);
+    c2 += out.contentDelta;
+    r2 += out.reasoningDelta;
+  }
+  const end2 = charParser.flush();
+  assert.equal(c2 + end2.contentDelta, 'İ 1 < 2 <thinking>keep</thinking>  done');
+  assert.equal(r2 + end2.reasoningDelta, 'inner </thing> ok');
+  assert.equal(end2.unclosed, false);
+
+  // Unclosed <think> ending on a partial closing tag fragment.
+  const unclosedParser = createThinkParser();
+  const u1 = unclosedParser.push('<think>secret</thi');
+  const u2 = unclosedParser.flush();
+  assert.equal(u1.contentDelta + u2.contentDelta, '');
+  assert.equal(u1.reasoningDelta + u2.reasoningDelta, 'secret</thi');
+  assert.equal(u2.unclosed, true);
+
+  // stripThinking convenience helper.
+  assert.deepEqual(stripThinking('<THINK>plan</think>\n\nFinal answer '), {
+    content: 'Final answer',
+    reasoning: 'plan',
+    unclosed: false
+  });
+  assert.deepEqual(stripThinking('<think>only thinking'), {
+    content: '',
+    reasoning: 'only thinking',
+    unclosed: true
+  });
+  assert.deepEqual(stripThinking(''), {content: '', reasoning: '', unclosed: false});
+});
+
+test('streamApi streams SSE deltas, reports usage, handles CRLF, partial lines and split UTF-8 bytes', async () => {
+  clearStreamOptionsCache();
+  const fullStream = [
+    ': OPENROUTER PROCESSING\r\n\r\n',
+    'data: {"choices":[{"delta":{"content":"你好"}}]}\r\n\r\n',
+    'data: {"choices":[{"delta":{"content":"，世界！"}}]}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":6}}\n\n',
+    'data: [DONE]\n\n'
+  ].join('');
+  // Slice the UTF-8 byte stream into small 5-byte chunks so multi-byte Chinese characters and SSE lines split mid-sequence.
+  const rawBytes = new TextEncoder().encode(fullStream);
+  const byteChunks = [];
+  for (let i = 0; i < rawBytes.length; i += 5) byteChunks.push(rawBytes.slice(i, i + 5));
+
+  const deltas = [];
+  const usages = [];
+  const answer = await streamApi(connection, 'hello', {
+    instructions: 'be brief',
+    send: async (url, req) => {
+      assert.equal(url, 'https://provider.test/v1/chat/completions');
+      assert.equal(req.method, 'POST');
+      assert.equal(req.redirect, 'manual');
+      assert.equal(req.headers.Authorization, 'Bearer sample-test-credential');
+      assert.equal(req.headers['Content-Type'], 'application/json');
+      assert.deepEqual(JSON.parse(req.body), {
+        model: 'custom-model',
+        messages: [
+          {role: 'system', content: 'be brief'},
+          {role: 'user', content: 'hello'}
+        ],
+        stream: true,
+        stream_options: {include_usage: true}
+      });
+      return sseResponse(byteChunks);
+    },
+    onDelta: d => deltas.push(d),
+    onUsage: u => usages.push(u)
+  });
+
+  assert.equal(answer, '你好，世界！');
+  assert.deepEqual(usages, [{input: 15, output: 6}]);
+  assert.deepEqual(deltas, [
+    {content: '你好', reasoning: '', contentDelta: '你好', reasoningDelta: ''},
+    {content: '你好，世界！', reasoning: '', contentDelta: '，世界！', reasoningDelta: ''}
+  ]);
+});
+
+test('streamApi extracts reasoning_content, reasoning and split <think> tags across SSE chunks', async () => {
+  clearStreamOptionsCache();
+  const deltas = [];
+  const answer = await streamApi(connection, 'solve', {
+    send: async () =>
+      sseResponse([
+        sseFrame({choices: [{delta: {reasoning_content: 'first '}}]}),
+        sseFrame({choices: [{delta: {reasoning: 'second '}}]}),
+        sseFrame({choices: [{delta: {content: '<th'}}]}),
+        sseFrame({choices: [{delta: {content: 'ink>third</thi'}}]}),
+        sseFrame({choices: [{delta: {content: 'nk>\n\nAnswer'}}]}),
+        sseFrame({choices: [{delta: {content: ' ready'}}]}),
+        'data: [DONE]\n\n'
+      ]),
+    onDelta: d => deltas.push(d)
+  });
+
+  assert.equal(answer, 'Answer ready');
+  assert.equal(deltas.at(-1).reasoning, 'first second third');
+  assert.equal(deltas.at(-1).content, '\n\nAnswer ready');
+  assert.equal(deltas.map(d => d.reasoningDelta).join(''), 'first second third');
+  assert.equal(deltas.map(d => d.contentDelta).join(''), '\n\nAnswer ready');
+});
+
+test('streamApi throws ModelServiceError on unclosed <think> without visible content or empty output', async () => {
+  clearStreamOptionsCache();
+  await assert.rejects(
+    streamApi(connection, 'think forever', {
+      send: async () =>
+        sseResponse([
+          sseFrame({choices: [{delta: {content: '<think>still thinking...'}}]}),
+          sseFrame({choices: [{delta: {content: '</thi'}}]}),
+          'data: [DONE]\n\n'
+        ])
+    }),
+    err => err instanceof ModelServiceError && !err.message.includes(connection.apiKey)
+  );
+
+  await assert.rejects(
+    streamApi(connection, 'empty', {
+      send: async () =>
+        sseResponse([sseFrame({choices: [{delta: {content: '<think>done</think>   '}}]}), 'data: [DONE]\n\n'])
+    }),
+    err => err instanceof ModelServiceError
+  );
+});
+
+test('streamApi retries without stream_options on HTTP 400/422 and caches incompatible origins', async () => {
+  clearStreamOptionsCache();
+  for (const [status, origin] of [
+    [400, 'https://strict-400.test/v1'],
+    [422, 'https://strict-422.test/v1']
+  ]) {
+    const conn = {baseUrl: origin, model: 'm', apiKey: 'k'};
+    const bodies = [];
+    const send = async (_url, req) => {
+      const parsed = JSON.parse(req.body);
+      bodies.push(parsed);
+      if (parsed.stream_options) return new Response('unsupported stream_options', {status});
+      return sseResponse([sseFrame({choices: [{delta: {content: 'ok'}}]}), 'data: [DONE]\n\n']);
+    };
+
+    assert.equal(await streamApi(conn, 'first', {send}), 'ok');
+    assert.equal(bodies.length, 2);
+    assert.deepEqual(bodies[0].stream_options, {include_usage: true});
+    assert.equal('stream_options' in bodies[1], false);
+
+    // Second call to the same origin skips stream_options immediately (cached).
+    assert.equal(await streamApi(conn, 'second', {send}), 'ok');
+    assert.equal(bodies.length, 3);
+    assert.equal('stream_options' in bodies[2], false);
+  }
+
+  // If retry also returns 400, do not poison the origin cache.
+  clearStreamOptionsCache();
+  const badConn = {baseUrl: 'https://bad-model.test/v1', model: 'typo', apiKey: 'k'};
+  let attempts = 0;
+  await assert.rejects(
+    streamApi(badConn, 'hi', {
+      send: async () => {
+        attempts++;
+        return new Response(connection.apiKey, {status: 400});
+      }
+    }),
+    err => err instanceof ModelServiceError && err.status === 400 && !err.message.includes(connection.apiKey)
+  );
+  assert.equal(attempts, 2);
+
+  let sawStreamOptions = false;
+  await streamApi({...badConn, model: 'fixed'}, 'hi', {
+    send: async (_url, req) => {
+      sawStreamOptions = Boolean(JSON.parse(req.body).stream_options);
+      return sseResponse([sseFrame({choices: [{delta: {content: 'ok'}}]}), 'data: [DONE]\n\n']);
+    }
+  });
+  assert.equal(sawStreamOptions, true);
+  clearStreamOptionsCache();
+});
+
+test('streamApi falls back cleanly when gateway returns application/json instead of SSE', async () => {
+  clearStreamOptionsCache();
+  const deltas = [];
+  const usages = [];
+  const answer = await streamApi(connection, 'hi', {
+    send: async () =>
+      Response.json({
+        choices: [{message: {content: ' <think>plan</think>\n\n收到。 ', reasoning_content: 'pre'}}],
+        usage: {prompt_tokens: 9, completion_tokens: 3}
+      }),
+    onDelta: d => deltas.push(d),
+    onUsage: u => usages.push(u)
+  });
+
+  assert.equal(answer, '收到。');
+  assert.deepEqual(usages, [{input: 9, output: 3}]);
+  assert.deepEqual(deltas, [
+    {content: '收到。', reasoning: 'pre\nplan', contentDelta: '收到。', reasoningDelta: 'pre\nplan'}
+  ]);
+
+  await assert.rejects(
+    streamApi(connection, 'hi', {
+      send: async () => Response.json({choices: [{message: {content: '<think>unclosed'}}]})
+    }),
+    err => err instanceof ModelServiceError
+  );
+});
+
+test('streamApi enforces the 4 MiB decoded byte cap and respects AbortSignal before and during streaming', async () => {
+  clearStreamOptionsCache();
+  const huge = new Uint8Array(4 * 1024 * 1024 + 16).fill(97);
+  await assert.rejects(
+    streamApi(connection, 'big', {
+      send: async () => sseResponse([huge])
+    }),
+    err => err instanceof ModelServiceError && err.message.includes('4 MiB')
+  );
+
+  // Already aborted before send.
+  await assert.rejects(
+    streamApi(connection, 'hi', {
+      signal: AbortSignal.abort(),
+      send: () => assert.fail('should not call send when already aborted')
+    }),
+    {name: 'AbortError'}
+  );
+
+  // Aborted mid-stream while waiting on the next chunk.
+  const ac = new AbortController();
+  const seen = [];
+  let releaseSecond;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(sseFrame({choices: [{delta: {content: 'partial'}}]})));
+    },
+    pull() {
+      return new Promise(resolve => {
+        releaseSecond = resolve;
+      });
+    }
+  });
+  await assert.rejects(
+    streamApi(connection, 'mid-abort', {
+      signal: ac.signal,
+      send: async () => new Response(body, {headers: {'Content-Type': 'text/event-stream'}}),
+      onDelta: d => {
+        seen.push(d.content);
+        ac.abort();
+      }
+    }),
+    {name: 'AbortError'}
+  );
+  releaseSecond?.();
+  assert.deepEqual(seen, ['partial']);
+});
+
+test('generateApi delegates to streamApi when onDelta is provided and preserves non-streaming otherwise', async () => {
+  clearStreamOptionsCache();
+  const deltas = [];
+  const usages = [];
+  let sentBody;
+  const streamed = await generateApi(connection, 'stream me', {
+    instructions: 'be helpful',
+    send: async (_url, req) => {
+      sentBody = JSON.parse(req.body);
+      return sseResponse([
+        sseFrame({choices: [{delta: {content: '<think>ok</think>Hello'}}]}),
+        sseFrame({choices: [{delta: {content: ' world'}}], usage: {input_tokens: 5, output_tokens: 2}}),
+        'data: [DONE]\n\n'
+      ]);
+    },
+    onDelta: d => deltas.push(d),
+    onUsage: u => usages.push(u)
+  });
+
+  assert.equal(sentBody.stream, true);
+  assert.deepEqual(sentBody.stream_options, {include_usage: true});
+  assert.equal(streamed, 'Hello world');
+  assert.deepEqual(usages, [{input: 5, output: 2}]);
+  assert.equal(deltas.at(-1).reasoning, 'ok');
+  assert.equal(deltas.at(-1).content, 'Hello world');
+});
+
+test('streamApi handles EOF without [DONE] or trailing newline and hides upstream errors and keys', async () => {
+  clearStreamOptionsCache();
+  const answer = await streamApi(connection, 'eof', {
+    send: async () => sseResponse(['data: {"choices":[{"delta":{"content":"tail without newline"}}]}'])
+  });
+  assert.equal(answer, 'tail without newline');
+
+  for (const status of [307, 401, 403, 429, 500]) {
+    await assert.rejects(
+      streamApi(connection, 'err', {
+        send: async () => new Response(connection.apiKey, {status, headers: {location: 'https://other.test'}})
+      }),
+      err =>
+        err instanceof ModelServiceError &&
+        err.message.includes(String(status)) &&
+        !err.message.includes(connection.apiKey)
+    );
+  }
+
+  await assert.rejects(
+    streamApi(connection, 'stream-err', {
+      send: async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error(connection.apiKey));
+            }
+          }),
+          {headers: {'Content-Type': 'text/event-stream'}}
+        )
+    }),
+    err => err instanceof ModelServiceError && !err.message.includes(connection.apiKey)
+  );
+
+  await assert.rejects(
+    streamApi({baseUrl: 'http://127.0.0.1:11434/v1', model: 'llama'}, 'hi', {
+      send: async () => {
+        throw new TypeError('fetch failed');
+      }
+    }),
+    /连不上本机 127\.0\.0\.1:11434 上的模型服务/
+  );
 });

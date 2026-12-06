@@ -581,3 +581,202 @@ test('managed writer submits a versioned briefing draft; missing transport never
   assert.equal(b.approvedVersion, 1);
   assert.match(b.failure.reason, /投递渠道/);
 });
+
+test('subscribeWake wakes the runner immediately instead of waiting for pollMs and cleans up on exit', async () => {
+  const {office, human} = await fixture();
+  const controller = new AbortController();
+  let wake = null;
+  let subscribed = 0;
+  let unsubscribed = 0;
+  const ready = Promise.withResolvers();
+  const polled = Promise.withResolvers();
+  let polls = 0;
+  const deadline = setTimeout(() => controller.abort(new Error('Wake test timed out')), 3000);
+  const runner = runOfficePi({
+    signal: controller.signal,
+    pollMs: 30000,
+    subscribeWake: cb => {
+      subscribed++;
+      wake = cb;
+      return () => {
+        unsubscribed++;
+      };
+    },
+    onReady: () => ready.resolve(),
+    call: async (name, args) => {
+      const value = await office(name, args);
+      if (name === 'office_get_state') {
+        polls++;
+        if (polls === 1) polled.resolve();
+      }
+      if (name === 'office_reply_message') controller.abort();
+      return value;
+    },
+    generate: async () => 'instant reply'
+  });
+
+  try {
+    await ready.promise;
+    await polled.promise;
+    await delay(10);
+    assert.equal(subscribed, 1);
+    assert.equal(typeof wake, 'function');
+
+    const started = Date.now();
+    await human('chat', {agentId: agent_id, requestId: 'wake_1', content: 'ping'});
+    wake();
+    await runner;
+    const elapsed = Date.now() - started;
+
+    assert.notEqual(controller.signal.reason?.message, 'Wake test timed out');
+    assert.ok(elapsed < 2000, `expected immediate wake, took ${elapsed}ms`);
+    assert.equal(unsubscribed, 1);
+    const {messages} = await office('office_get_messages', {agent_id});
+    assert.equal(messages[1].content, 'instant reply');
+  } finally {
+    clearTimeout(deadline);
+    controller.abort();
+    await runner.catch(() => {});
+  }
+});
+
+test('onStream emits throttled private and channel deltas without persisting partial drafts, skips tasks/visuals, and closes on error', async () => {
+  const {office, human} = await fixture();
+  const dm = await human('chat', {agentId: agent_id, requestId: 'stream_dm', content: '解释一下流式输出'});
+  const mention = await human('channel', {
+    requestId: 'stream_group',
+    content: '群里同步进度',
+    mentions: [agent_id]
+  });
+  const visualMsg = await human('chat', {
+    agentId: agent_id,
+    requestId: 'stream_visual',
+    content: '/visual document 发布文档'
+  });
+  const failDm = await human('chat', {agentId: agent_id, requestId: 'stream_fail', content: '触发中断'});
+  const {task} = await office('office_create_task', {agent_id, request_id: 'stream_task', title: '后台任务'});
+
+  const events = [];
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(new Error('Stream test timed out')), 4000);
+  const errors = [];
+  let nonStreamCallsChecked = 0;
+
+  try {
+    await runOfficePi({
+      signal: controller.signal,
+      pollMs: 1,
+      onStream: evt => events.push(evt),
+      onError: e => errors.push(e.message),
+      call: async (name, args) => {
+        const value = await office(name, args);
+        if (
+          name === 'office_get_state' &&
+          !value.chatPending[agent_id] &&
+          !value.channelPending[agent_id] &&
+          value.tasks.find(t => t.id === task.id).status === 'done'
+        )
+          controller.abort();
+        return value;
+      },
+      generate: async (prompt, {onDelta}) => {
+        if (prompt.includes('共享成果区')) {
+          assert.equal(onDelta, undefined, 'visual replies must not stream raw JSON');
+          nonStreamCallsChecked++;
+          return '{"title":"流式说明","content":"文档正文"}';
+        }
+        if (prompt.includes('后台任务')) {
+          assert.equal(onDelta, undefined, 'task replies must not stream raw JSON');
+          nonStreamCallsChecked++;
+          return '{"status":"done","result":"已完成后台任务"}';
+        }
+        assert.equal(typeof onDelta, 'function');
+        const current = JSON.parse(prompt.split('\n').at(-1)).message;
+        if (current === '解释一下流式输出') {
+          // First delta emits immediately; partial draft must not be persisted to state.json.
+          onDelta({content: '', reasoning: '先整理要点'});
+          const midMessages = (await office('office_get_messages', {agent_id})).messages;
+          assert.equal(
+            midMessages.some(m => m.id === dm.id && m.replyId),
+            false,
+            'partial streaming drafts must never be written to state.json'
+          );
+          // Rapid deltas within the 80ms throttle window should coalesce.
+          onDelta({content: '流式', reasoning: '先整理要点'});
+          onDelta({content: '流式输出', reasoning: '先整理要点'});
+          onDelta({content: '流式输出可以', reasoning: '先整理要点'});
+          await delay(95);
+          onDelta({content: '流式输出可以逐字显示。', reasoning: '先整理要点'});
+          return '流式输出可以逐字显示。';
+        }
+        if (current === '群里同步进度') {
+          onDelta({content: '群聊正在流式回复', reasoning: ''});
+          return '群聊正在流式回复';
+        }
+        if (current === '触发中断') {
+          onDelta({content: '部分内容', reasoning: ''});
+          throw new Error('upstream stream reset');
+        }
+        return 'ok';
+      }
+    });
+    assert.notEqual(controller.signal.reason?.message, 'Stream test timed out');
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  assert.equal(nonStreamCallsChecked, 2);
+  assert.deepEqual(errors, ['upstream stream reset']);
+
+  // Private DM deltas: first emitted immediately, rapid deltas throttled, final done=true emitted.
+  const dmEvents = events.filter(e => e.messageId === dm.id);
+  const dmDeltas = dmEvents.filter(e => !e.done);
+  assert.ok(dmDeltas.length >= 2 && dmDeltas.length < 5, `expected throttled deltas, got ${dmDeltas.length}`);
+  assert.deepEqual(dmDeltas[0], {
+    scope: agent_id,
+    agentId: agent_id,
+    agentName: 'Pi（本机）',
+    messageId: dm.id,
+    content: '',
+    reasoning: '先整理要点',
+    done: false
+  });
+  assert.equal(dmDeltas.at(-1).content, '流式输出可以逐字显示。');
+  assert.deepEqual(dmEvents.at(-1), {
+    scope: agent_id,
+    agentId: agent_id,
+    agentName: 'Pi（本机）',
+    messageId: dm.id,
+    done: true
+  });
+
+  // Group channel deltas use scope: 'group'.
+  const groupEvents = events.filter(e => e.messageId === mention.id);
+  assert.equal(groupEvents.length, 2);
+  assert.equal(groupEvents[0].scope, 'group');
+  assert.equal(groupEvents[0].content, '群聊正在流式回复');
+  assert.equal(groupEvents[0].done, false);
+  assert.deepEqual(groupEvents[1], {
+    scope: 'group',
+    agentId: agent_id,
+    agentName: 'Pi（本机）',
+    messageId: mention.id,
+    done: true
+  });
+
+  // Visual & task must emit zero stream events.
+  assert.equal(events.filter(e => e.messageId === visualMsg.id || e.messageId === task.id).length, 0);
+
+  // Error after delta started still emits done: true so the UI cleans up the partial bubble.
+  const failEvents = events.filter(e => e.messageId === failDm.id);
+  assert.equal(failEvents.length, 2);
+  assert.equal(failEvents[0].done, false);
+  assert.equal(failEvents[0].content, '部分内容');
+  assert.deepEqual(failEvents[1], {
+    scope: agent_id,
+    agentId: agent_id,
+    agentName: 'Pi（本机）',
+    messageId: failDm.id,
+    done: true
+  });
+});

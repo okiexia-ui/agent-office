@@ -27,7 +27,7 @@ const methods = new Map([
   ['/api/visuals', ['GET']]
 ]);
 
-export function localRequest(req, port) {
+export function localRequest(req, port, signal) {
   // req.url must be an origin-relative path. Use the validated Host for same-origin
   // checks so browsers can use either localhost or 127.0.0.1.
   const host = req.headers.host;
@@ -40,6 +40,7 @@ export function localRequest(req, port) {
   return new Request(new URL(req.url, base), {
     method,
     headers: req.headers,
+    ...(signal ? {signal} : {}),
     ...(['GET', 'HEAD'].includes(method) ? {} : {body: req, duplex: 'half'})
   });
 }
@@ -179,19 +180,36 @@ export async function localBackend(
   studioFetch,
   memberFiles,
   projects,
-  coordinator
+  coordinator,
+  events = null
 ) {
   const remote = createOfficeUpstream(env);
+  let writes = 0;
+  const rawBucket = remote ? null : await localBucket(dataDir);
+  const bucket =
+    rawBucket &&
+    Object.assign({}, rawBucket, {
+      async put(...args) {
+        const result = await rawBucket.put(...args);
+        if (result) writes++;
+        return result;
+      },
+      async delete(...args) {
+        await rawBucket.delete(...args);
+        writes++;
+      }
+    });
   const bindings = remote
     ? {}
     : {
-        BUCKET: await localBucket(dataDir),
+        BUCKET: bucket,
         OFFICE_LOCAL: true,
         PI_OFFICE: env.OFFICE_PI_LOCAL === '1',
         OFFICE_PROJECT_BRIEF: projects?.briefForTask
       };
   return {
     remoteOrigin: remote?.origin,
+    writeCount: () => writes,
     setAgentEnabled: (id, enabled, profile) => setManagedAgentEnabled(bindings, id, enabled, profile),
     setMemberProfile: (id, profile) => setOfficeMemberProfile(bindings, id, profile),
     setMemberSeat: (id, seatId) => setOfficeMemberSeat(bindings, id, seatId),
@@ -209,7 +227,8 @@ export async function localBackend(
               ...(env.OFFICE_WORKSPACE_ROOT && !remote ? {workspaceRoot: env.OFFICE_WORKSPACE_ROOT} : {}),
               ...(coordinator && !remote ? {coordinator: true} : {}),
               ...(env.OFFICE_DESKTOP_RUNTIME && !remote ? {desktopRuntime: env.OFFICE_DESKTOP_RUNTIME} : {}),
-              ...(memberFiles && !remote ? {fileTools: true} : {})
+              ...(memberFiles && !remote ? {fileTools: true} : {}),
+              ...(events && !remote ? {events: true} : {})
             })
           : response({error: 'Method not allowed.'}, 405);
       if (path.startsWith('/api/coordinator/'))

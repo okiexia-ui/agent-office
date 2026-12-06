@@ -81,6 +81,113 @@ export async function providerRequest(connection, route, {signal, send, body, ti
   }
 }
 
+const STREAM_LIMIT = 4 * 1024 * 1024;
+const OPEN_THINK = '<think>';
+const CLOSE_THINK = '</think>';
+const OPEN_THINK_RE = /<think>/i;
+const CLOSE_THINK_RE = /<\/think>/i;
+const NO_STREAM_OPTIONS = new Set();
+
+export function clearStreamOptionsCache() {
+  NO_STREAM_OPTIONS.clear();
+}
+
+export function createThinkParser() {
+  let inThink = false;
+  let pending = '';
+
+  return {
+    push(chunk) {
+      if (typeof chunk !== 'string' || !chunk) return {contentDelta: '', reasoningDelta: ''};
+      let buf = pending + chunk;
+      pending = '';
+      let contentDelta = '';
+      let reasoningDelta = '';
+
+      while (buf.length) {
+        const match = (inThink ? CLOSE_THINK_RE : OPEN_THINK_RE).exec(buf);
+        if (match) {
+          if (match.index > 0) {
+            const text = buf.slice(0, match.index);
+            if (inThink) reasoningDelta += text;
+            else contentDelta += text;
+          }
+          inThink = !inThink;
+          buf = buf.slice(match.index + match[0].length);
+          continue;
+        }
+
+        const target = inThink ? CLOSE_THINK : OPEN_THINK;
+        const lastLt = buf.lastIndexOf('<');
+        if (lastLt !== -1) {
+          const tail = buf.slice(lastLt);
+          if (tail.length < target.length && /^[</a-z]+$/i.test(tail) && target.startsWith(tail.toLowerCase())) {
+            if (lastLt > 0) {
+              const text = buf.slice(0, lastLt);
+              if (inThink) reasoningDelta += text;
+              else contentDelta += text;
+            }
+            pending = tail;
+            break;
+          }
+        }
+
+        if (inThink) reasoningDelta += buf;
+        else contentDelta += buf;
+        break;
+      }
+
+      return {contentDelta, reasoningDelta};
+    },
+    flush() {
+      const rest = pending;
+      pending = '';
+      return inThink
+        ? {contentDelta: '', reasoningDelta: rest, unclosed: true}
+        : {contentDelta: rest, reasoningDelta: '', unclosed: false};
+    }
+  };
+}
+
+export function stripThinking(text) {
+  if (typeof text !== 'string' || !text) return {content: '', reasoning: '', unclosed: false};
+  const parser = createThinkParser();
+  const a = parser.push(text);
+  const b = parser.flush();
+  return {
+    content: (a.contentDelta + b.contentDelta).trim(),
+    reasoning: (a.reasoningDelta + b.reasoningDelta).trim(),
+    unclosed: b.unclosed
+  };
+}
+
+function readReasoning(part) {
+  if (typeof part?.reasoning_content === 'string' && part.reasoning_content) return part.reasoning_content;
+  if (typeof part?.reasoning === 'string' && part.reasoning) return part.reasoning;
+  return '';
+}
+
+function buildMessages(prompt, instructions) {
+  const messages = [];
+  if (instructions.trim()) messages.push({role: 'system', content: instructions});
+  messages.push({role: 'user', content: prompt});
+  return messages;
+}
+
+function checkAbort(signal, deadline) {
+  signal?.throwIfAborted();
+  if (deadline.aborted) throw new ModelServiceError('模型服务请求超时，请稍后重试。');
+}
+
+function wrapTransportError(error, {url, signal, deadline}) {
+  checkAbort(signal, deadline);
+  if (error instanceof ModelServiceError) return error;
+  const {hostname, host} = new URL(url);
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(hostname))
+    return new ModelServiceError(`连不上本机 ${host} 上的模型服务。请确认 Ollama、LM Studio 等服务已经启动。`);
+  return new ModelServiceError('连接模型服务失败，请检查 API 地址和网络。');
+}
+
 // Token counts the service reports for one request (OpenAI-style or input/output names).
 function reportUsage(usage, onUsage) {
   if (!onUsage || !usage || typeof usage !== 'object') return;
@@ -89,10 +196,230 @@ function reportUsage(usage, onUsage) {
   if (input || output) onUsage({input, output});
 }
 
-export async function generateApi(connection, prompt, {signal, instructions = '', send = fetch, onUsage} = {}) {
-  const messages = [];
-  if (instructions.trim()) messages.push({role: 'system', content: instructions});
-  messages.push({role: 'user', content: prompt});
+export async function streamApi(connection, prompt, {signal, instructions = '', send = fetch, onUsage, onDelta} = {}) {
+  const baseUrl = validateBaseUrl(connection.baseUrl);
+  const url = baseUrl + '/chat/completions';
+  const origin = new URL(baseUrl).origin;
+  const messages = buildMessages(prompt, instructions);
+  const deadline = AbortSignal.timeout(120000);
+  const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  signal?.throwIfAborted();
+
+  const sendStreamRequest = async includeStreamOptions => {
+    const body = {
+      model: connection.model,
+      messages,
+      stream: true,
+      ...(includeStreamOptions && {stream_options: {include_usage: true}})
+    };
+    try {
+      return await send(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+          ...(connection.apiKey && {Authorization: 'Bearer ' + connection.apiKey})
+        },
+        body: JSON.stringify(body),
+        redirect: 'manual',
+        signal: requestSignal
+      });
+    } catch (error) {
+      throw wrapTransportError(error, {url, signal, deadline});
+    }
+  };
+
+  const useStreamOptions = !NO_STREAM_OPTIONS.has(origin);
+  let response = await sendStreamRequest(useStreamOptions);
+  if (!response.ok && useStreamOptions && (response.status === 400 || response.status === 422)) {
+    await response.body?.cancel().catch(() => {});
+    checkAbort(signal, deadline);
+    response = await sendStreamRequest(false);
+    if (response.ok) NO_STREAM_OPTIONS.add(origin);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw httpError(response.status);
+  }
+
+  const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    let data;
+    try {
+      data = await readJson(response, STREAM_LIMIT);
+    } catch (error) {
+      throw wrapTransportError(error, {url, signal, deadline});
+    }
+    reportUsage(data?.usage, onUsage);
+    const message = data?.choices?.[0]?.message;
+    const parsed = stripThinking(typeof message?.content === 'string' ? message.content : '');
+    const extraReasoning = readReasoning(message).trim();
+    const reasoning = [extraReasoning, parsed.reasoning].filter(Boolean).join('\n');
+    if (!parsed.content) {
+      if (parsed.unclosed) throw new ModelServiceError('模型回复中的思考块未闭合，未输出最终回复。');
+      throw new ModelServiceError('模型服务未返回文本回复，请检查模型和接口格式。');
+    }
+    onDelta?.({content: parsed.content, reasoning, contentDelta: parsed.content, reasoningDelta: reasoning});
+    return parsed.content;
+  }
+
+  if (!response.body) throw new ModelServiceError('模型服务返回了空响应。');
+
+  const thinkParser = createThinkParser();
+  const decoder = new TextDecoder('utf-8');
+  let content = '';
+  let reasoning = '';
+  let bytes = 0;
+  let buffer = '';
+  let pendingData = [];
+  let done = false;
+
+  const processFrame = frame => {
+    if (!frame || typeof frame !== 'object') return;
+    reportUsage(frame.usage, onUsage);
+    const delta = frame.choices?.[0]?.delta;
+    if (!delta || typeof delta !== 'object') return;
+    const rawReasoning = readReasoning(delta);
+    const rawContent = typeof delta.content === 'string' ? delta.content : '';
+    const parsed = rawContent ? thinkParser.push(rawContent) : {contentDelta: '', reasoningDelta: ''};
+    const reasoningDelta = rawReasoning + parsed.reasoningDelta;
+    const contentDelta = parsed.contentDelta;
+    if (contentDelta || reasoningDelta) {
+      content += contentDelta;
+      reasoning += reasoningDelta;
+      onDelta?.({content, reasoning, contentDelta, reasoningDelta});
+    }
+  };
+
+  const flushPendingData = () => {
+    if (!pendingData.length) return;
+    const joined = pendingData.join('\n').trim();
+    pendingData = [];
+    if (!joined || joined === '[DONE]') return;
+    try {
+      processFrame(JSON.parse(joined));
+    } catch {
+      // Ignore malformed SSE event payloads.
+    }
+  };
+
+  const handleLine = line => {
+    if (!line) {
+      flushPendingData();
+      return false;
+    }
+    if (line.startsWith(':') || !line.startsWith('data:')) return false;
+    let payload = line.slice(5);
+    if (payload.startsWith(' ')) payload = payload.slice(1);
+    const trimmed = payload.trim();
+    if (trimmed === '[DONE]') {
+      flushPendingData();
+      return true;
+    }
+    if (!pendingData.length) {
+      if (!trimmed) return false;
+      try {
+        processFrame(JSON.parse(trimmed));
+        return false;
+      } catch {
+        pendingData.push(payload);
+        return false;
+      }
+    }
+    pendingData.push(payload);
+    return false;
+  };
+
+  const reader = response.body.getReader();
+  let eof = false;
+  const onAbort = () => {
+    reader.cancel(requestSignal.reason).catch(() => {});
+  };
+  requestSignal.addEventListener('abort', onAbort, {once: true});
+  try {
+    while (!done) {
+      checkAbort(signal, deadline);
+      let chunk;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        throw wrapTransportError(error, {url, signal, deadline});
+      }
+      checkAbort(signal, deadline);
+      if (chunk.done) {
+        eof = true;
+        break;
+      }
+      const value = chunk.value;
+      const chunkBytes = typeof value === 'string' ? Buffer.byteLength(value) : value.byteLength;
+      bytes += chunkBytes;
+      if (bytes > STREAM_LIMIT) {
+        throw new ModelServiceError(`模型服务的响应超过了 ${STREAM_LIMIT / 1024 / 1024} MiB。`);
+      }
+      buffer += typeof value === 'string' ? value : decoder.decode(value, {stream: true});
+      let nl;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        let line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (line.endsWith('\r')) line = line.slice(0, -1);
+        if (handleLine(line)) {
+          done = true;
+          break;
+        }
+      }
+    }
+  } finally {
+    requestSignal.removeEventListener('abort', onAbort);
+    if (!eof) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+
+  if (!done) {
+    buffer += decoder.decode();
+    let nl;
+    while ((nl = buffer.indexOf('\n')) !== -1) {
+      let line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (line.endsWith('\r')) line = line.slice(0, -1);
+      if (handleLine(line)) {
+        done = true;
+        break;
+      }
+    }
+    if (!done && buffer.length) {
+      const line = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+      handleLine(line);
+    }
+    flushPendingData();
+  }
+
+  const tail = thinkParser.flush();
+  if (tail.contentDelta || tail.reasoningDelta) {
+    content += tail.contentDelta;
+    reasoning += tail.reasoningDelta;
+    if (!tail.unclosed || content.trim()) {
+      onDelta?.({
+        content,
+        reasoning,
+        contentDelta: tail.contentDelta,
+        reasoningDelta: tail.reasoningDelta
+      });
+    }
+  }
+
+  const finalContent = content.trim();
+  if (!finalContent) {
+    if (tail.unclosed) throw new ModelServiceError('模型回复中的思考块未闭合，未输出最终回复。');
+    throw new ModelServiceError('模型服务未返回文本回复，请检查模型和接口格式。');
+  }
+  return finalContent;
+}
+
+export async function generateApi(connection, prompt, opts = {}) {
+  const options = opts || {};
+  if (typeof options.onDelta === 'function') return streamApi(connection, prompt, options);
+  const {signal, instructions = '', send = fetch, onUsage} = options;
+  const messages = buildMessages(prompt, instructions);
   const data = await providerRequest(connection, '/chat/completions', {
     signal,
     send,

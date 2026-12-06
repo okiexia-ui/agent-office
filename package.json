@@ -33,6 +33,7 @@
     "scripts/dev.mjs",
     "scripts/coordinator-*.mjs",
     "scripts/local.mjs",
+    "scripts/local-events.mjs",
     "scripts/local-bucket.mjs",
     "scripts/office-upstream.mjs",
     "scripts/office-location.mjs",

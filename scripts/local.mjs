@@ -9,6 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
+import {createLocalEventBus} from './local-events.mjs';
 import {VERSION} from '../worker/index.js';
 import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
@@ -81,6 +82,7 @@ const env = {...process.env, OFFICE_PI_LOCAL: '1'};
 const workspaceRoot = env.OFFICE_WORKSPACE_ROOT ? await fs.realpath(env.OFFICE_WORKSPACE_ROOT) : null;
 if (workspaceRoot) env.OFFICE_WORKSPACE_ROOT = workspaceRoot;
 const shared = process.argv.includes('--shared');
+const eventBus = shared ? null : createLocalEventBus();
 if (shared && !env.OFFICE_REMOTE_ORIGIN)
   throw new Error('共享模式需要设置 OFFICE_REMOTE_ORIGIN 和 AGENT_OFFICE_TOKEN。');
 if (!shared) {
@@ -467,13 +469,43 @@ async function startAgent(profile, connection, onStopped = () => {}) {
     guardVisualTasks,
     visualsEnabled,
     reportVisualSteps,
+    subscribeWake: eventBus
+      ? cb =>
+          eventBus.subscribe(event => {
+            if (event.type === 'office.changed') cb();
+          })
+      : undefined,
+    onStream: eventBus
+      ? evt => {
+          if (evt.done) {
+            eventBus.publish('chat.done', {
+              scope: evt.scope,
+              agentId: evt.agentId,
+              agentName: evt.agentName,
+              messageId: evt.messageId,
+              at: Date.now()
+            });
+          } else {
+            eventBus.publish('chat.delta', {
+              scope: evt.scope,
+              agentId: evt.agentId,
+              agentName: evt.agentName,
+              messageId: evt.messageId,
+              content: evt.content,
+              reasoning: evt.reasoning,
+              at: Date.now()
+            });
+          }
+        }
+      : undefined,
     onReady: ready.resolve,
-    generate: (prompt, {signal, useWorkspace, request}) =>
+    generate: (prompt, {signal, useWorkspace, request, onDelta}) =>
       connection
         ? generateApi(connection, prompt, {
             signal,
             instructions: instructions(),
-            onUsage: used => studio?.recordUsage(profile.id, used)
+            onUsage: used => studio?.recordUsage(profile.id, used),
+            ...(onDelta ? {onDelta} : {})
           })
         : !model
           ? Promise.reject(new Error('本机模型正在切换，请稍后重试。'))
@@ -582,7 +614,7 @@ try {
         );
       },
       officeCall: (name, args) => call(name, args),
-      generate: (prompt, {signal: turnSignal, project, member}) => {
+      generate: async (prompt, {signal: turnSignal, project, member}) => {
         const instructions = [
           member.name && '你是' + member.name + '。',
           member.role && '职责：' + member.role,
@@ -590,31 +622,51 @@ try {
         ]
           .filter(Boolean)
           .join('\n');
-        if (member.kind === 'api')
-          return generateApiProject(member.connection, prompt, {
-            signal: AbortSignal.any([turnSignal, signal]),
+        try {
+          if (member.kind === 'api')
+            return await generateApiProject(member.connection, prompt, {
+              signal: AbortSignal.any([turnSignal, signal]),
+              project,
+              instructions,
+              onUsage: used => studio?.recordUsage(member.id, used)
+            });
+          if (!model) throw new Error('本机模型暂不可用或正在切换，请稍后重试。');
+          return await generatePi(prompt, {
+            signal: AbortSignal.any([turnSignal, signal, ...(model.stopped ? [model.stopped] : [])]),
             project,
             instructions,
-            onUsage: used => studio?.recordUsage(member.id, used)
+            env: model.env
           });
-        if (!model) return Promise.reject(new Error('本机模型暂不可用或正在切换，请稍后重试。'));
-        return generatePi(prompt, {
-          signal: AbortSignal.any([turnSignal, signal, ...(model.stopped ? [model.stopped] : [])]),
-          project,
-          instructions,
-          env: model.env
-        });
+        } finally {
+          eventBus?.publish('office.changed', {path: '/api/studio/projects', at: Date.now()});
+        }
       }
     });
   if (studio) {
     const callbacks = createCoordinatorRuntime({
       profiles: () => studio.coordinatorProfiles(),
       localModel: () => (localAvailable() ? model : null),
-      recordUsage: (id, used) => studio.recordUsage(id, used),
+      recordUsage: (id, used) => {
+        studio.recordUsage(id, used);
+        eventBus?.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()});
+      },
       projectTest: (sessionId, runId) => projects.testEvidence(sessionId, runId),
       signal
     });
-    const engine = await openCoordinator({dir: path.join(stateDir, 'coordinator'), ...callbacks, signal});
+    const rawEngine = await openCoordinator({dir: path.join(stateDir, 'coordinator'), ...callbacks, signal});
+    const engine = eventBus
+      ? {
+          ...rawEngine,
+          async tick() {
+            const hasActive = async () =>
+              (await rawEngine.list()).some(g => ['planning', 'running', 'replanning'].includes(g.status));
+            const before = await hasActive().catch(() => false);
+            await rawEngine.tick();
+            if (before || (await hasActive().catch(() => false)))
+              eventBus.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()});
+          }
+        }
+      : rawEngine;
     coordinator = coordinatorService({engine, members: callbacks.members});
   }
   office = await startOfficeServer({
@@ -623,6 +675,7 @@ try {
     env,
     memberFiles: files,
     projects,
+    events: eventBus,
     control: desktopControl,
     studioFetch:
       studio && (req => (call ? studio.fetch(req) : Response.json({error: '办公室正在启动。'}, {status: 503})))
@@ -673,6 +726,7 @@ try {
     await model?.close();
   } finally {
     try {
+      eventBus?.close();
       await office?.close();
     } finally {
       await unlock?.();

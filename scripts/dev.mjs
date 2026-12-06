@@ -19,29 +19,31 @@ const types = {
   '.webmanifest': 'application/manifest+json',
   '.png': 'image/png'
 };
-export async function startOfficeServer({
-  env = process.env,
-  stateDir = env.OFFICE_DATA_DIR || path.join(root, '.office-local'),
-  studioFetch,
-  memberFiles,
-  projects,
-  coordinator,
-  // Optional handler for /api/local/* (activity and shutdown for the desktop app).
-  control
-} = {}) {
-  const port = Number(env.OFFICE_PORT || 3080);
-  const backend = await localBackend(
-    createWorker(),
-    path.resolve(stateDir),
-    env,
-    studioFetch,
-    memberFiles,
-    projects,
-    coordinator
+function isMutatingPath(pathname) {
+  return (
+    pathname === '/api/chat' ||
+    pathname === '/api/channel' ||
+    pathname === '/api/state' ||
+    pathname === '/api/briefings' ||
+    pathname === '/mcp' ||
+    pathname === '/api/studio' ||
+    pathname.startsWith('/api/studio/') ||
+    pathname.startsWith('/api/coordinator/')
   );
-  const server = http.createServer(async (req, res) => {
+}
+
+export function createOfficeRequestHandler({backend, projects, events, control, getPort}) {
+  return async (req, res) => {
+    const isEvents = req.url === '/api/local/events' || req.url?.startsWith('/api/local/events?');
+    const ac = isEvents ? new AbortController() : null;
+    const onClose = ac
+      ? () => {
+          if (!res.writableEnded) ac.abort();
+        }
+      : null;
+    if (onClose) res.on('close', onClose);
     try {
-      const request = localRequest(req, server.address().port);
+      const request = localRequest(req, getPort(), ac?.signal);
       if (!request) {
         res.writeHead(403);
         res.end('Local preview only.');
@@ -80,16 +82,97 @@ export async function startOfficeServer({
         res.end(req.method === 'HEAD' ? undefined : body);
         return;
       }
-      const response =
-        control && url.pathname.startsWith('/api/local/') ? await control(request) : await backend.fetch(request);
+      const beforeWrites = backend.writeCount?.() ?? -1;
+      let response;
+      if (url.pathname === '/api/local/events') {
+        response =
+          events && !backend.remoteOrigin
+            ? events.response(request)
+            : Response.json(
+                {error: 'Local event stream is not enabled.'},
+                {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
+              );
+      } else if (control && url.pathname.startsWith('/api/local/')) {
+        response = await control(request);
+      } else {
+        response = await backend.fetch(request);
+      }
+      if (response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
+        res.writeHead(response.status, Object.fromEntries(response.headers));
+        res.flushHeaders?.();
+        try {
+          for await (const chunk of response.body) {
+            if (res.destroyed || res.writableEnded) {
+              await response.body.cancel().catch(() => {});
+              break;
+            }
+            res.write(chunk);
+          }
+        } catch {
+          // Client disconnected or stream closed while streaming.
+        } finally {
+          if (!res.writableEnded && !res.destroyed) res.end();
+        }
+        return;
+      }
+      const body = Buffer.from(await response.arrayBuffer());
+      if (
+        events &&
+        !backend.remoteOrigin &&
+        response.ok &&
+        ['POST', 'PUT', 'DELETE'].includes(request.method) &&
+        isMutatingPath(url.pathname) &&
+        (url.pathname !== '/mcp' || beforeWrites < 0 || backend.writeCount() > beforeWrites)
+      ) {
+        events.publish('office.changed', {path: url.pathname, at: Date.now()});
+      }
       res.writeHead(response.status, Object.fromEntries(response.headers));
-      res.end(Buffer.from(await response.arrayBuffer()));
+      res.end(body);
     } catch (error) {
       console.error(error.message);
-      res.writeHead(500, {'Content-Type': 'application/json'});
-      res.end(JSON.stringify({error: 'Local preview could not complete the request.'}));
+      if (!res.headersSent) {
+        res.writeHead(500, {'Content-Type': 'application/json'});
+        res.end(JSON.stringify({error: 'Local preview could not complete the request.'}));
+      } else if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } finally {
+      if (onClose) res.off('close', onClose);
     }
-  });
+  };
+}
+
+export async function startOfficeServer({
+  env = process.env,
+  stateDir = env.OFFICE_DATA_DIR || path.join(root, '.office-local'),
+  studioFetch,
+  memberFiles,
+  projects,
+  coordinator,
+  events,
+  // Optional handler for /api/local/* (activity and shutdown for the desktop app).
+  control
+} = {}) {
+  const port = Number(env.OFFICE_PORT || 3080);
+  const backend = await localBackend(
+    createWorker(),
+    path.resolve(stateDir),
+    env,
+    studioFetch,
+    memberFiles,
+    projects,
+    coordinator,
+    events
+  );
+  const server = http.createServer(
+    createOfficeRequestHandler({
+      backend,
+      projects,
+      events,
+      control,
+      getPort: () => server.address().port
+    })
+  );
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', resolve);
@@ -101,7 +184,10 @@ export async function startOfficeServer({
     setMemberProfile: backend.setMemberProfile,
     setMemberSeat: backend.setMemberSeat,
     setMemberAppearance: backend.setMemberAppearance,
-    close: () => new Promise(resolve => server.close(resolve))
+    close: () => {
+      events?.close();
+      return new Promise(resolve => server.close(resolve));
+    }
   };
 }
 

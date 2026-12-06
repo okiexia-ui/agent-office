@@ -7,6 +7,7 @@ import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
 import {readPiSetup, savePiSetup} from './pi-model-setup.js';
+import {connectLocalEvents, createStreamStore, syncStreamingMessages} from './message-stream.js';
 import {
   addTask,
   assigneeOptions,
@@ -40,7 +41,15 @@ let visuals = [],
 const conversations = new Map(),
   drafts = new Map(),
   sending = new Set(),
-  details = new Map();
+  details = new Map(),
+  streamStore = createStreamStore(),
+  openThinking = new Set();
+const sseEnabled = localConfig?.events === true && typeof EventSource === 'function';
+let sseConnected = false,
+  sseEverReady = false,
+  localEvents = null,
+  donePollTimer = null,
+  officePollTimer = null;
 let targets = new Set(),
   hasConnected = false,
   visualSignature = '',
@@ -177,11 +186,15 @@ function status(a) {
   if (activity) return activity.waiting ? activity.detail : '工作中';
   return isOnline(a) ? statusLabels[a.status] : '等待连接';
 }
-const avatar = a => {
+const avatarMeta = a => {
   const m = MODELS[a?.model] || MODELS.Hermes;
-  const ink = /^#[a-f\d]{6}$/i.test(a?.color) ? a.color : m.color;
-  return `<span class="avatar" aria-hidden="true" style="--avatar-bg:${m.bg};--avatar-ink:${ink}">${m.mark}</span>`;
+  return {bg: m.bg, ink: /^#[a-f\d]{6}$/i.test(a?.color) ? a.color : m.color, mark: m.mark};
 };
+const avatar = a => {
+  const {bg, ink, mark} = avatarMeta(a);
+  return `<span class="avatar" aria-hidden="true" style="--avatar-bg:${bg};--avatar-ink:${ink}">${mark}</span>`;
+};
+const streamAvatarFor = draft => avatarMeta(people().find(a => a.id === draft.agentId));
 const setHTML = (element, html) => {
   if (element.innerHTML !== html) element.innerHTML = html;
 };
@@ -496,7 +509,9 @@ function renderRecipients() {
 }
 // Who is writing a reply to you now: members report "thinking" while they answer a message.
 function replying(list) {
-  const answering = state.agents.filter(a => isOnline(a) && a.status === 'thinking');
+  const answering = state.agents.filter(
+    a => isOnline(a) && a.status === 'thinking' && !streamStore.hasActive(current, a.id)
+  );
   const fromYou = m => (m.role || m.authorType) === 'user';
   if (current !== 'group') {
     const last = list.at(-1);
@@ -514,9 +529,47 @@ const typingRow = members =>
   members.length
     ? `<div class="typing-row" role="status"><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${esc(members.map(a => a.name).join('、'))} 正在回复…</div>`
     : '';
+function pruneStreamScope(scope, messages) {
+  for (const key of streamStore.pruneCommitted(scope, messages)) openThinking.delete(key);
+}
+function syncTypingRow(log) {
+  const pending = replying(currentMessages());
+  const existing = [...log.children].find(el => el.classList.contains('typing-row'));
+  if (!pending.length) {
+    existing?.remove();
+    return;
+  }
+  const names = pending.map(a => a.name).join('、') + ' 正在回复…';
+  if (existing) {
+    const label = existing.lastChild;
+    if (label?.nodeType === 3) {
+      if (label.textContent !== names) label.textContent = names;
+    } else {
+      existing.innerHTML = `<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>${esc(names)}`;
+    }
+  } else {
+    log.insertAdjacentHTML('beforeend', typingRow(pending));
+  }
+}
+function updateStreamingView(scope) {
+  if (scope !== current) return;
+  const log = $('#message-log');
+  if (!log) return;
+  const activeDrafts = streamStore.listForScope(current);
+  const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (!currentMessages().length && activeDrafts.length && log.querySelector('.empty-chat')) {
+    log.textContent = '';
+    messageSignature = '';
+  }
+  syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
+  syncTypingRow(log);
+  if (nearEnd) log.scrollTop = log.scrollHeight;
+}
 function renderMessages() {
   const list = currentMessages(),
     linked = scopeList(visuals);
+  pruneStreamScope(current, list);
+  const activeDrafts = streamStore.listForScope(current);
   const signature = JSON.stringify([
     current,
     list,
@@ -524,21 +577,30 @@ function renderMessages() {
     people().map(a => [a.id, a.name, a.status, a.local?.state, a.managedDisabled, isOnline(a)]),
     localChoices(),
     Boolean(localSetup?.pi?.version),
-    hasConnected
+    hasConnected,
+    !list.length && activeDrafts.length > 0
   ]);
-  if (signature === messageSignature) return;
-  const log = $('#message-log'),
-    nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 100 || !messageSignature;
+  const log = $('#message-log');
+  if (signature === messageSignature) {
+    if (list.length || activeDrafts.length || log.querySelector('.message.streaming')) {
+      const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+      syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
+      syncTypingRow(log);
+      if (nearEnd && activeDrafts.length) log.scrollTop = log.scrollHeight;
+    }
+    return;
+  }
+  const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 100 || !messageSignature;
   messageSignature = signature;
-  if (!list.length && hasConnected && current !== 'group') {
+  if (!list.length && !activeDrafts.length && hasConnected && current !== 'group') {
     log.innerHTML = directEmpty(currentAgent());
     return;
   }
-  if (!list.length && hasConnected && !state.agents.length) {
+  if (!list.length && !activeDrafts.length && hasConnected && !state.agents.length) {
     log.innerHTML = onboarding();
     return;
   }
-  if (!list.length) {
+  if (!list.length && !activeDrafts.length) {
     log.innerHTML = `<div class="empty-chat"><span class="empty-symbol" aria-hidden="true">✳</span><h2>一个想法，<br>和伙伴一起做出来。</h2><p>左边是伙伴们的办公室，右边一起讨论。点名分工、互相回应，完成的图表与文档直接交付到协作区。</p><div class="suggestions">${STARTERS}</div></div>`;
     return;
   }
@@ -563,6 +625,7 @@ function renderMessages() {
       return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${esc(m.id)}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${esc(m.id)}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
     })
     .join('');
+  syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
   log.insertAdjacentHTML('beforeend', typingRow(replying(list)));
   if (nearEnd) log.scrollTop = log.scrollHeight;
 }
@@ -1363,22 +1426,100 @@ async function enterOffice() {
 }
 void enterOffice();
 document.addEventListener('office-project-change', loadProjectRuns);
-setInterval(loadProjectRuns, 2500);
-setInterval(poll, 4000);
 // Right after you send something, check every 1.5 seconds for half a minute, so a member's
 // "正在回复…" and its answer show up without waiting for the regular 4-second sync.
 let fastUntil = 0,
-  fastTimer = null;
-function pollSoon() {
-  fastUntil = Date.now() + 30000;
-  if (fastTimer) return;
+  fastTimer = null,
+  projectTimer = null,
+  pollTimer = null;
+function schedulePolling() {
+  clearInterval(projectTimer);
+  clearInterval(pollTimer);
+  projectTimer = setInterval(loadProjectRuns, sseConnected ? 15000 : 2500);
+  pollTimer = setInterval(poll, sseConnected ? 15000 : 4000);
+}
+function startFastPolling() {
+  if (fastTimer || sseConnected || Date.now() > fastUntil) return;
   const tick = async () => {
-    if (Date.now() > fastUntil) {
+    if (sseConnected || Date.now() > fastUntil) {
       fastTimer = null;
       return;
     }
     await poll();
+    if (sseConnected || Date.now() > fastUntil) {
+      fastTimer = null;
+      return;
+    }
     fastTimer = setTimeout(tick, 1500);
   };
   fastTimer = setTimeout(tick, 1500);
 }
+function pollSoon() {
+  fastUntil = Date.now() + 30000;
+  startFastPolling();
+}
+function scheduleDonePoll() {
+  clearTimeout(donePollTimer);
+  donePollTimer = setTimeout(() => {
+    donePollTimer = null;
+    void poll();
+  }, 100);
+}
+function scheduleOfficeSync() {
+  clearTimeout(officePollTimer);
+  officePollTimer = setTimeout(() => {
+    officePollTimer = null;
+    void poll();
+    void loadProjectRuns();
+  }, 120);
+}
+function openLocalEvents() {
+  if (!sseEnabled || localEvents) return;
+  localEvents = connectLocalEvents({
+    onStatus(next) {
+      const connected = next === 'connected';
+      if (sseConnected === connected) return;
+      sseConnected = connected;
+      schedulePolling();
+      if (connected) {
+        clearTimeout(fastTimer);
+        fastTimer = null;
+      } else {
+        startFastPolling();
+      }
+    },
+    onReady() {
+      if (sseEverReady) scheduleOfficeSync();
+      sseEverReady = true;
+    },
+    onOfficeChanged() {
+      scheduleOfficeSync();
+    },
+    onDelta(evt) {
+      streamStore.applyDelta(evt);
+      pruneStreamScope(evt.scope, conversations.get(evt.scope) || []);
+      updateStreamingView(evt.scope);
+    },
+    onDone(evt) {
+      if (streamStore.markDone(evt)) updateStreamingView(evt.scope);
+      scheduleDonePoll();
+    }
+  });
+}
+function closeLocalEvents() {
+  clearTimeout(donePollTimer);
+  clearTimeout(officePollTimer);
+  donePollTimer = null;
+  officePollTimer = null;
+  localEvents?.close();
+  localEvents = null;
+}
+if (sseEnabled) {
+  openLocalEvents();
+  window.addEventListener('pagehide', closeLocalEvents);
+  window.addEventListener('beforeunload', closeLocalEvents);
+  window.addEventListener('pageshow', e => {
+    if (e.persisted) openLocalEvents();
+  });
+}
+schedulePolling();

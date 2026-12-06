@@ -1,6 +1,5 @@
 import {requestedVisual, visualPrompt, visualOutcome} from './visual-delivery.mjs';
 import {createHash} from 'node:crypto';
-import {setTimeout as delay} from 'node:timers/promises';
 
 const failed = 'Agent 未能生成结果。请检查模型连接与本机服务后重试。';
 
@@ -57,6 +56,8 @@ export async function runOfficePi({
   reportVisualSteps = true,
   pollMs = 4000,
   heartbeatMs = 45000,
+  subscribeWake,
+  onStream,
   onReady,
   onError = console.error
 }) {
@@ -85,18 +86,85 @@ export async function runOfficePi({
       status = 'resting';
       throw error;
     }
+    const streamable = Boolean(onStream && !kind && !task);
+    const scope = queue === 'channel' ? 'group' : agentId;
+    let streamed = false;
+    let succeeded = false;
+    let lastEmit = 0;
+    let pending = null;
+    let flushTimer = null;
+    const emit = payload => {
+      try {
+        onStream(payload);
+      } catch {
+        // Streaming observer errors must not interrupt reply generation.
+      }
+    };
+    const flushDelta = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!pending) return;
+      const latest = pending;
+      pending = null;
+      lastEmit = Date.now();
+      emit({
+        scope,
+        agentId,
+        agentName: name,
+        messageId: key,
+        content: latest.content,
+        reasoning: latest.reasoning,
+        done: false
+      });
+    };
+    const onDelta = streamable
+      ? delta => {
+          if (signal.aborted) return;
+          const content = typeof delta?.content === 'string' ? delta.content : '';
+          const reasoning = typeof delta?.reasoning === 'string' ? delta.reasoning : '';
+          if (!content && !reasoning) return;
+          const first = !streamed;
+          streamed = true;
+          pending = {content, reasoning};
+          const elapsed = Date.now() - lastEmit;
+          if (first || elapsed >= 80) {
+            flushDelta();
+          } else if (!flushTimer) {
+            flushTimer = setTimeout(flushDelta, 80 - elapsed);
+          }
+        }
+      : undefined;
     try {
       const useWorkspace = !kind && queue !== 'channel';
-      const text = (await generate(prompt, {signal, useWorkspace, request: useWorkspace ? request : undefined})).trim();
+      const text = (
+        await generate(prompt, {
+          signal,
+          useWorkspace,
+          request: useWorkspace ? request : undefined,
+          ...(onDelta ? {onDelta} : {})
+        })
+      ).trim();
       signal.throwIfAborted();
       if (!text) throw new Error('模型返回了空内容。');
       const value = kind ? visualOutcome(kind, text) : task ? taskOutcome(text) : {result: bounded(text, 4000)};
       drafts[queue] = {key, value};
+      succeeded = true;
     } catch (error) {
       signal.throwIfAborted();
       onError(error);
       drafts[queue] = {key, value: {status: 'failed', result: failed}};
     } finally {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (streamed) {
+        if (succeeded && pending && !signal.aborted) flushDelta();
+        else pending = null;
+        emit({scope, agentId, agentName: name, messageId: key, done: true});
+      }
       status = 'resting';
     }
     return drafts[queue].value;
@@ -285,7 +353,21 @@ export async function runOfficePi({
 
   if (signal.aborted) return;
   await register();
-  onReady?.();
+  if (signal.aborted) return;
+  let pendingWake = false;
+  let wakeResolver = null;
+  const unsubscribeWake =
+    typeof subscribeWake === 'function'
+      ? subscribeWake(() => {
+          if (wakeResolver) {
+            const wake = wakeResolver;
+            wakeResolver = null;
+            wake();
+          } else {
+            pendingWake = true;
+          }
+        })
+      : null;
   let timerPending = false;
   const timer = setInterval(() => {
     if (timerPending || signal.aborted) return;
@@ -296,8 +378,31 @@ export async function runOfficePi({
         timerPending = false;
       });
   }, heartbeatMs);
+  function waitNext() {
+    if (signal.aborted) return Promise.resolve();
+    if (pendingWake) {
+      pendingWake = false;
+      return Promise.resolve();
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', finish);
+        if (wakeResolver === finish) wakeResolver = null;
+        resolve();
+      };
+      wakeResolver = finish;
+      const timeout = setTimeout(finish, pollMs);
+      signal.addEventListener('abort', finish, {once: true});
+    });
+  }
   try {
+    onReady?.();
     while (!signal.aborted) {
+      pendingWake = false;
       try {
         const state = await call('office_get_state', {});
         if (signal.aborted) break;
@@ -319,12 +424,13 @@ export async function runOfficePi({
         if (signal.aborted) break;
         onError(error);
       }
-      await delay(pollMs, undefined, {signal});
+      await waitNext();
     }
   } catch (error) {
     if (!signal.aborted) throw error;
   } finally {
     clearInterval(timer);
+    if (typeof unsubscribeWake === 'function') unsubscribeWake();
     await sending.catch(() => {});
   }
 }
