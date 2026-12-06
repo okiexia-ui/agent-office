@@ -6,7 +6,7 @@ import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
-export const VERSION = '2.16.0';
+export const VERSION = '3.0.0';
 const STATE_KEY = 'office/state-v2.json';
 const MODELS = ['Hermes', 'ChatGPT', 'Claude', 'Codex', 'Gemini', 'Kimi', 'Grok', '豆包', 'DeepSeek', 'Pi', 'API'];
 const STATUSES = ['working', 'thinking', 'resting'];

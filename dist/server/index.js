@@ -814,7 +814,7 @@ function checkedAppearance(raw) {
 }
 
 // worker/index.js
-var VERSION = "2.16.0";
+var VERSION = "3.0.0";
 var STATE_KEY = "office/state-v2.json";
 var MODELS = ["Hermes", "ChatGPT", "Claude", "Codex", "Gemini", "Kimi", "Grok", "\u8C46\u5305", "DeepSeek", "Pi", "API"];
 var STATUSES = ["working", "thinking", "resting"];
