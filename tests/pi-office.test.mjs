@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
-import {runOfficePi} from '../scripts/pi-office.mjs';
+import {runOfficePi, selectChatHistory} from '../scripts/pi-office.mjs';
+import {createChannelHandoff} from '../scripts/channel-handoff.mjs';
 import {requestedVisual} from '../scripts/visual-delivery.mjs';
 import {callTool, createWorker} from '../worker/index.js';
 import {MemoryBucket} from './memory-bucket.mjs';
@@ -779,4 +780,360 @@ test('onStream emits throttled private and channel deltas without persisting par
     messageId: failDm.id,
     done: true
   });
+});
+
+test('selectChatHistory walks newest-to-oldest, trims per message, and enforces maxMessages and maxChars', () => {
+  const many = Array.from({length: 16}, (_, i) => ({id: 'm' + i, authorName: 'U', content: `msg-${i}`}));
+  const cappedByCount = selectChatHistory(many, {maxMessages: 12, maxChars: 6000, maxPerMessage: 1200});
+  assert.equal(cappedByCount.length, 12);
+  assert.equal(cappedByCount[0].id, 'm4');
+  assert.equal(cappedByCount.at(-1).id, 'm15');
+
+  const longItems = [
+    {id: 'a', content: 'a'.repeat(50)},
+    {id: 'b', content: 'b'.repeat(50)},
+    {id: 'c', content: 'c'.repeat(50)}
+  ];
+  const cappedByChars = selectChatHistory(longItems, {maxMessages: 12, maxChars: 90, maxPerMessage: 40});
+  assert.deepEqual(
+    cappedByChars.map(m => m.id),
+    ['b', 'c']
+  );
+  assert.ok(cappedByChars.every(m => m.content.length === 40 && m.content.endsWith('…')));
+  assert.ok(cappedByChars.reduce((sum, m) => sum + m.content.length, 0) <= 90);
+  // Original objects must not be mutated.
+  assert.equal(longItems[2].content.length, 50);
+});
+
+test('multi-agent channel handoff respects maxHops=3, prevents implicit reply_to bounce, and supports maxHops=0', async () => {
+  const {office, human} = await fixture();
+  const handoff = createChannelHandoff({defaultMaxHops: 3});
+  const profiles = [
+    {agentId: 'agent-a', name: 'Alpha'},
+    {agentId: 'agent-b', name: 'Beta'},
+    {agentId: 'agent-c', name: 'Gamma'},
+    {agentId: 'agent-d', name: 'Delta'},
+    {agentId: 'agent-e', name: 'Epsilon'}
+  ];
+  for (const {agentId, name} of profiles) await office('office_register_agent', {agent_id: agentId, name});
+
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(new Error('handoff chain timed out')), 4000);
+  const generatedBy = new Map(profiles.map(p => [p.agentId, []]));
+  const seenStates = [];
+  const errors = [];
+
+  await human('channel', {requestId: 'chain-1', content: '@Alpha 请启动接力', mentions: ['agent-a']});
+
+  const runners = [];
+  for (const profile of profiles) {
+    const ready = Promise.withResolvers();
+    runners.push(
+      runOfficePi({
+        ...profile,
+        signal: controller.signal,
+        pollMs: 2,
+        handoff,
+        onReady: ready.resolve,
+        onError: err => errors.push(`${profile.agentId}: ${err.message}`),
+        call: (name, args) => office(name, args),
+        generate: async prompt => {
+          generatedBy.get(profile.agentId).push(prompt);
+          const snap = handoff.getState();
+          if (snap.active) seenStates.push(snap);
+          if (profile.agentId === 'agent-a') return 'Alpha 完成初稿，请 @Beta 细化';
+          if (profile.agentId === 'agent-b') {
+            assert.match(prompt, /第 1\/3 轮/);
+            return 'Beta 已细化，请 @Gamma 审校';
+          }
+          if (profile.agentId === 'agent-c') {
+            assert.match(prompt, /第 2\/3 轮/);
+            return 'Gamma 审校完毕，请 @Delta 终审';
+          }
+          if (profile.agentId === 'agent-d') {
+            assert.match(prompt, /第 3\/3 轮/);
+            // Even if D mentions @Epsilon, hop 3 === maxHops so mentions are not sent and E never triggers.
+            return 'Delta 终审结论，顺便提一下 @Epsilon';
+          }
+          return 'Epsilon 不应运行';
+        }
+      })
+    );
+    await ready.promise;
+  }
+
+  try {
+    const start = Date.now();
+    while (Date.now() - start < 3500) {
+      const state = await office('office_get_state');
+      const {messages} = await office('office_get_channel_messages', {agent_id: 'agent-a', after_sequence: 0});
+      const dPosted = messages.some(m => m.authorId === 'agent-d');
+      const allQuiet = profiles.every(p => !state.channelPending[p.agentId]);
+      if (dPosted && allQuiet && !handoff.getState().active) {
+        await delay(30);
+        break;
+      }
+      await delay(10);
+    }
+    controller.abort();
+    await Promise.all(runners);
+    assert.notEqual(controller.signal.reason?.message, 'handoff chain timed out');
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  assert.deepEqual(errors, []);
+  // Each of A, B, C, D generated exactly once (no implicit reply_to ping-pong bounces!), and E generated 0 times.
+  assert.equal(generatedBy.get('agent-a').length, 1);
+  assert.equal(generatedBy.get('agent-b').length, 1);
+  assert.equal(generatedBy.get('agent-c').length, 1);
+  assert.equal(generatedBy.get('agent-d').length, 1);
+  assert.equal(generatedBy.get('agent-e').length, 0);
+  assert.ok(
+    seenStates.some(s => s.links.some(l => l.from === 'agent-a' && l.to === 'agent-b' && l.kind === 'handoff'))
+  );
+  assert.equal(handoff.getState().active, null);
+
+  // With maxHops = 0, agent-to-agent handoffs are completely disabled.
+  handoff.setMaxHops(0);
+  const ctrl0 = new AbortController();
+  const dl0 = setTimeout(() => ctrl0.abort(new Error('maxHops=0 timed out')), 3000);
+  let bCalls = 0;
+  await human('channel', {requestId: 'chain-0', content: '@Alpha 关闭接力测试', mentions: ['agent-a']});
+  const runners0 = [profiles[0], profiles[1]].map(profile =>
+    runOfficePi({
+      ...profile,
+      signal: ctrl0.signal,
+      pollMs: 2,
+      handoff,
+      call: (name, args) => office(name, args),
+      generate: async () => {
+        if (profile.agentId === 'agent-b') bCalls++;
+        return '尝试提及 @Beta';
+      }
+    })
+  );
+  try {
+    const start = Date.now();
+    while (Date.now() - start < 2500) {
+      const state = await office('office_get_state');
+      const {messages} = await office('office_get_channel_messages', {agent_id: 'agent-a', after_sequence: 0});
+      if (
+        messages.filter(m => m.authorId === 'agent-a').length >= 2 &&
+        !state.channelPending['agent-a'] &&
+        !state.channelPending['agent-b']
+      ) {
+        await delay(20);
+        break;
+      }
+      await delay(10);
+    }
+    ctrl0.abort();
+    await Promise.all(runners0);
+    assert.notEqual(ctrl0.signal.reason?.message, 'maxHops=0 timed out');
+  } finally {
+    clearTimeout(dl0);
+  }
+  assert.equal(bCalls, 0);
+});
+
+test('channel handoff loop guard halts A -> B -> A -> B at maxVisitsPerAgent=2', async () => {
+  const {office, human} = await fixture();
+  const handoff = createChannelHandoff({defaultMaxHops: 5, maxVisitsPerAgent: 2});
+  await office('office_register_agent', {agent_id: 'agent-a', name: 'Alpha'});
+  await office('office_register_agent', {agent_id: 'agent-b', name: 'Beta'});
+  await human('channel', {requestId: 'loop-1', content: '@Alpha 来回协作测试', mentions: ['agent-a']});
+
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(new Error('loop guard test timed out')), 4000);
+  const counts = {'agent-a': 0, 'agent-b': 0};
+  const errors = [];
+
+  const runners = [
+    {agentId: 'agent-a', name: 'Alpha', peer: 'Beta'},
+    {agentId: 'agent-b', name: 'Beta', peer: 'Alpha'}
+  ].map(({agentId, name, peer}) =>
+    runOfficePi({
+      agentId,
+      name,
+      signal: controller.signal,
+      pollMs: 2,
+      handoff,
+      onError: err => errors.push(err.message),
+      call: (tool, args) => office(tool, args),
+      generate: async () => {
+        counts[agentId]++;
+        return `${name} 第 ${counts[agentId]} 次回复，请 @${peer} 继续`;
+      }
+    })
+  );
+
+  try {
+    const start = Date.now();
+    while (Date.now() - start < 3500) {
+      const state = await office('office_get_state');
+      if (
+        counts['agent-a'] >= 2 &&
+        counts['agent-b'] >= 2 &&
+        !state.channelPending['agent-a'] &&
+        !state.channelPending['agent-b']
+      ) {
+        await delay(40);
+        break;
+      }
+      await delay(10);
+    }
+    controller.abort();
+    await Promise.all(runners);
+    assert.notEqual(controller.signal.reason?.message, 'loop guard test timed out');
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  assert.deepEqual(errors, []);
+  assert.equal(counts['agent-a'], 2);
+  assert.equal(counts['agent-b'], 2);
+});
+
+test('POST /api/local/handoff stop immediately aborts in-flight handoff without error noise and blocks subsequent hops', async () => {
+  const {office, human} = await fixture();
+  const handoff = createChannelHandoff({defaultMaxHops: 3});
+  await office('office_register_agent', {agent_id: 'agent-a', name: 'Alpha'});
+  await office('office_register_agent', {agent_id: 'agent-b', name: 'Beta'});
+  await office('office_register_agent', {agent_id: 'agent-c', name: 'Gamma'});
+  const rootMsg = await human('channel', {requestId: 'stop-1', content: '@Alpha 请交给 Beta', mentions: ['agent-a']});
+
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(new Error('stop test timed out')), 4000);
+  const bStarted = Promise.withResolvers();
+  let bAborted = false;
+  let cCalls = 0;
+  const errors = [];
+
+  const runners = [];
+  for (const {agentId, name} of [
+    {agentId: 'agent-a', name: 'Alpha'},
+    {agentId: 'agent-b', name: 'Beta'},
+    {agentId: 'agent-c', name: 'Gamma'}
+  ]) {
+    const ready = Promise.withResolvers();
+    runners.push(
+      runOfficePi({
+        agentId,
+        name,
+        signal: controller.signal,
+        pollMs: 2,
+        handoff,
+        onReady: ready.resolve,
+        onError: err => errors.push(`${agentId}: ${err.message}`),
+        call: (tool, args) => office(tool, args),
+        generate: async (_prompt, {signal}) => {
+          if (agentId === 'agent-a') return '转交 @Beta 深入分析';
+          if (agentId === 'agent-b') {
+            bStarted.resolve();
+            await new Promise((_resolve, reject) => {
+              if (signal.aborted) {
+                bAborted = true;
+                reject(signal.reason || new Error('aborted'));
+                return;
+              }
+              signal.addEventListener(
+                'abort',
+                () => {
+                  bAborted = true;
+                  reject(signal.reason || new Error('aborted'));
+                },
+                {once: true}
+              );
+            });
+          }
+          if (agentId === 'agent-c') cCalls++;
+          return 'unexpected';
+        }
+      })
+    );
+    await ready.promise;
+  }
+
+  try {
+    await bStarted.promise;
+    assert.equal(handoff.getState().active?.to, 'agent-b');
+
+    const stopRes = await handoff.fetch(
+      new Request('http://127.0.0.1:3080/api/local/handoff', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({action: 'stop'})
+      })
+    );
+    assert.equal(stopRes.status, 200);
+    assert.equal((await stopRes.json()).active, null);
+
+    // Wait for Beta to ack the stopped message cleanly.
+    const start = Date.now();
+    while (Date.now() - start < 2500) {
+      const state = await office('office_get_state');
+      if (bAborted && !state.channelPending['agent-b']) break;
+      await delay(10);
+    }
+
+    // Even if another message in the same stopped chain mentions @Gamma, Gamma must skip and ack it.
+    const {messages: mid} = await office('office_get_channel_messages', {agent_id: 'agent-a', after_sequence: 0});
+    const aReply = mid.find(m => m.authorId === 'agent-a' && m.replyTo === rootMsg.id);
+    assert.ok(aReply);
+    await office('office_post_channel_message', {
+      agent_id: 'agent-a',
+      request_id: 'late-handoff',
+      reply_to: aReply.id,
+      mentions: ['agent-c'],
+      content: '再试一次 @Gamma'
+    });
+    const start2 = Date.now();
+    while (Date.now() - start2 < 2500) {
+      const state = await office('office_get_state');
+      if (!state.channelPending['agent-c']) break;
+      await delay(10);
+    }
+
+    controller.abort();
+    await Promise.all(runners);
+    assert.notEqual(controller.signal.reason?.message, 'stop test timed out');
+  } finally {
+    clearTimeout(deadline);
+  }
+
+  assert.equal(bAborted, true);
+  assert.equal(cCalls, 0);
+  assert.deepEqual(errors, []);
+  const {messages} = await office('office_get_channel_messages', {agent_id: 'agent-a', after_sequence: 0});
+  // Beta must NOT have posted any failed/error noise to the channel.
+  assert.equal(
+    messages.some(m => m.authorId === 'agent-b'),
+    false
+  );
+  assert.equal(
+    messages.some(m => m.authorId === 'agent-c'),
+    false
+  );
+});
+
+test('channelMessage passes dynamic history beyond old 4-message cap up to selectChatHistory limits', async () => {
+  const {office, human} = await fixture();
+  for (let i = 1; i <= 15; i++) {
+    await human('channel', {requestId: `bg-${i}`, content: `历史消息-${i}`});
+  }
+  await human('channel', {requestId: 'ask-hist', content: '@pi-local 总结前面消息', mentions: [agent_id]});
+  let seenContext = null;
+  const errors = await run({
+    office,
+    finished: s => !s.channelPending[agent_id],
+    generate: async prompt => {
+      seenContext = JSON.parse(prompt.split('\n').at(-1)).context;
+      return '已汇总历史上下文';
+    }
+  });
+  assert.deepEqual(errors, []);
+  assert.equal(seenContext.length, 12);
+  assert.equal(seenContext[0].text, '历史消息-4');
+  assert.equal(seenContext.at(-1).text, '历史消息-15');
 });

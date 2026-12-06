@@ -35,6 +35,7 @@
     "scripts/coordinator-executors.mjs",
     "scripts/local.mjs",
     "scripts/local-events.mjs",
+    "scripts/channel-handoff.mjs",
     "scripts/local-bucket.mjs",
     "scripts/office-upstream.mjs",
     "scripts/office-location.mjs",

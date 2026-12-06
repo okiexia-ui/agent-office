@@ -348,7 +348,7 @@ test('office tasks are dispatched and followed in the same office, and old task 
   );
   await managed.getByText('HTTP 403 订阅已过期').waitFor();
   await managed.getByRole('link', {name: '查看本期晨报'}).click();
-  await page.getByRole('tab', {name: '晨报', selected: true}).waitFor();
+  await page.getByRole('tab', {name: '每日晨报', exact: true, selected: true}).waitFor();
   await page.locator('#briefing-list details[open][data-date="2026-12-02"]').waitFor();
   assert.deepEqual(errors, []);
 });

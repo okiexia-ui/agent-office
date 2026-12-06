@@ -85,7 +85,7 @@ test(
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(15000);
     await page.goto(server.url);
-    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await page.getByRole('button', {name: '打开目标与流程'}).click();
     // The engine accepted the first POST, but the browser never received its acknowledgement.
     let dropped = false;
     await page.route('**/api/coordinator/goals', async route => {
@@ -135,12 +135,12 @@ test(
     assert.deepEqual((await callTool('office_get_state', {}, env)).tasks, []);
     await page.setViewportSize({width: 390, height: 844});
     await page.reload();
-    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await page.getByRole('button', {name: '打开目标与流程'}).click();
     await panel.getByText('已交付', {exact: true}).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
     await page.locator('#close-visual').click();
     await page.goto(server.url + '/?demo=1');
-    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await page.getByRole('button', {name: '打开目标与流程'}).click();
     await panel.getByText('已交付', {exact: true}).waitFor();
     assert.doesNotMatch(await page.locator('body').innerText(), /演示/);
   }
@@ -178,7 +178,7 @@ test(
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(15000);
     await page.goto(server.url);
-    await page.getByRole('button', {name: '打开 Coordinator 目标协作'}).click();
+    await page.getByRole('button', {name: '打开目标与流程'}).click();
     const panel = page.locator('#panel-coordinator');
     await panel.locator('.coordinator-status[data-state="needs_attention"]').waitFor();
     await panel.getByText('请配置使用不同模型的执行成员和独立验收成员。', {exact: true}).waitFor();

@@ -27,9 +27,9 @@ test('workbench schedules an edition and recovers delivery against the approved 
   const page = await browser.newPage({viewport: {width: 1200, height: 800}});
   page.setDefaultTimeout(15000);
   await page.goto(server.url);
-  const tab = page.getByRole('tab', {name: '晨报', exact: true});
   await page.locator('#expand-results').click();
-  await tab.click();
+  await page.getByRole('tab', {name: '目标与流程', exact: true}).click();
+  await page.getByRole('tab', {name: '每日晨报', exact: true, selected: true}).waitFor();
   await page.getByText('还没有已排期的晨报。').waitFor();
   await page.getByRole('button', {name: '排一期晨报'}).click();
   const date = '2026-12-02';

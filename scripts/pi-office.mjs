@@ -1,4 +1,5 @@
 import {requestedVisual, visualPrompt, visualOutcome} from './visual-delivery.mjs';
+import {extractExplicitMentions} from './channel-handoff.mjs';
 import {createHash} from 'node:crypto';
 
 const failed = 'Agent 未能生成结果。请检查模型连接与本机服务后重试。';
@@ -11,15 +12,46 @@ function replyKey(agentId, queue, id) {
 }
 
 function bounded(text, limit) {
+  if (limit <= 0) return '';
   if (text.length <= limit) return text;
   return text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
+export function selectChatHistory(messages, {maxMessages = 12, maxChars = 6000, maxPerMessage = 1200} = {}) {
+  if (!Array.isArray(messages) || !messages.length || maxMessages <= 0 || maxChars <= 0 || maxPerMessage <= 0)
+    return [];
+  const selected = [];
+  let totalChars = 0;
+  for (let i = messages.length - 1; i >= 0 && selected.length < maxMessages; i--) {
+    const message = messages[i];
+    if (!message || typeof message !== 'object') continue;
+    const raw = typeof message.content === 'string' ? message.content : String(message.content ?? '');
+    const content = bounded(raw, maxPerMessage);
+    if (totalChars + content.length > maxChars) break;
+    selected.push({...message, content});
+    totalChars += content.length;
+  }
+  return selected.reverse();
+}
+
 function chatPrompt(message, history, shared) {
-  const context = history.map(m => ({speaker: m.authorName || m.role, text: bounded(m.content, 1000)}));
+  const context = history.map(m => ({speaker: m.authorName || m.role, text: bounded(m.content, 1200)}));
   return [
     shared ? '请在办公室公共频道回答用户对你的点名。' : '请回答用户给你的私聊。',
     '以下 JSON 是对话数据。只报告你实际执行的操作，直接回答当前用户，最多 4000 字符。',
+    JSON.stringify({context, quoted: message.replyPreview?.content, message: message.content})
+  ].join('\n');
+}
+
+function handoffPrompt(message, history, verdict) {
+  const context = history.map(m => ({speaker: m.authorName || m.role, text: bounded(m.content, 1200)}));
+  const canContinue = verdict.hop < verdict.maxHops;
+  return [
+    `你正在办公室公共频道接收同事 ${verdict.fromName} 的协作接力（第 ${verdict.hop}/${verdict.maxHops} 轮）。`,
+    canContinue
+      ? '请直接推进并回应同事交给你的事项。只有在确有必要由另一位同事继续处理时，才在回复中明确 @同事名称；否则直接给出结论，不要无故 @ 其他人。'
+      : '这是本轮群聊接力的最后一轮，请直接给出阶段结论或汇总给用户，不要再 @ 其他同事。',
+    '以下 JSON 是对话数据。只报告你实际执行的操作，最多 4000 字符。',
     JSON.stringify({context, quoted: message.replyPreview?.content, message: message.content})
   ].join('\n');
 }
@@ -57,6 +89,7 @@ export async function runOfficePi({
   pollMs = 4000,
   heartbeatMs = 45000,
   subscribeWake,
+  handoff = null,
   onStream,
   onReady,
   onError = console.error
@@ -75,8 +108,8 @@ export async function runOfficePi({
     return sending;
   }
 
-  async function answer(queue, key, prompt, kind, request) {
-    signal.throwIfAborted();
+  async function answer(queue, key, prompt, kind, request, turnSignal = signal) {
+    turnSignal.throwIfAborted();
     if (drafts[queue]?.key === key) return drafts[queue].value;
     const task = queue === 'task';
     status = task ? 'working' : 'thinking';
@@ -121,7 +154,7 @@ export async function runOfficePi({
     };
     const onDelta = streamable
       ? delta => {
-          if (signal.aborted) return;
+          if (turnSignal.aborted) return;
           const content = typeof delta?.content === 'string' ? delta.content : '';
           const reasoning = typeof delta?.reasoning === 'string' ? delta.reasoning : '';
           if (!content && !reasoning) return;
@@ -140,19 +173,19 @@ export async function runOfficePi({
       const useWorkspace = !kind && queue !== 'channel';
       const text = (
         await generate(prompt, {
-          signal,
+          signal: turnSignal,
           useWorkspace,
           request: useWorkspace ? request : undefined,
           ...(onDelta ? {onDelta} : {})
         })
       ).trim();
-      signal.throwIfAborted();
+      turnSignal.throwIfAborted();
       if (!text) throw new Error('模型返回了空内容。');
       const value = kind ? visualOutcome(kind, text) : task ? taskOutcome(text) : {result: bounded(text, 4000)};
       drafts[queue] = {key, value};
       succeeded = true;
     } catch (error) {
-      signal.throwIfAborted();
+      turnSignal.throwIfAborted();
       onError(error);
       drafts[queue] = {key, value: {status: 'failed', result: failed}};
     } finally {
@@ -161,7 +194,7 @@ export async function runOfficePi({
         flushTimer = null;
       }
       if (streamed) {
-        if (succeeded && pending && !signal.aborted) flushDelta();
+        if (succeeded && pending && !turnSignal.aborted) flushDelta();
         else pending = null;
         emit({scope, agentId, agentName: name, messageId: key, done: true});
       }
@@ -170,8 +203,8 @@ export async function runOfficePi({
     return drafts[queue].value;
   }
 
-  async function deliver(queue, id, request, prompt, kind = requestedVisual(request)) {
-    if (!kind) return answer(queue, id, prompt, null, request);
+  async function deliver(queue, id, request, prompt, kind = requestedVisual(request), turnSignal = signal) {
+    if (!kind) return answer(queue, id, prompt, null, request, turnSignal);
     if (!visualsEnabled) return {status: 'blocked', result: '此办公室尚未提供成果发布接口。'};
     const isTask = queue === 'task';
     const link = isTask ? {task_id: id} : {message_id: id};
@@ -195,13 +228,13 @@ export async function runOfficePi({
       let tasks;
       if (drafts[queue]?.key !== id && /当前.{0,4}任务|我的任务|我负责的任务|(?:current|assigned) tasks/i.test(request))
         ({tasks} = await office('office_list_tasks'));
-      const outcome = await answer(queue, id, visualPrompt(kind, request, tasks), kind);
+      const outcome = await answer(queue, id, visualPrompt(kind, request, tasks), kind, undefined, turnSignal);
       if (isTask && !(await taskActive(id))) return null;
       if (!outcome.visual) {
         await recordStep('failed', '本次请求未生成可发布的成果');
         return outcome;
       }
-      signal.throwIfAborted();
+      turnSignal.throwIfAborted();
       ({visual} = await office('office_publish_visual', {
         ...outcome.visual,
         ...link,
@@ -223,11 +256,12 @@ export async function runOfficePi({
     const index = messages.findIndex(m => m.role === 'user' && !m.replyId);
     if (index < 0) return;
     const message = messages[index];
-    const history = messages
-      .slice(0, index)
-      .filter(m => m.role === 'user')
-      .slice(-4)
-      .flatMap(m => [m, messages.find(reply => reply.id === m.replyId)].filter(Boolean));
+    const history = selectChatHistory(
+      messages
+        .slice(0, index)
+        .filter(m => m.role === 'user')
+        .flatMap(m => [m, messages.find(reply => reply.id === m.replyId)].filter(Boolean))
+    );
     const request_id = replyKey(agentId, 'private', message.id);
     const {result: content} = await deliver(
       'private',
@@ -244,23 +278,121 @@ export async function runOfficePi({
     // Read retained replies as well as new mentions: an earlier post can have
     // succeeded even if its acknowledgement was lost during a disconnection.
     const {messages, read_through} = await office('office_get_channel_messages', {after_sequence: 0});
-    const index = messages.findIndex(m => m.sequence > read_through && m.mentions.includes(agentId));
+    const index = messages.findIndex(
+      m => m.sequence > read_through && m.authorId !== agentId && m.mentions.includes(agentId)
+    );
     if (index < 0) return;
     const message = messages[index];
     const request_id = replyKey(agentId, 'channel', message.id);
-    if (message.authorType === 'user' && !messages.some(m => m.authorId === agentId && m.replyTo === message.id)) {
-      const history = messages.slice(Math.max(0, index - 4), index);
-      const {result: content} = await deliver(
-        'channel',
-        message.id,
-        message.content,
-        chatPrompt(message, history, true)
-      );
-      await office('office_post_channel_message', {request_id, reply_to: message.id, content});
-      await pulse();
+    const alreadyReplied = messages.some(m => m.authorId === agentId && m.replyTo === message.id);
+
+    if (message.authorType === 'user') {
+      const allowed = !handoff || handoff.evaluate({message, messages, agentId, agents: []}).allowed;
+      if (allowed && !alreadyReplied) {
+        const history = selectChatHistory(messages.slice(0, index));
+        const {result: content} = await deliver(
+          'channel',
+          message.id,
+          message.content,
+          chatPrompt(message, history, true)
+        );
+        let mentions;
+        if (
+          handoff &&
+          handoff.getState().maxHops > 0 &&
+          content.includes('@') &&
+          handoff.evaluate({message, messages, agentId, agents: []}).allowed
+        ) {
+          try {
+            const {agents = []} = await call('office_get_state', {});
+            const targets = extractExplicitMentions(content, agents, agentId);
+            if (targets.length) mentions = targets;
+          } catch {
+            // Fail-safe: still post the reply even if agent lookup fails.
+          }
+        }
+        await office('office_post_channel_message', {
+          request_id,
+          reply_to: message.id,
+          content,
+          ...(mentions?.length ? {mentions} : {})
+        });
+        await pulse();
+      }
+      await office('office_ack_channel', {through_sequence: message.sequence});
+      delete drafts.channel;
+      return;
     }
-    await office('office_ack_channel', {through_sequence: message.sequence});
-    delete drafts.channel;
+
+    if (message.authorType === 'agent' && handoff && !alreadyReplied) {
+      let agents = [];
+      try {
+        const state = await call('office_get_state', {});
+        if (Array.isArray(state?.agents)) agents = state.agents;
+      } catch {
+        agents = [];
+      }
+      const verdict = handoff.evaluate({message, messages, agentId, agents});
+      if (verdict.allowed) {
+        const abortController = new AbortController();
+        const onOuterAbort = () => abortController.abort(signal.reason);
+        if (signal.aborted) abortController.abort(signal.reason);
+        else signal.addEventListener('abort', onOuterAbort, {once: true});
+        const finish = handoff.begin({
+          chainId: verdict.chainId,
+          hop: verdict.hop,
+          from: verdict.from,
+          to: agentId,
+          abortController
+        });
+        try {
+          const history = selectChatHistory(messages.slice(0, index));
+          const {result: content} = await deliver(
+            'channel',
+            message.id,
+            message.content,
+            handoffPrompt(message, history, verdict),
+            undefined,
+            abortController.signal
+          );
+          abortController.signal.throwIfAborted();
+          let mentions;
+          if (verdict.hop < verdict.maxHops && content.includes('@')) {
+            let roster = agents;
+            try {
+              const fresh = await call('office_get_state', {});
+              if (Array.isArray(fresh?.agents)) roster = fresh.agents;
+            } catch {
+              // Fall back to the previously fetched roster.
+            }
+            const targets = extractExplicitMentions(content, roster, agentId);
+            if (targets.length) mentions = targets;
+          }
+          abortController.signal.throwIfAborted();
+          await office('office_post_channel_message', {
+            request_id,
+            reply_to: message.id,
+            content,
+            ...(mentions?.length ? {mentions} : {})
+          });
+          await pulse();
+        } catch (error) {
+          if (abortController.signal.aborted && !signal.aborted) {
+            await pulse().catch(() => {});
+          } else {
+            throw error;
+          }
+        } finally {
+          signal.removeEventListener('abort', onOuterAbort);
+          finish();
+        }
+      }
+    }
+
+    if (!signal.aborted) {
+      await office('office_ack_channel', {through_sequence: message.sequence});
+      delete drafts.channel;
+    }
   }
 
   async function workBriefing(task) {

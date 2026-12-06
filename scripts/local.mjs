@@ -10,6 +10,7 @@ import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
 import {createLocalEventBus} from './local-events.mjs';
+import {createChannelHandoff} from './channel-handoff.mjs';
 import {VERSION} from '../worker/index.js';
 import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
@@ -84,6 +85,11 @@ const workspaceRoot = env.OFFICE_WORKSPACE_ROOT ? await fs.realpath(env.OFFICE_W
 if (workspaceRoot) env.OFFICE_WORKSPACE_ROOT = workspaceRoot;
 const shared = process.argv.includes('--shared');
 const eventBus = shared ? null : createLocalEventBus();
+const handoff = shared
+  ? null
+  : createChannelHandoff({
+      onChange: () => eventBus?.publish('office.changed', {path: '/api/local/handoff', at: Date.now()})
+    });
 if (shared && !env.OFFICE_REMOTE_ORIGIN)
   throw new Error('共享模式需要设置 OFFICE_REMOTE_ORIGIN 和 AGENT_OFFICE_TOKEN。');
 if (!shared) {
@@ -476,6 +482,7 @@ async function startAgent(profile, connection, onStopped = () => {}) {
             if (event.type === 'office.changed') cb();
           })
       : undefined,
+    handoff,
     onStream: eventBus
       ? evt => {
           if (evt.done) {
@@ -743,6 +750,7 @@ try {
     memberFiles: files,
     projects,
     events: eventBus,
+    handoff,
     control: desktopControl,
     studioFetch:
       studio && (req => (call ? studio.fetch(req) : Response.json({error: '办公室正在启动。'}, {status: 503})))
@@ -787,6 +795,7 @@ try {
   }
 } finally {
   controller.abort();
+  handoff?.stop();
   try {
     await coordinator?.close();
     await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.()]);

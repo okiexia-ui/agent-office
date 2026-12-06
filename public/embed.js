@@ -3,6 +3,7 @@
 // It never talks to the server, so the workspace keeps a single sync request.
 import {validState} from './data.js';
 import {MOMENTS} from './office-life.js';
+import {resolveDeskAction} from './scene-nav.js';
 
 const $ = selector => document.querySelector(selector);
 const VIEWS = [
@@ -40,12 +41,16 @@ function setView(preset) {
 function selectAgent(agentId) {
   post({type: 'office-select-agent', agentId});
 }
-// Desks belong to the full office; here a desk click opens a chat with whoever sits there.
+// Desks belong to the full office; here an occupied desk opens a chat with its owner,
+// and an empty desk asks the workspace to create a new member at that seat.
 function openDesk(deskId) {
-  const owner = state?.agents.find(agent => agent.seatId === deskId);
-  if (!owner) return;
-  scene?.select(owner.id);
-  selectAgent(owner.id);
+  if (!state) return;
+  const result = resolveDeskAction(deskId, scene?.agents || state.agents);
+  if (!result) return;
+  if (result.type === 'select-agent') {
+    scene?.select(result.agentId);
+    selectAgent(result.agentId);
+  } else post(result);
 }
 function moment(kind) {
   if (!MOMENTS[kind]) return;
@@ -119,7 +124,7 @@ try {
     openDesk,
     moment,
     preset => showView(preset),
-    {embedded: true}
+    {embedded: true, onSpaceAction: payload => post({type: 'office-space-action', ...payload})}
   );
   scene.setNight(document.body.classList.contains('night'));
   if (state) scene.updateAgents(state.agents);

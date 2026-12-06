@@ -181,7 +181,8 @@ export async function localBackend(
   memberFiles,
   projects,
   coordinator,
-  events = null
+  events = null,
+  handoff = null
 ) {
   const remote = createOfficeUpstream(env);
   let writes = 0;
@@ -228,7 +229,8 @@ export async function localBackend(
               ...(coordinator && !remote ? {coordinator: true} : {}),
               ...(env.OFFICE_DESKTOP_RUNTIME && !remote ? {desktopRuntime: env.OFFICE_DESKTOP_RUNTIME} : {}),
               ...(memberFiles && !remote ? {fileTools: true} : {}),
-              ...(events && !remote ? {events: true} : {})
+              ...(events && !remote ? {events: true} : {}),
+              ...(handoff && !remote ? {handoff: true} : {})
             })
           : response({error: 'Method not allowed.'}, 405);
       if (path.startsWith('/api/coordinator/'))

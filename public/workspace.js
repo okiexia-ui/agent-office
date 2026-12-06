@@ -28,6 +28,7 @@ let visuals = [],
   steps = [],
   selectedVisual = new URLSearchParams(location.search).get('visual'),
   selectedTab = 'results',
+  selectedWorkflow = 'briefings',
   taskFilter = 'all',
   savingTasks = false,
   quote = null,
@@ -60,9 +61,15 @@ let profiles = [],
   projectRuns = [],
   coordinatorRuns = [],
   coordinatorLinks = [],
+  handoffState = null,
+  handoffLinks = [],
+  handoffSaving = false,
+  seatObserver = null,
+  seatTimer = null,
   linksSignature = '',
   projectRead = false,
   refreshAgain = false;
+const handoffEnabled = localConfig?.handoff === true;
 const people = () => [...state.agents, ...profiles.filter(p => !state.agents.some(a => a.id === p.id))];
 const currentAgent = () => people().find(a => a.id === current);
 const panel = createMemberPanel({
@@ -144,16 +151,17 @@ function activityFor(a) {
   return {title: task.title, step: activity.length, detail: activity.at(-1)?.title || '执行中'};
 }
 async function loadProjectRuns() {
-  if ((!localConfig?.workbench && !coordinatorPanel) || document.hidden) return;
+  if ((!localConfig?.workbench && !coordinatorPanel && !handoffEnabled) || document.hidden) return;
   if (projectRead) {
     refreshAgain = true;
     return;
   }
   projectRead = true;
   try {
-    const [projects, coordinator] = await Promise.allSettled([
-      localConfig.workbench ? api('/api/studio/projects') : null,
-      coordinatorPanel ? api('/api/coordinator/activity') : null
+    const [projects, coordinator, handoff] = await Promise.allSettled([
+      localConfig?.workbench ? api('/api/studio/projects') : null,
+      coordinatorPanel ? api('/api/coordinator/activity') : null,
+      handoffEnabled ? api('/api/local/handoff') : null
     ]);
     projectRuns =
       projects.status === 'fulfilled'
@@ -162,12 +170,17 @@ async function loadProjectRuns() {
     coordinatorRuns = coordinator.status === 'fulfilled' ? coordinator.value?.activities || [] : [];
     coordinatorLinks =
       coordinator.status === 'fulfilled' && Array.isArray(coordinator.value?.links) ? coordinator.value.links : [];
+    if (handoffEnabled && handoff.status === 'fulfilled' && handoff.value) {
+      handoffState = handoff.value;
+      handoffLinks = Array.isArray(handoff.value.links) ? handoff.value.links : [];
+    }
   } finally {
     projectRead = false;
     sendOfficeState();
     renderOfficeContext();
     renderSidebar();
     renderHeader();
+    renderHandoff();
     if (refreshAgain) {
       refreshAgain = false;
       void loadProjectRuns();
@@ -247,7 +260,7 @@ function frameVisibility() {
 }
 function sendOfficeLinks(force = false) {
   if (!frame.contentWindow) return;
-  const links = coordinatorLinks
+  const links = [...coordinatorLinks, ...handoffLinks]
     .filter(l => l && typeof l === 'object')
     .map(({from, to, kind, label}) => ({from, to, kind, label}));
   const signature = JSON.stringify(links);
@@ -654,10 +667,37 @@ function outgoingContent() {
     kind = deliveryKind();
   return kind && content && !visualCommand.test(content) ? `/visual ${kind} ${content}` : content;
 }
+const agentLabel = id => people().find(a => a.id === id)?.name || id;
+function applyHandoffState(next) {
+  if (!next || typeof next !== 'object') return;
+  handoffState = next;
+  handoffLinks = Array.isArray(next.links) ? next.links : [];
+  renderHandoff();
+}
+function renderHandoff() {
+  const control = $('#handoff-control');
+  const select = $('#handoff-max-hops');
+  const banner = $('#handoff-banner');
+  if (!control || !select || !banner) return;
+  control.hidden = !handoffEnabled || current !== 'group';
+  if (handoffEnabled && handoffState && Number.isInteger(handoffState.maxHops)) {
+    const value = String(handoffState.maxHops);
+    if ([...select.options].some(o => o.value === value) && select.value !== value) select.value = value;
+  }
+  select.disabled = handoffSaving;
+  const active = handoffEnabled ? handoffState?.active : null;
+  banner.hidden = !active;
+  if (active) {
+    $('#handoff-banner-text').textContent =
+      `协作接力中（第 ${active.hop}/${active.maxHops} 轮：${agentLabel(active.from)} → ${agentLabel(active.to)}）`;
+    $('#handoff-stop').disabled = handoffSaving;
+  }
+}
 function renderComposer() {
   const content = outgoingContent(),
     kind = deliveryKind();
   renderRecipients();
+  renderHandoff();
   const needsRecipient = kind && current === 'group' && !mentions(content).length;
   $('#delivery-kind').hidden = !localConfig?.studio;
   $('#send-button').disabled =
@@ -881,7 +921,7 @@ async function poll() {
   }
   polling = true;
   const scope = current;
-  if (selectedTab === 'coordinator') void coordinatorPanel.refresh();
+  if (selectedTab === 'workflows' && selectedWorkflow === 'coordinator') void coordinatorPanel?.refresh();
   try {
     const response = await fetch('/api/sync?scope=' + encodeURIComponent(scope), {
       cache: 'no-store',
@@ -901,7 +941,8 @@ async function poll() {
       if (!data.conversation.missing) applyConversation(data.conversation);
     }
     fileScope = response.headers.get('X-Office-Member-Files') === '1' ? scope : null;
-    if (selectedTab === 'briefings') void briefingPanel.refresh(false, state.revision);
+    if (selectedTab === 'workflows' && selectedWorkflow === 'briefings')
+      void briefingPanel.refresh(false, state.revision);
     // Presence ages even when nothing changed (an Agent goes quiet), so refresh the scene.
     sendOfficeState();
     hasConnected = true;
@@ -1009,34 +1050,49 @@ async function deliver(message, scope) {
     render();
   }
 }
-const officeTabs = ['results', 'tasks', 'steps', 'briefings'];
+const officeTabs = ['results', 'tasks', 'workflows'];
 const coordinatorPanel = localMode === 'local' && localConfig.coordinator === true ? createCoordinatorPanel(api) : null;
+const workflowViews = coordinatorPanel ? ['coordinator', 'briefings'] : ['briefings'];
+selectedWorkflow = workflowViews[0];
 if (coordinatorPanel) {
-  officeTabs.push('coordinator');
-  $('#tab-coordinator').hidden = false;
+  $('#subtab-coordinator').hidden = false;
   $('#open-coordinator').hidden = false;
   $('#open-coordinator').onclick = () => {
     toggleVisual(true);
-    void selectTab('coordinator');
-    $('#tab-coordinator').focus();
+    void selectTab('workflows', 'coordinator');
+    $('#tab-workflows').focus();
   };
 }
 const briefingPanel = createBriefingPanel({api, agents: () => state.agents});
-function selectTab(tab) {
-  selectedTab = tab;
+function selectWorkflowView(view) {
+  const target = view === 'coordinator' && coordinatorPanel ? 'coordinator' : 'briefings';
+  selectedWorkflow = target;
+  for (const key of ['coordinator', 'briefings']) {
+    const on = key === target;
+    const button = $('#subtab-' + key);
+    button.setAttribute('aria-selected', String(on));
+    button.tabIndex = on ? 0 : -1;
+    $('#panel-' + key).hidden = !on;
+  }
+  if (selectedTab !== 'workflows') return;
+  if (target === 'briefings') return briefingPanel.refresh();
+  return coordinatorPanel?.refresh();
+}
+function selectTab(tab, workflowView) {
+  selectedTab = officeTabs.includes(tab) ? tab : 'results';
   for (const key of officeTabs) {
-    const on = key === tab;
+    const on = key === selectedTab;
     $('#tab-' + key).setAttribute('aria-selected', String(on));
     $('#tab-' + key).tabIndex = on ? 0 : -1;
     $('#panel-' + key).hidden = !on;
   }
-  if (tab === 'briefings') return briefingPanel.refresh();
-  if (tab === 'coordinator') return coordinatorPanel.refresh();
+  if (selectedTab === 'workflows') return selectWorkflowView(workflowView || selectedWorkflow);
 }
+selectWorkflowView(selectedWorkflow);
 async function showBriefing(date) {
   toggleVisual(true);
-  await selectTab('briefings');
-  if (selectedTab !== 'briefings') return;
+  await selectTab('workflows', 'briefings');
+  if (selectedTab !== 'workflows' || selectedWorkflow !== 'briefings' || !date) return;
   const record = $('#briefing-list').querySelector('details[data-date="' + CSS.escape(date) + '"]');
   if (record) {
     record.open = true;
@@ -1131,6 +1187,37 @@ $('#recipients').onclick = e => {
   renderComposer();
 };
 $('#delivery-kind').onchange = renderComposer;
+$('#handoff-max-hops').onchange = async e => {
+  if (!handoffEnabled || handoffSaving) return;
+  const maxHops = Number(e.target.value);
+  handoffSaving = true;
+  renderHandoff();
+  try {
+    applyHandoffState(await api('/api/local/handoff', {maxHops}));
+    sendOfficeLinks();
+    toast(maxHops === 0 ? '已关闭群聊成员接力' : `已设置群聊成员接力最多 ${maxHops} 轮`);
+  } catch (err) {
+    toast(err.message || '更新成员接力设置失败');
+  } finally {
+    handoffSaving = false;
+    renderHandoff();
+  }
+};
+$('#handoff-stop').onclick = async () => {
+  if (!handoffEnabled || handoffSaving) return;
+  handoffSaving = true;
+  renderHandoff();
+  try {
+    applyHandoffState(await api('/api/local/handoff', {action: 'stop'}));
+    sendOfficeLinks();
+    toast('已停止当前协作接力');
+  } catch (err) {
+    toast(err.message || '停止协作接力失败');
+  } finally {
+    handoffSaving = false;
+    renderHandoff();
+  }
+};
 $('#composer').onsubmit = e => {
   e.preventDefault();
   send();
@@ -1233,6 +1320,20 @@ $('.visual-tabs').onkeydown = e => {
   selectTab(tabs[next]);
   $('#tab-' + tabs[next]).focus();
 };
+$('.workflow-subtabs').onclick = e => {
+  const b = e.target.closest('[data-workflow-view]');
+  if (b && !b.hidden) void selectWorkflowView(b.dataset.workflowView);
+};
+$('.workflow-subtabs').onkeydown = e => {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+  if (!workflowViews.length) return;
+  e.preventDefault();
+  const i = Math.max(0, workflowViews.indexOf(selectedWorkflow)),
+    n = workflowViews.length,
+    next = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : (i + (e.key === 'ArrowLeft' ? n - 1 : 1)) % n;
+  void selectWorkflowView(workflowViews[next]);
+  $('#subtab-' + workflowViews[next]).focus();
+};
 $('#panel-tasks').onclick = e => {
   const briefing = e.target.closest('[data-briefing-date]');
   if (briefing && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
@@ -1294,9 +1395,60 @@ $('#task-form').onsubmit = async e => {
     if ($('.workbench').matches('.results-expanded,.visual-overlay')) showTasks();
   }
 };
+function clearSeatPreselect() {
+  seatObserver?.disconnect();
+  seatObserver = null;
+  clearTimeout(seatTimer);
+  seatTimer = null;
+}
+function preselectStudioSeat(deskId) {
+  clearSeatPreselect();
+  const host = $('#member-settings');
+  const apply = () => {
+    if (!panel.isCreating()) return true;
+    const seat = host.querySelector('#studio-seat');
+    const controls = host.querySelector('#studio-controls');
+    if (seat && [...seat.options].some(o => o.value === deskId && !o.disabled)) {
+      seat.value = deskId;
+      return true;
+    }
+    return Boolean(controls && !controls.disabled);
+  };
+  if (apply()) return;
+  seatObserver = new MutationObserver(() => {
+    if (apply()) clearSeatPreselect();
+  });
+  seatObserver.observe(host, {childList: true, subtree: true, attributes: true, attributeFilter: ['disabled']});
+  seatTimer = setTimeout(clearSeatPreselect, 4000);
+}
 function openStudio(template) {
+  clearSeatPreselect();
+  const nav = $('#create-navigation');
+  if (nav) {
+    if (template?.seatId) nav.dataset.deskId = template.seatId;
+    else delete nav.dataset.deskId;
+  }
   if (!studioMode()) return $('#connect-dialog').showModal();
   panel.create(template);
+  if (template?.seatId) preselectStudioSeat(template.seatId);
+}
+function handleSpaceAction(data) {
+  if (!data || typeof data.action !== 'string') return;
+  if (data.action === 'open-workflows') {
+    toggleVisual(true);
+    void selectTab('workflows', coordinatorPanel ? 'coordinator' : 'briefings');
+    return;
+  }
+  if (data.action === 'open-results') {
+    toggleVisual(true);
+    void selectTab('results');
+    return;
+  }
+  if (data.action === 'create-agent') {
+    const deskId = typeof data.deskId === 'string' && data.deskId.trim() ? data.deskId.trim() : '';
+    if ($('.workbench').classList.contains('visual-overlay')) toggleVisual(false);
+    openStudio(deskId ? {seatId: deskId} : undefined);
+  }
 }
 const connectButton = $('#connect-button');
 if (studioMode()) {
@@ -1312,6 +1464,7 @@ window.addEventListener('message', e => {
   if (e.data?.type === 'office-ready') syncOfficeFrame();
   if (e.data?.type === 'office-select-agent' && state.agents.some(a => a.id === e.data.agentId))
     selectConversation(e.data.agentId);
+  if (e.data?.type === 'office-space-action') handleSpaceAction(e.data);
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') toggleVisual(false);
@@ -1431,7 +1584,16 @@ async function enterOffice() {
     else openStudio();
   } else if (query.get('panel') === 'settings') panel.settings();
   if (query.has('briefing')) await showBriefing(query.get('briefing'));
-  else if (query.has('tasks')) showTasks();
+  else if (query.has('briefings')) {
+    toggleVisual(true);
+    await selectTab('workflows', 'briefings');
+  } else if (query.has('coordinator')) {
+    toggleVisual(true);
+    await selectTab('workflows', coordinatorPanel ? 'coordinator' : 'briefings');
+  } else if (query.has('workflows')) {
+    toggleVisual(true);
+    await selectTab('workflows');
+  } else if (query.has('tasks')) showTasks();
   else if (query.get('panel') === 'files') panel.files();
   if (query.get('connect') === '1') $('#connect-dialog').showModal();
   const url = new URL(location.href);
@@ -1509,8 +1671,14 @@ function openLocalEvents() {
     },
     onOfficeChanged(evt) {
       scheduleOfficeSync();
-      if (selectedTab === 'coordinator' && typeof evt?.path === 'string' && evt.path.startsWith('/api/coordinator/'))
+      if (
+        selectedTab === 'workflows' &&
+        selectedWorkflow === 'coordinator' &&
+        typeof evt?.path === 'string' &&
+        evt.path.startsWith('/api/coordinator/')
+      )
         void coordinatorPanel?.refresh();
+      if (handoffEnabled && evt?.path === '/api/local/handoff') void loadProjectRuns();
     },
     onDelta(evt) {
       streamStore.applyDelta(evt);

@@ -28,11 +28,12 @@ function isMutatingPath(pathname) {
     pathname === '/mcp' ||
     pathname === '/api/studio' ||
     pathname.startsWith('/api/studio/') ||
-    pathname.startsWith('/api/coordinator/')
+    pathname.startsWith('/api/coordinator/') ||
+    pathname === '/api/local/handoff'
   );
 }
 
-export function createOfficeRequestHandler({backend, projects, events, control, getPort}) {
+export function createOfficeRequestHandler({backend, projects, events, handoff, control, getPort}) {
   return async (req, res) => {
     const isEvents = req.url === '/api/local/events' || req.url?.startsWith('/api/local/events?');
     const ac = isEvents ? new AbortController() : null;
@@ -90,6 +91,14 @@ export function createOfficeRequestHandler({backend, projects, events, control, 
             ? events.response(request)
             : Response.json(
                 {error: 'Local event stream is not enabled.'},
+                {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
+              );
+      } else if (url.pathname === '/api/local/handoff') {
+        response =
+          handoff && !backend.remoteOrigin
+            ? await handoff.fetch(request)
+            : Response.json(
+                {error: 'Local channel handoff is not enabled.'},
                 {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
               );
       } else if (control && url.pathname.startsWith('/api/local/')) {
@@ -150,6 +159,7 @@ export async function startOfficeServer({
   projects,
   coordinator,
   events,
+  handoff,
   // Optional handler for /api/local/* (activity and shutdown for the desktop app).
   control
 } = {}) {
@@ -162,13 +172,15 @@ export async function startOfficeServer({
     memberFiles,
     projects,
     coordinator,
-    events
+    events,
+    handoff
   );
   const server = http.createServer(
     createOfficeRequestHandler({
       backend,
       projects,
       events,
+      handoff,
       control,
       getPort: () => server.address().port
     })

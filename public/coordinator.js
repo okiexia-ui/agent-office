@@ -1,3 +1,5 @@
+import {WORKFLOW_TEMPLATES, applyWorkflowTemplate} from './workflow-templates.js';
+
 const endpoint = '/api/coordinator/goals';
 const states = {
   planning: '正在规划',
@@ -190,10 +192,50 @@ export function createCoordinatorPanel(api) {
     view = get('goal'),
     empty = get('empty');
   const newGoal = get('new');
+  const projectField = form.querySelector('.coordinator-project-field');
   const projectInput = form.elements.project_path;
   const pickFolder = get('pick-folder');
   const workspaceHint = get('workspace-hint');
   const submit = form.querySelector('button[type="submit"]');
+  let selectedTemplate = WORKFLOW_TEMPLATES[0].id;
+  const templateBar = node('div', null, 'workflow-templates');
+  templateBar.setAttribute('role', 'group');
+  templateBar.setAttribute('aria-label', '流程模板');
+  const templateHint = node('p', null, 'coordinator-template-hint');
+  templateHint.id = 'coordinator-template-hint';
+  templateHint.setAttribute('role', 'note');
+  templateHint.hidden = true;
+  const templateChips = WORKFLOW_TEMPLATES.map(tpl => {
+    const chip = node('button', tpl.name, 'workflow-template-chip');
+    chip.type = 'button';
+    chip.dataset.templateId = tpl.id;
+    chip.title = tpl.summary;
+    chip.setAttribute('aria-pressed', String(tpl.id === selectedTemplate));
+    chip.onclick = () => {
+      if (busy) return;
+      const applied = applyWorkflowTemplate(tpl.id, {
+        goal: form.elements.goal.value,
+        token_budget: Number(form.elements.token_budget.value)
+      });
+      selectedTemplate = applied.template.id;
+      syncTemplateState(applied);
+      form.elements.goal.value = applied.goal;
+      form.elements.token_budget.value = String(applied.token_budget);
+      if (applied.needsProject && projectInput && !projectInput.value.trim()) projectInput.focus();
+      else form.elements.goal.focus();
+    };
+    templateBar.append(chip);
+    return chip;
+  });
+  function syncTemplateState(applied) {
+    for (const chip of templateChips)
+      chip.setAttribute('aria-pressed', String(chip.dataset.templateId === selectedTemplate));
+    const hintText = applied?.hint || '';
+    templateHint.textContent = hintText;
+    templateHint.hidden = !hintText;
+    projectField?.classList.toggle('is-recommended', Boolean(applied?.needsProject));
+  }
+  form.prepend(templateBar, templateHint);
   // Explains why 生成计划 is unavailable; the goal text stays editable so a draft is never lost.
   const notice = node('p', null, 'coordinator-reason');
   notice.id = 'coordinator-readiness';
@@ -478,7 +520,10 @@ export function createCoordinatorPanel(api) {
       view.replaceChildren();
       rendered = '';
       form.elements.goal.value = '';
+      form.elements.token_budget.value = String(WORKFLOW_TEMPLATES[0].token_budget);
       if (form.elements.project_path) form.elements.project_path.value = '';
+      selectedTemplate = WORKFLOW_TEMPLATES[0].id;
+      syncTemplateState(null);
       newGoal.open = false;
       message('action-error', '');
       apply(data.goal);

@@ -34,6 +34,16 @@ export function createBriefingPanel({api, agents}) {
     list = get('briefing-list'),
     add = get('new-briefing'),
     error = get('briefing-error');
+  const panel = get('panel-briefings');
+  if (panel && !panel.querySelector('.briefing-capability-note')) {
+    const note = el(
+      'p',
+      '能力边界：选题检索、原文核对与渠道投递需由具备对应工具的 MCP 成员执行；本机与 API 模型成员负责编排成稿与初审。'
+    );
+    note.className = 'briefing-capability-note';
+    note.setAttribute('role', 'note');
+    panel.querySelector('.briefing-head')?.after(note);
+  }
   let pending,
     previous,
     displayedRevision,

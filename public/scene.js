@@ -6,6 +6,7 @@ import {CAMERA_LIMITS, CAMERA_PRESETS, cameraFrame, boundedZoom, orbitPosition} 
 import {placeLabels} from './labels.js';
 import {appearanceOf, FACE_COLORS} from './appearance.js';
 import {createSceneLinks} from './scene-links.js';
+import {SPACE_LANDMARKS, pickSceneHit, resolveHoverCue} from './scene-nav.js';
 
 // People, the cat and the vacuum move along these floor lanes so nobody walks through a desk.
 const FLOOR_Y = 0.17,
@@ -136,8 +137,17 @@ export class OfficeScene {
     this.dragMode = 'rotate';
     this.onDesk = onDesk;
     this.onActivity = onActivity;
+    this.onSpaceAction = options.onSpaceAction || null;
     this.workstations = new Map();
     this.hotspots = [];
+    this.spaceTargets = [];
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = new THREE.Vector2();
+    this.hoverRaf = 0;
+    this.hoverEvent = null;
+    this.hoverCursor = '';
+    this.hoverTitle = '';
+    this.hoveredSpace = null;
     this.effects = {};
     this.container = container;
     this.labels = labels;
@@ -200,6 +210,7 @@ export class OfficeScene {
     this.controls.addEventListener('start', () => {
       this.cameraAnimation = null;
       this.dragging = true;
+      this.clearHover();
       this.onViewChange?.(null);
     });
     this.controls.addEventListener('end', () => {
@@ -261,7 +272,9 @@ export class OfficeScene {
     container.addEventListener('pointermove', event => {
       const p = this.pointerStart;
       if (p && p.id === event.pointerId && Math.hypot(event.clientX - p.x, event.clientY - p.y) > 5) p.moved = true;
+      this.hover(event);
     });
+    container.addEventListener('pointerleave', () => this.clearHover());
     container.addEventListener('pointerup', event => {
       const p = this.pointerStart;
       this.pointerStart = null;
@@ -270,6 +283,7 @@ export class OfficeScene {
     });
     container.addEventListener('pointercancel', () => {
       this.pointerStart = null;
+      this.clearHover();
     });
     for (const type of ['pointerup', 'pointercancel', 'blur'])
       window.addEventListener(type, () => {
@@ -842,6 +856,7 @@ export class OfficeScene {
     const tray = this.box(0.5, 0.015, 0.2, '#f7f6ef', 0, 0.71, 0.27, g);
     tray.rotation.x = 0.12;
     this.box(0.36, 0.006, 0.17, '#ffffff', 0, 0.725, 0.265, g).rotation.x = 0.12;
+    this.addSpaceTarget(g, 'open-results');
   }
   // A kanban board: to do, doing and done, with a few sticky notes in each column.
   kanban(x, y, z) {
@@ -874,6 +889,26 @@ export class OfficeScene {
     this.box(1.2, 0.04, 0.1, '#d6cdb8', 0.6, 0.93, 0.06, g);
     ['#d9645a', '#4d8078', '#376988'].forEach((c, i) => {
       this.cylinder(0.014, 0.014, 0.13, c, 0.35 + i * 0.1, 0.965, 0.07, g, 8).rotation.z = Math.PI / 2;
+    });
+    this.addSpaceTarget(g, 'open-workflows');
+  }
+  addSpaceTarget(group, action) {
+    const landmark = SPACE_LANDMARKS[action];
+    if (!landmark) return;
+    group.userData.dynamic = true;
+    group.traverse(o => {
+      if (o.isMesh) {
+        o.userData.spaceAction = landmark.action;
+        o.userData.spaceLabel = landmark.label;
+      }
+    });
+    this.bake(group);
+    this.spaceTargets.push({
+      group,
+      action: landmark.action,
+      label: landmark.label,
+      baseY: group.position.y,
+      pulseAt: -9
     });
   }
   credenza(x, y, z) {
@@ -1751,32 +1786,69 @@ export class OfficeScene {
     this.links.setNight(night);
     this.refreshLights();
   }
-  pick(event) {
+  raycastHit(event) {
     const bounds = this.container.getBoundingClientRect();
-    const mouse = new THREE.Vector2(
+    if (!bounds.width || !bounds.height) return null;
+    this.pointer.set(
       ((event.clientX - bounds.left) / bounds.width) * 2 - 1,
       (-(event.clientY - bounds.top) / bounds.height) * 2 + 1
     );
-    const ray = new THREE.Raycaster();
-    ray.setFromCamera(mouse, this.camera);
+    this.raycaster.setFromCamera(this.pointer, this.camera);
     const targets = [...this.characters.values()]
       .map(o => o.group)
       .concat(
         [...this.workstations.values()].map(o => o.group),
         this.hotspots.map(o => o.group),
-        [this.vacuum, this.pingPong]
+        [this.vacuum, this.pingPong],
+        this.spaceTargets.map(o => o.group)
       );
-    const hit = ray
-      .intersectObjects(targets, true)
-      .find(h => h.object.userData.agentId || h.object.userData.deskId || h.object.userData.hotspot);
-    if (!hit) return;
-    const data = hit.object.userData;
+    return pickSceneHit(this.raycaster.intersectObjects(targets, true));
+  }
+  applyHover(cursor, title, spaceAction) {
+    if (this.hoverCursor !== cursor) {
+      this.hoverCursor = cursor;
+      this.container.style.cursor = cursor;
+    }
+    if (this.hoverTitle !== title) {
+      this.hoverTitle = title;
+      if (title) this.container.title = title;
+      else this.container.removeAttribute('title');
+    }
+    this.hoveredSpace = spaceAction;
+  }
+  clearHover() {
+    this.hoverEvent = null;
+    this.applyHover('', '', null);
+  }
+  hover(event) {
+    if (event.pointerType === 'touch' || this.dragging || event.buttons) {
+      this.clearHover();
+      return;
+    }
+    this.hoverEvent = {clientX: event.clientX, clientY: event.clientY};
+    if (this.hoverRaf) return;
+    this.hoverRaf = requestAnimationFrame(() => {
+      this.hoverRaf = 0;
+      if (!this.hoverEvent || this.dragging) return;
+      const cue = resolveHoverCue(this.raycastHit(this.hoverEvent), this.agents);
+      this.hoverEvent = null;
+      this.applyHover(cue.cursor, cue.title, cue.spaceAction);
+    });
+  }
+  pick(event) {
+    const data = this.raycastHit(event);
+    if (!data) return;
     if (data.agentId) {
       this.hop(data.agentId);
       this.select(data.agentId);
       this.onSelect(data.agentId);
     } else if (data.deskId) this.onDesk?.(data.deskId);
-    else this.onActivity?.(data.hotspot);
+    else if (data.hotspot) this.onActivity?.(data.hotspot);
+    else if (data.spaceAction) {
+      const target = this.spaceTargets.find(item => item.action === data.spaceAction);
+      if (target) target.pulseAt = this.clock.getElapsedTime();
+      this.onSpaceAction?.({action: data.spaceAction});
+    }
   }
   // Project every label above its head and let placeLabels give each one a free spot: the
   // selected member first, then members at work; crowded resting members collapse to a dot,
@@ -2137,6 +2209,13 @@ export class OfficeScene {
     this.animateCat(t, dt);
     this.animateVacuum(t, dt);
     this.animateBursts(t);
+    for (const s of this.spaceTargets) {
+      const age = t - s.pulseAt;
+      const pulse = !this.reducedMotion && age >= 0 && age < 0.42 ? Math.sin((Math.PI * age) / 0.42) : 0;
+      const hover = !this.reducedMotion && this.hoveredSpace === s.action ? 0.02 : 0;
+      s.group.position.y = s.baseY + pulse * 0.12;
+      s.group.scale.setScalar(1 + pulse * 0.045 + hover);
+    }
     if (idle)
       for (const station of this.workstations.values())
         if (station.screen.mode !== 'off' && t - station.screen.drawnAt > station.screen.every)

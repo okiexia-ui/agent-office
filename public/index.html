@@ -35,31 +35,36 @@
         <div class="work-strip" id="work-strip" aria-label="伙伴正在做什么"></div>
       </section>
       <section class="visual-results" aria-labelledby="results-heading">
-        <header class="visual-head"><div class="results-title"><span class="result-mark" aria-hidden="true">◫</span><div><h2 id="results-heading">协作成果 <span id="visual-count"></span></h2><p id="visual-scope"></p></div></div><div class="results-controls"><button type="button" id="open-coordinator" aria-label="打开 Coordinator 目标协作" hidden>目标</button><button id="open-tasks" type="button" aria-label="打开任务列表">任务 <span id="task-chip-count"></span></button><button id="expand-results" aria-label="展开成果区域" aria-expanded="false">查看全部</button><button id="close-visual" aria-label="返回办公室与群聊">×</button></div></header>
-        <div class="visual-tabs" role="tablist" aria-label="协作记录"><button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="true" data-tab="results">成果 <span id="result-tab-count"></span></button><button role="tab" id="tab-tasks" aria-controls="panel-tasks" aria-selected="false" data-tab="tasks" tabindex="-1">任务 <span id="task-tab-count"></span></button><button role="tab" id="tab-steps" aria-controls="panel-steps" aria-selected="false" data-tab="steps" tabindex="-1">执行记录 <span id="step-tab-count"></span></button><button role="tab" id="tab-briefings" aria-controls="panel-briefings" aria-selected="false" data-tab="briefings" tabindex="-1">晨报</button><button role="tab" id="tab-coordinator" aria-controls="panel-coordinator" aria-selected="false" data-tab="coordinator" tabindex="-1" hidden>Coordinator</button><span class="visual-sync"><i class="live-dot"></i> 与伙伴同步</span></div>
+        <header class="visual-head"><div class="results-title"><span class="result-mark" aria-hidden="true">◫</span><div><h2 id="results-heading">协作成果 <span id="visual-count"></span></h2><p id="visual-scope"></p></div></div><div class="results-controls"><button type="button" id="open-coordinator" aria-label="打开目标与流程" hidden>目标与流程</button><button id="open-tasks" type="button" aria-label="打开任务列表">任务 <span id="task-chip-count"></span></button><button id="expand-results" aria-label="展开成果区域" aria-expanded="false">查看全部</button><button id="close-visual" aria-label="返回办公室与群聊">×</button></div></header>
+        <div class="visual-tabs" role="tablist" aria-label="协作记录"><button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="true" data-tab="results">成果 <span id="result-tab-count"></span></button><button role="tab" id="tab-tasks" aria-controls="panel-tasks" aria-selected="false" data-tab="tasks" tabindex="-1">任务 <span id="task-tab-count"></span></button><button role="tab" id="tab-workflows" aria-controls="panel-workflows" aria-selected="false" data-tab="workflows" tabindex="-1">目标与流程</button><span class="visual-sync"><i class="live-dot"></i> 与伙伴同步</span></div>
         <p class="inline-error visual-error" id="visual-error" role="alert" hidden></p>
-        <section id="panel-results" role="tabpanel" aria-labelledby="tab-results" class="visual-body"><div class="visual-picker" id="visual-picker" aria-label="选择成果"></div><p id="result-empty" class="panel-caption">成员发布的图表、文档和网页会出现在这里。</p><div id="visual-content"></div></section>
+        <section id="panel-results" role="tabpanel" aria-labelledby="tab-results" class="visual-body"><div class="visual-picker" id="visual-picker" aria-label="选择成果"></div><p id="result-empty" class="panel-caption">成员发布的图表、文档和网页会出现在这里。</p><div id="visual-content"></div><details id="steps-drawer" class="steps-drawer"><summary>执行记录 <span id="step-tab-count"></span></summary><p class="panel-caption">伙伴汇报的实际执行记录</p><div id="step-list"></div></details></section>
         <section id="panel-tasks" role="tabpanel" aria-labelledby="tab-tasks" class="visual-body" hidden><div class="task-toolbar"><div class="task-filters" id="task-filters" role="group" aria-label="按阶段筛选任务"></div><button type="button" id="new-task">＋ 派任务</button></div><div id="task-list" class="task-list"></div></section>
-        <section id="panel-coordinator" role="tabpanel" aria-labelledby="tab-coordinator" class="visual-body" hidden>
-          <details id="coordinator-new"><summary>新建协作目标</summary>
-            <form id="coordinator-form"><label>一句话目标<textarea name="goal" rows="2" maxlength="8000" required placeholder="希望团队交付什么？"></textarea></label>
-              <div class="coordinator-project-field"><label for="coordinator-project-path">绑定项目目录（可选）</label><div class="coordinator-project-row"><input id="coordinator-project-path" name="project_path" type="text" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="留空按纯文本协作；填入工作区内项目路径可改文件并跑测试"><button type="button" id="coordinator-pick-folder" hidden>选择目录</button></div><p id="coordinator-workspace-hint" class="coordinator-meta" hidden></p></div>
-              <div class="coordinator-form-row"><label>总 token 预算<input name="token_budget" type="number" min="1" max="10000000" step="1" value="64000" required></label><button type="submit">生成计划</button></div>
-            </form>
-          </details>
-          <p class="inline-error" id="coordinator-sync-error" role="alert" hidden></p>
-          <p class="inline-error" id="coordinator-action-error" role="alert" hidden></p>
-          <div id="coordinator-select" class="coordinator-goal-select" hidden><label>目标记录<select id="coordinator-picker"></select></label></div>
-          <p class="panel-caption" id="coordinator-empty" role="status">正在读取协作目标…</p>
-          <div id="coordinator-goal"></div>
+        <section id="panel-workflows" role="tabpanel" aria-labelledby="tab-workflows" class="workflow-panel" hidden>
+          <div class="workflow-subtabs" role="tablist" aria-label="流程类型">
+            <button role="tab" id="subtab-coordinator" aria-controls="panel-coordinator" aria-selected="false" data-workflow-view="coordinator" tabindex="-1" hidden>协作目标</button>
+            <button role="tab" id="subtab-briefings" aria-controls="panel-briefings" aria-selected="true" data-workflow-view="briefings">每日晨报</button>
+          </div>
+          <section id="panel-coordinator" role="tabpanel" aria-labelledby="subtab-coordinator" class="visual-body" hidden>
+            <details id="coordinator-new"><summary>新建协作目标</summary>
+              <form id="coordinator-form"><label>一句话目标<textarea name="goal" rows="2" maxlength="8000" required placeholder="希望团队交付什么？"></textarea></label>
+                <div class="coordinator-project-field"><label for="coordinator-project-path">绑定项目目录（可选）</label><div class="coordinator-project-row"><input id="coordinator-project-path" name="project_path" type="text" maxlength="4096" spellcheck="false" autocomplete="off" placeholder="留空按纯文本协作；填入工作区内项目路径可改文件并跑测试"><button type="button" id="coordinator-pick-folder" hidden>选择目录</button></div><p id="coordinator-workspace-hint" class="coordinator-meta" hidden></p></div>
+                <div class="coordinator-form-row"><label>总 token 预算<input name="token_budget" type="number" min="1" max="10000000" step="1" value="64000" required></label><button type="submit">生成计划</button></div>
+              </form>
+            </details>
+            <p class="inline-error" id="coordinator-sync-error" role="alert" hidden></p>
+            <p class="inline-error" id="coordinator-action-error" role="alert" hidden></p>
+            <div id="coordinator-select" class="coordinator-goal-select" hidden><label>目标记录<select id="coordinator-picker"></select></label></div>
+            <p class="panel-caption" id="coordinator-empty" role="status">正在读取协作目标…</p>
+            <div id="coordinator-goal"></div>
+          </section>
+          <section id="panel-briefings" role="tabpanel" aria-labelledby="subtab-briefings" class="visual-body">
+            <header class="briefing-head"><div><strong id="briefing-rate">按时送达率 —</strong><p class="panel-caption" id="briefing-counts">按本期截止时间统计</p></div><button type="button" id="new-briefing">排一期晨报</button></header>
+            <p id="briefing-error" class="inline-error" role="alert" hidden></p>
+            <form id="briefing-form" hidden><label>期号日期<input name="date" type="date" required></label><label>投递截止（本地时间）<input name="deadline" type="datetime-local" required></label><div id="briefing-roles"></div><div class="briefing-actions"><button type="submit">创建并分派选题</button><button type="button" id="cancel-briefing">取消</button></div></form>
+            <div id="briefing-list"></div>
+          </section>
         </section>
-        <section id="panel-briefings" role="tabpanel" aria-labelledby="tab-briefings" class="visual-body" hidden>
-          <header class="briefing-head"><div><strong id="briefing-rate">按时送达率 —</strong><p class="panel-caption" id="briefing-counts">按本期截止时间统计</p></div><button type="button" id="new-briefing">排一期晨报</button></header>
-          <p id="briefing-error" class="inline-error" role="alert" hidden></p>
-          <form id="briefing-form" hidden><label>期号日期<input name="date" type="date" required></label><label>投递截止（本地时间）<input name="deadline" type="datetime-local" required></label><div id="briefing-roles"></div><div class="briefing-actions"><button type="submit">创建并分派选题</button><button type="button" id="cancel-briefing">取消</button></div></form>
-          <div id="briefing-list"></div>
-        </section>
-        <section id="panel-steps" role="tabpanel" aria-labelledby="tab-steps" class="visual-body" hidden><p class="panel-caption">伙伴汇报的实际执行记录</p><div id="step-list"></div></section>
       </section>
     </aside>
     <main class="conversation" id="conversation">
@@ -76,8 +81,9 @@
         <div id="office-messages">
           <div id="member-task-summary"></div>
       <div class="connection-note" id="connection-note" role="status"></div>
+      <div class="handoff-banner" id="handoff-banner" role="status" aria-live="polite" hidden><span id="handoff-banner-text"></span><button type="button" id="handoff-stop">立即停止</button></div>
       <div class="message-log" id="message-log" role="log" aria-label="聊天记录" aria-live="polite" aria-relevant="additions"></div>
-      <div class="composer-area"><div class="recipient-list" id="recipients" aria-label="提醒哪些伙伴"></div><div class="quote-draft" id="quote-draft" hidden><span id="quote-text"></span><button id="quote-cancel" aria-label="取消引用">×</button></div><p class="inline-error" id="chat-error" role="alert" hidden></p><form class="composer" id="composer"><textarea id="composer-input" rows="1" maxlength="2000" placeholder="@伙伴分配工作，或和大家一起讨论…" aria-label="输入消息"></textarea><div class="composer-tools"><select id="delivery-kind" aria-label="交付形式" hidden><option value="">普通消息</option><option value="document">共享文档</option><option value="table">共享表格</option><option value="chart">共享图表</option><option value="html">交互 HTML</option></select><span id="composer-hint">Enter 发送 · Shift + Enter 换行</span><button id="send-button" type="submit" aria-label="发送消息" disabled>↑</button></div></form><p class="composer-foot" id="composer-foot">群聊共享上下文 · 成果同步在左侧</p></div>
+      <div class="composer-area"><div class="recipient-list" id="recipients" aria-label="提醒哪些伙伴"></div><div class="quote-draft" id="quote-draft" hidden><span id="quote-text"></span><button id="quote-cancel" aria-label="取消引用">×</button></div><p class="inline-error" id="chat-error" role="alert" hidden></p><form class="composer" id="composer"><textarea id="composer-input" rows="1" maxlength="2000" placeholder="@伙伴分配工作，或和大家一起讨论…" aria-label="输入消息"></textarea><div class="composer-tools"><select id="delivery-kind" aria-label="交付形式" hidden><option value="">普通消息</option><option value="document">共享文档</option><option value="table">共享表格</option><option value="chart">共享图表</option><option value="html">交互 HTML</option></select><label class="handoff-control" id="handoff-control" hidden><span>成员接力</span><select id="handoff-max-hops"><option value="0">关闭</option><option value="1">最多 1 轮</option><option value="2">最多 2 轮</option><option value="3" selected>最多 3 轮</option><option value="5">最多 5 轮</option></select></label><span id="composer-hint">Enter 发送 · Shift + Enter 换行</span><button id="send-button" type="submit" aria-label="发送消息" disabled>↑</button></div></form><p class="composer-foot" id="composer-foot">群聊共享上下文 · 成果同步在左侧</p></div>
         </div>
       </section>
       <div class="create-navigation" id="create-navigation" hidden><strong>创建成员</strong><button id="cancel-create" type="button">返回对话</button></div>
