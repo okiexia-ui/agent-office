@@ -1,4 +1,5 @@
 import {DESKS} from './layout.js';
+import {savePiSetup} from './pi-model-setup.js';
 
 export const TEAM_PRESETS = Object.freeze([
   Object.freeze({
@@ -236,28 +237,33 @@ const SERVER_STATUS = {
   idle: '未发现'
 };
 
-function el(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(props || {})) {
-    if (value == null || value === false) continue;
-    if (key === 'className') node.className = value;
-    else if (key === 'text') node.textContent = String(value);
-    else if (key === 'dataset') {
-      for (const [dk, dv] of Object.entries(value)) node.dataset[dk] = String(dv);
-    } else if (key.startsWith('on') && typeof value === 'function') {
-      node[key.toLowerCase()] = value;
-    } else if (key in node && key !== 'list') {
-      node[key] = value;
-    } else {
-      node.setAttribute(key, value === true ? '' : String(value));
+function makeEl(doc) {
+  return function create(tag, props = {}, ...children) {
+    const d = doc || globalThis.document;
+    const node = d.createElement(tag);
+    for (const [key, value] of Object.entries(props || {})) {
+      if (value == null || value === false) continue;
+      if (key === 'className') node.className = value;
+      else if (key === 'text') node.textContent = String(value);
+      else if (key === 'dataset') {
+        for (const [dk, dv] of Object.entries(value)) node.dataset[dk] = String(dv);
+      } else if (key.startsWith('on') && typeof value === 'function') {
+        node[key.toLowerCase()] = value;
+      } else if (key in node && key !== 'list') {
+        node[key] = value;
+      } else {
+        node.setAttribute(key, value === true ? '' : String(value));
+      }
     }
-  }
-  for (const child of children.flat()) {
-    if (child == null || child === false) continue;
-    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
-  }
-  return node;
+    for (const child of children.flat()) {
+      if (child == null || child === false) continue;
+      node.append(typeof child === 'string' ? d.createTextNode(child) : child);
+    }
+    return node;
+  };
 }
+
+const el = makeEl();
 
 async function requestJson(api, path, method = 'GET', body) {
   if (api && method === 'GET') return api(path);
@@ -289,6 +295,7 @@ function formatTime(value) {
 }
 
 function mountDialog(dialog, {title, badge, onCleanup}) {
+  const h = makeEl(dialog?.ownerDocument);
   dialog._v3Cleanup?.();
   dialog._v3Cleanup = null;
   const cleanup = () => {
@@ -300,21 +307,21 @@ function mountDialog(dialog, {title, badge, onCleanup}) {
   dialog.onclick = e => {
     if (e.target === dialog) dialog.close();
   };
-  const closeBtn = el('button', {
+  const closeBtn = h('button', {
     type: 'button',
     className: 'v3-close',
     'aria-label': '关闭窗口',
     text: '×',
     onclick: () => dialog.close()
   });
-  const titleWrap = el(
+  const titleWrap = h(
     'div',
     {className: 'v3-title-wrap'},
-    el('h2', {text: title}),
-    badge ? el('span', {className: 'v3-badge', text: badge}) : null
+    h('h2', {text: title}),
+    badge ? h('span', {className: 'v3-badge', text: badge}) : null
   );
-  const header = el('header', {className: 'v3-head'}, titleWrap, closeBtn);
-  const body = el('div', {className: 'v3-body'});
+  const header = h('header', {className: 'v3-head'}, titleWrap, closeBtn);
+  const body = h('div', {className: 'v3-body'});
   dialog.replaceChildren(header, body);
   if (!dialog.open) dialog.showModal();
   return body;
@@ -685,23 +692,698 @@ export function openCaseReplayModal({dialog} = {}) {
   restartTimer();
 }
 
+function mountMemoryUI({doc, target, api, notify, compact = false}) {
+  const h = makeEl(doc);
+  const memFeedback = h('p', {className: 'v3-feedback', role: 'status', hidden: true});
+  const memQuery = h('input', {
+    id: 'v3-memory-search',
+    type: 'search',
+    placeholder: '搜索团队记忆标题、内容或标签…',
+    'aria-label': '搜索团队记忆'
+  });
+  const memSearchBtn = h('button', {type: 'submit', className: 'v3-secondary', text: '检索'});
+  const memSearchForm = h('form', {className: 'v3-inline-form'}, memQuery, memSearchBtn);
+  const memList = h('div', {className: 'v3-list', id: 'v3-memory-list'});
+
+  const memTitle = h('input', {
+    id: 'v3-memory-title',
+    required: true,
+    maxLength: 120,
+    placeholder: '例如：发布前必须通过构建体积预算检查'
+  });
+  const memContent = h('textarea', {
+    id: 'v3-memory-content',
+    rows: 2,
+    required: true,
+    maxLength: 4000,
+    placeholder: '写下团队约定、背景知识或长期决策，对话时将自动注入上下文…'
+  });
+  const memTags = h('input', {
+    id: 'v3-memory-tags',
+    maxLength: 200,
+    placeholder: '标签（逗号分隔，可选，如：架构, 发布规范）'
+  });
+  const memPinned = h('input', {id: 'v3-memory-pinned', type: 'checkbox', checked: true});
+  const memSubmit = h('button', {type: 'submit', className: 'v3-primary', text: '新增团队记忆'});
+  const memForm = h(
+    'form',
+    {id: 'v3-memory-form', className: 'v3-card-form'},
+    compact ? null : h('strong', {text: '新增团队记忆'}),
+    h('label', {className: 'v3-field'}, '标题', memTitle),
+    h('label', {className: 'v3-field'}, '内容', memContent),
+    h(
+      'div',
+      {className: 'v3-form-row'},
+      h('label', {className: 'v3-field'}, '标签', memTags),
+      h('label', {className: 'v3-check'}, memPinned, '置顶优先注入')
+    ),
+    h('div', {className: 'v3-actions'}, memSubmit)
+  );
+
+  const archiveBadge = h('span', {className: 'v3-count-pill', text: 'SQLite 归档'});
+  const archiveQuery = h('input', {
+    id: 'v3-archive-search',
+    type: 'search',
+    placeholder: '检索历史对话、协作成果或执行记录…',
+    'aria-label': '历史归档检索'
+  });
+  const archiveSearchBtn = h('button', {type: 'submit', className: 'v3-secondary', text: '查归档'});
+  const archiveForm = h('form', {id: 'v3-archive-form', className: 'v3-inline-form'}, archiveQuery, archiveSearchBtn);
+  const archiveList = h('div', {className: 'v3-list', id: 'v3-archive-list'});
+
+  let addBox = null;
+  if (compact) {
+    addBox = h(
+      'details',
+      {id: 'v3-memory-add', className: 'memory-add-box'},
+      h('summary', {text: '＋ 新增团队记忆'}),
+      memForm
+    );
+    const memTabPanel = h(
+      'section',
+      {id: 'v3-drawer-panel-memory', className: 'v3-panel', role: 'tabpanel'},
+      memFeedback,
+      memSearchForm,
+      memList,
+      addBox
+    );
+    const archTabPanel = h(
+      'section',
+      {id: 'v3-drawer-panel-archive', className: 'v3-panel', role: 'tabpanel', hidden: true},
+      archiveForm,
+      archiveList
+    );
+    const tabMemoryBtn = h('button', {
+      type: 'button',
+      role: 'tab',
+      id: 'v3-drawer-tab-memory',
+      className: 'is-active',
+      'aria-selected': 'true',
+      text: '团队记忆'
+    });
+    const tabArchiveBtn = h('button', {
+      type: 'button',
+      role: 'tab',
+      id: 'v3-drawer-tab-archive',
+      'aria-selected': 'false',
+      text: '历史归档'
+    });
+    const switchSubTab = next => {
+      const onMem = next === 'memory';
+      tabMemoryBtn.setAttribute('aria-selected', String(onMem));
+      tabMemoryBtn.classList.toggle('is-active', onMem);
+      tabArchiveBtn.setAttribute('aria-selected', String(!onMem));
+      tabArchiveBtn.classList.toggle('is-active', !onMem);
+      memTabPanel.hidden = !onMem;
+      archTabPanel.hidden = onMem;
+    };
+    tabMemoryBtn.onclick = () => switchSubTab('memory');
+    tabArchiveBtn.onclick = () => switchSubTab('archive');
+    const tabsBar = h(
+      'div',
+      {className: 'v3-tabs', role: 'tablist', 'aria-label': '记忆与历史归档'},
+      tabMemoryBtn,
+      tabArchiveBtn,
+      archiveBadge
+    );
+    target.append(tabsBar, memTabPanel, archTabPanel);
+  } else {
+    target.append(
+      memFeedback,
+      memForm,
+      h('div', {className: 'v3-section-head'}, h('h3', {text: '已保存记忆'})),
+      memSearchForm,
+      memList,
+      h('div', {className: 'v3-section-head'}, h('h3', {text: '历史归档检索'}), archiveBadge),
+      archiveForm,
+      archiveList
+    );
+  }
+
+  const showMemError = msg => {
+    memFeedback.textContent = msg || '';
+    memFeedback.hidden = !msg;
+    memFeedback.classList.toggle('is-error', Boolean(msg));
+  };
+
+  async function loadMemories() {
+    showMemError('');
+    try {
+      const q = memQuery.value.trim();
+      const url = '/api/local/memory' + (q ? '?q=' + encodeURIComponent(q) : '');
+      const data = await requestJson(api, url, 'GET');
+      const memories = Array.isArray(data?.memories) ? data.memories : [];
+      if (typeof data?.archiveCount === 'number') archiveBadge.textContent = `共 ${data.archiveCount} 条归档`;
+      if (!memories.length) {
+        memList.replaceChildren(
+          h('p', {
+            className: 'v3-empty',
+            text: q ? '未找到匹配的团队记忆。' : '还没有团队记忆，可在此新增或在聊天消息旁点「记住」。'
+          })
+        );
+        return;
+      }
+      memList.replaceChildren(
+        ...memories.map(item => {
+          const delBtn = h('button', {
+            type: 'button',
+            className: 'v3-danger',
+            text: '删除',
+            onclick: async () => {
+              delBtn.disabled = true;
+              try {
+                await requestJson(null, '/api/local/memory/' + encodeURIComponent(item.id), 'DELETE');
+                notify?.('已删除该条团队记忆');
+                await loadMemories();
+              } catch (err) {
+                showMemError(err.message);
+                delBtn.disabled = false;
+              }
+            }
+          });
+          const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean) : [];
+          return h(
+            'article',
+            {className: 'memory-card'},
+            h(
+              'div',
+              {className: 'memory-card-head'},
+              h(
+                'div',
+                {className: 'memory-title-row'},
+                h('strong', {text: item.title || '未命名记忆'}),
+                item.pinned ? h('span', {className: 'v3-pill', text: '置顶'}) : null
+              ),
+              delBtn
+            ),
+            h('p', {className: 'memory-content', text: item.content || ''}),
+            h(
+              'div',
+              {className: 'memory-meta'},
+              ...tags.map(tag => h('span', {className: 'v3-tag', text: '#' + tag})),
+              h('span', {
+                className: 'v3-muted',
+                text: [item.source ? `来源：${item.source}` : '', formatTime(item.updatedAt || item.createdAt)]
+                  .filter(Boolean)
+                  .join(' · ')
+              })
+            )
+          );
+        })
+      );
+    } catch (err) {
+      showMemError(err.message || '无法读取团队记忆。');
+    }
+  }
+
+  async function loadArchive() {
+    try {
+      const q = archiveQuery.value.trim();
+      const params = new URLSearchParams({limit: '20'});
+      if (q) params.set('q', q);
+      const data = await requestJson(api, '/api/local/memory/archive?' + params.toString(), 'GET');
+      const items = Array.isArray(data?.items) ? data.items : [];
+      if (!items.length) {
+        archiveList.replaceChildren(
+          h('p', {
+            className: 'v3-empty',
+            text: q ? '未在历史归档中找到匹配记录。' : '暂无历史归档记录，对话与交付成果会自动持久化到本机 SQLite。'
+          })
+        );
+        return;
+      }
+      archiveList.replaceChildren(
+        ...items.map(item =>
+          h(
+            'article',
+            {className: 'v3-archive-row'},
+            h(
+              'div',
+              {className: 'v3-archive-head'},
+              h('span', {className: 'v3-pill', text: KIND_LABELS[item.kind] || item.kind || '记录'}),
+              item.authorName ? h('strong', {text: item.authorName}) : null,
+              item.title ? h('span', {className: 'v3-archive-title', text: item.title}) : null,
+              h('span', {className: 'v3-muted', text: formatTime(item.createdAt)})
+            ),
+            h('p', {className: 'v3-archive-text', text: item.content || ''})
+          )
+        )
+      );
+    } catch (err) {
+      archiveList.replaceChildren(h('p', {className: 'v3-empty', text: err.message || '历史归档暂不可用。'}));
+    }
+  }
+
+  memSearchForm.onsubmit = e => {
+    e.preventDefault();
+    void loadMemories();
+  };
+  archiveForm.onsubmit = e => {
+    e.preventDefault();
+    void loadArchive();
+  };
+  memForm.onsubmit = async e => {
+    e.preventDefault();
+    const title = memTitle.value.trim();
+    const content = memContent.value.trim();
+    if (!title || !content) return;
+    const tags = memTags.value
+      .split(/[,，\s]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    memSubmit.disabled = true;
+    showMemError('');
+    try {
+      await requestJson(api, '/api/local/memory', 'POST', {
+        title,
+        content,
+        tags,
+        source: 'manual',
+        pinned: memPinned.checked
+      });
+      memTitle.value = '';
+      memContent.value = '';
+      memTags.value = '';
+      if (addBox) addBox.open = false;
+      notify?.('已存入团队记忆');
+      await loadMemories();
+    } catch (err) {
+      showMemError(err.message || '保存记忆失败。');
+    } finally {
+      memSubmit.disabled = false;
+    }
+  };
+
+  void loadMemories();
+  void loadArchive();
+  return {
+    refresh: () => Promise.all([loadMemories(), loadArchive()]),
+    focusSearch: () => memQuery.focus?.()
+  };
+}
+
+function mountMcpUI({doc, target, api, notify}) {
+  const h = makeEl(doc);
+  const mcpFeedback = h('p', {className: 'v3-feedback', role: 'status', hidden: true});
+  const nameInput = h('input', {
+    id: 'v3-mcp-name',
+    required: true,
+    maxLength: 60,
+    placeholder: '例如：本机文档检索'
+  });
+  const transportSelect = h(
+    'select',
+    {id: 'v3-mcp-transport'},
+    h('option', {value: 'http', text: 'HTTP（Streamable / JSON-RPC）'}),
+    h('option', {value: 'stdio', text: '本机命令（stdio）'})
+  );
+  const urlInput = h('input', {
+    id: 'v3-mcp-url',
+    type: 'url',
+    placeholder: 'http://127.0.0.1:8787/mcp 或 https://...'
+  });
+  const headerKeyInput = h('input', {
+    id: 'v3-mcp-header-key',
+    placeholder: '可选认证头名，如 Authorization'
+  });
+  const headerValInput = h('input', {
+    id: 'v3-mcp-header-val',
+    type: 'password',
+    placeholder: '可选认证头值（仅本机 0600 保存，不回显）'
+  });
+  const cmdInput = h('input', {
+    id: 'v3-mcp-command',
+    placeholder: '例如：node 或 npx'
+  });
+  const argsInput = h('input', {
+    id: 'v3-mcp-args',
+    placeholder: '空格分隔参数，如：server.mjs --readonly'
+  });
+
+  const httpFields = h(
+    'div',
+    {className: 'v3-stack'},
+    h('label', {className: 'v3-field'}, '服务 URL', urlInput),
+    h(
+      'div',
+      {className: 'v3-form-grid'},
+      h('label', {className: 'v3-field'}, '自定义 Header 名（可选）', headerKeyInput),
+      h('label', {className: 'v3-field'}, 'Header 值（可选）', headerValInput)
+    )
+  );
+  const stdioFields = h(
+    'div',
+    {className: 'v3-form-grid', hidden: true},
+    h('label', {className: 'v3-field'}, '启动命令', cmdInput),
+    h('label', {className: 'v3-field'}, '命令参数（可选）', argsInput)
+  );
+
+  const syncTransport = () => {
+    const isStdio = transportSelect.value === 'stdio';
+    httpFields.hidden = isStdio;
+    stdioFields.hidden = !isStdio;
+    urlInput.disabled = isStdio;
+    headerKeyInput.disabled = isStdio;
+    headerValInput.disabled = isStdio;
+    cmdInput.disabled = !isStdio;
+    argsInput.disabled = !isStdio;
+  };
+  transportSelect.onchange = syncTransport;
+  syncTransport();
+
+  const mcpSubmit = h('button', {type: 'submit', className: 'v3-primary', text: '添加 MCP 服务'});
+  const mcpForm = h(
+    'form',
+    {id: 'v3-mcp-form', className: 'v3-card-form'},
+    h('strong', {text: '添加外部 MCP 服务'}),
+    h(
+      'div',
+      {className: 'v3-form-grid'},
+      h('label', {className: 'v3-field'}, '服务名称', nameInput),
+      h('label', {className: 'v3-field'}, '传输方式', transportSelect)
+    ),
+    httpFields,
+    stdioFields,
+    h('div', {className: 'v3-actions'}, mcpSubmit)
+  );
+  const mcpList = h('div', {className: 'v3-list', id: 'v3-mcp-list'});
+
+  target.append(
+    h('p', {
+      className: 'v3-intro',
+      text: '添加外部 MCP 工具服务并点击「发现工具」后，即可在各成员「设置 → 外部 MCP 工具授权」里按需勾选放行。'
+    }),
+    mcpFeedback,
+    mcpForm,
+    h('div', {className: 'v3-section-head'}, h('h3', {text: '已配置 MCP 服务'})),
+    mcpList
+  );
+
+  const showMcpError = msg => {
+    mcpFeedback.textContent = msg || '';
+    mcpFeedback.hidden = !msg;
+    mcpFeedback.classList.toggle('is-error', Boolean(msg));
+  };
+
+  async function loadServers() {
+    showMcpError('');
+    try {
+      const data = await requestJson(api, '/api/local/mcp-servers', 'GET');
+      const servers = Array.isArray(data?.servers) ? data.servers : [];
+      if (!servers.length) {
+        mcpList.replaceChildren(h('p', {className: 'v3-empty', text: '还没有配置外部 MCP 服务。'}));
+        return;
+      }
+      mcpList.replaceChildren(
+        ...servers.map(s => {
+          const discoverBtn = h('button', {
+            type: 'button',
+            className: 'v3-secondary',
+            text: '发现工具',
+            onclick: async () => {
+              discoverBtn.disabled = true;
+              discoverBtn.textContent = '发现中…';
+              showMcpError('');
+              try {
+                const res = await requestJson(
+                  api,
+                  '/api/local/mcp-servers/' + encodeURIComponent(s.id) + '/discover',
+                  'POST',
+                  {}
+                );
+                const count = Array.isArray(res?.tools) ? res.tools.length : 0;
+                notify?.(`已发现 ${count} 个外部工具`);
+                await loadServers();
+              } catch (err) {
+                showMcpError(err.message || '工具发现失败。');
+                await loadServers();
+              }
+            }
+          });
+          const delBtn = h('button', {
+            type: 'button',
+            className: 'v3-danger',
+            text: '删除',
+            onclick: async () => {
+              delBtn.disabled = true;
+              try {
+                await requestJson(null, '/api/local/mcp-servers/' + encodeURIComponent(s.id), 'DELETE');
+                notify?.('已删除外部 MCP 服务');
+                await loadServers();
+              } catch (err) {
+                showMcpError(err.message || '删除 MCP 服务失败。');
+                delBtn.disabled = false;
+              }
+            }
+          });
+
+          const tools = Array.isArray(s.tools) ? s.tools : [];
+          const endpoint =
+            s.transport === 'stdio'
+              ? [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(' ')
+              : s.url || '';
+          const statusText = SERVER_STATUS[s.status] || '未发现';
+
+          return h(
+            'article',
+            {className: 'mcp-server-card'},
+            h(
+              'div',
+              {className: 'mcp-server-head'},
+              h(
+                'div',
+                {className: 'mcp-server-title'},
+                h('strong', {text: s.name}),
+                h('span', {className: 'v3-pill', text: (s.transport || 'http').toUpperCase()}),
+                h('span', {className: `v3-status-pill is-${s.status || 'idle'}`, text: statusText}),
+                s.hasHeaders ? h('span', {className: 'v3-tag', text: '已存认证头'}) : null
+              ),
+              h('div', {className: 'mcp-server-actions'}, discoverBtn, delBtn)
+            ),
+            endpoint ? h('p', {className: 'mcp-endpoint', text: endpoint}) : null,
+            s.error ? h('p', {className: 'mcp-error', text: s.error}) : null,
+            tools.length
+              ? h(
+                  'div',
+                  {className: 'mcp-tool-pills'},
+                  ...tools.map(t =>
+                    h('span', {
+                      className: 'mcp-tool-pill',
+                      title: t.description || t.name,
+                      text: t.name
+                    })
+                  )
+                )
+              : h('p', {className: 'v3-muted', text: '尚未发现工具，点击「发现工具」读取可用能力。'})
+          );
+        })
+      );
+    } catch (err) {
+      showMcpError(err.message || '无法读取 MCP 服务列表。');
+    }
+  }
+
+  mcpForm.onsubmit = async e => {
+    e.preventDefault();
+    const name = nameInput.value.trim();
+    const transport = transportSelect.value;
+    if (!name) return;
+    const payload = {name, transport, enabled: true};
+    if (transport === 'http') {
+      const url = urlInput.value.trim();
+      if (!url) return showMcpError('请填写 HTTP MCP 服务 URL。');
+      payload.url = url;
+      const hk = headerKeyInput.value.trim();
+      const hv = headerValInput.value.trim();
+      if (hk && hv) payload.headers = {[hk]: hv};
+    } else {
+      const command = cmdInput.value.trim();
+      if (!command) return showMcpError('请填写 stdio 启动命令。');
+      payload.command = command;
+      const argsText = argsInput.value.trim();
+      payload.args = argsText ? argsText.split(/\s+/).filter(Boolean) : [];
+    }
+    mcpSubmit.disabled = true;
+    showMcpError('');
+    try {
+      await requestJson(api, '/api/local/mcp-servers', 'POST', payload);
+      nameInput.value = '';
+      urlInput.value = '';
+      headerKeyInput.value = '';
+      headerValInput.value = '';
+      cmdInput.value = '';
+      argsInput.value = '';
+      notify?.('已添加 MCP 服务，点击「发现工具」读取工具列表');
+      await loadServers();
+    } catch (err) {
+      showMcpError(err.message || '添加 MCP 服务失败。');
+    } finally {
+      mcpSubmit.disabled = false;
+    }
+  };
+
+  void loadServers();
+  return {refresh: loadServers};
+}
+
+export async function createLocalMember({name, url, model}, button, {people, refresh, select, notify} = {}) {
+  button.disabled = true;
+  try {
+    const studio = (path = '', method = 'GET', body) =>
+      fetch('/api/studio' + path, {
+        method,
+        cache: 'no-store',
+        ...(body && {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+      }).then(async r => {
+        const data = await r.json();
+        if (!r.ok) throw Error(data.error || '创建失败，请重试。');
+        return data;
+      });
+    const catalog = await studio();
+    const connection =
+      catalog.connections.find(c => c.baseUrl === url && c.model === model) ||
+      (await studio('/connections', 'POST', {name: name + ' · ' + model, baseUrl: url, model})).connection;
+    const taken = new Set(people().map(a => a.name));
+    let memberName = '本机助手';
+    for (let i = 2; taken.has(memberName); i++) memberName = '本机助手 ' + i;
+    const {agent} = await studio('/agents', 'POST', {
+      name: memberName,
+      role: '用本机 ' + name + ' 处理日常工作',
+      instructions: '',
+      connectionId: connection.id
+    });
+    await refresh();
+    await select(agent.id);
+    notify?.('已创建「' + agent.name + '」，使用本机 ' + name + ' · ' + model + '。');
+  } catch (error) {
+    notify?.(error.message);
+    button.disabled = false;
+  }
+}
+
+export async function usePiModel(
+  {name, url, model},
+  button,
+  {loadProfiles, getProfiles, refresh, render, notify} = {}
+) {
+  button.disabled = true;
+  try {
+    await savePiSetup({url, model});
+    notify?.('正在让 Pi 使用本机 ' + name + ' · ' + model + '…');
+    for (let i = 0; i < 60; i++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      await loadProfiles();
+      const state = getProfiles().find(p => p.id === 'pi-local')?.local?.state;
+      if (state && state !== 'starting') break;
+    }
+    await refresh();
+    render?.();
+  } catch (error) {
+    notify?.(error.message);
+    button.disabled = false;
+  }
+}
+
+export async function saveMessageMemory({api, message, scope, notify, onSaved} = {}) {
+  if (!message?.content) return false;
+  const text = String(message.content).trim();
+  const who = (message.role || message.authorType) === 'user' ? '你' : message.authorName || '伙伴';
+  try {
+    await requestJson(api, '/api/local/memory', 'POST', {
+      title: `${who}：${text.replace(/\s+/g, ' ')}`.slice(0, 60),
+      content: text.slice(0, 4000),
+      source: scope === 'group' ? 'channel' : 'direct',
+      pinned: true
+    });
+    notify?.('已存入团队记忆');
+    await onSaved?.();
+    return true;
+  } catch (err) {
+    notify?.(err.message || '存入记忆失败');
+    return false;
+  }
+}
+
+export function mountMemoryDrawer({container, api, notify, onClose} = {}) {
+  if (!container) return {close() {}, refresh: async () => {}, focusSearch() {}};
+  const doc = container.ownerDocument || globalThis.document;
+  const h = makeEl(doc);
+  container._v3Cleanup?.();
+  container._v3Cleanup = null;
+
+  let closed = false;
+  const cleanup = () => {
+    closed = true;
+    doc?.removeEventListener?.('keydown', onKeyDown);
+    if (container._v3Cleanup === cleanup) container._v3Cleanup = null;
+  };
+  const close = () => {
+    if (closed) return;
+    cleanup();
+    container.hidden = true;
+    onClose?.();
+  };
+  const onKeyDown = e => {
+    if (e.key === 'Escape' && !container.hidden && !doc?.querySelector?.('dialog[open]')) {
+      e.preventDefault?.();
+      close();
+    }
+  };
+
+  const closeBtn = h('button', {
+    type: 'button',
+    className: 'v3-close',
+    'aria-label': '关闭团队记忆面板',
+    text: '×',
+    onclick: () => close()
+  });
+  const header = h(
+    'header',
+    {className: 'memory-drawer-head v3-head'},
+    h(
+      'div',
+      {className: 'v3-title-wrap'},
+      h('h2', {text: '团队记忆与归档'}),
+      h('span', {className: 'v3-badge', text: '仅本机 SQLite'})
+    ),
+    closeBtn
+  );
+  const body = h('div', {className: 'memory-drawer-body v3-body'});
+  container.replaceChildren(header, body);
+  container.hidden = false;
+  container._v3Cleanup = cleanup;
+  doc?.addEventListener?.('keydown', onKeyDown);
+
+  const ui = mountMemoryUI({doc, target: body, api, notify, compact: true});
+  return {close, refresh: ui.refresh, focusSearch: ui.focusSearch};
+}
+
+export async function openMcpSettingsModal({dialog, api, notify} = {}) {
+  const doc = dialog?.ownerDocument || globalThis.document;
+  const body = mountDialog(dialog, {title: '外部 MCP 工具与设置', badge: '仅本机存储'});
+  return mountMcpUI({doc, target: body, api, notify});
+}
+
 export async function openToolsMemoryModal({dialog, api, config, initialTab = 'memory', notify} = {}) {
+  const doc = dialog?.ownerDocument || globalThis.document;
+  const h = makeEl(doc);
   const showMemory = Boolean(config?.memory);
   const showMcp = Boolean(config?.mcpClient);
   const body = mountDialog(dialog, {title: '外部工具与团队记忆', badge: '仅本机存储'});
 
   if (!showMemory && !showMcp) {
-    body.append(el('p', {className: 'v3-intro', text: '当前运行模式未开启外部 MCP 工具或团队记忆功能。'}));
+    body.append(h('p', {className: 'v3-intro', text: '当前运行模式未开启外部 MCP 工具或团队记忆功能。'}));
     return;
   }
 
   let activeTab = initialTab === 'mcp' && showMcp ? 'mcp' : showMemory ? 'memory' : 'mcp';
-  const tabsBar = el('div', {className: 'v3-tabs', role: 'tablist', 'aria-label': '工具与记忆分区'});
+  const tabsBar = h('div', {className: 'v3-tabs', role: 'tablist', 'aria-label': '工具与记忆分区'});
   const tabBtns = {};
   const panels = {};
 
-  const memoryPanel = el('section', {id: 'v3-panel-memory', className: 'v3-panel', role: 'tabpanel', hidden: true});
-  const mcpPanel = el('section', {id: 'v3-panel-mcp', className: 'v3-panel', role: 'tabpanel', hidden: true});
+  const memoryPanel = h('section', {id: 'v3-panel-memory', className: 'v3-panel', role: 'tabpanel', hidden: true});
+  const mcpPanel = h('section', {id: 'v3-panel-mcp', className: 'v3-panel', role: 'tabpanel', hidden: true});
 
   function switchTab(next) {
     activeTab = next;
@@ -713,7 +1395,7 @@ export async function openToolsMemoryModal({dialog, api, config, initialTab = 'm
   }
 
   if (showMemory) {
-    const btn = el('button', {
+    const btn = h('button', {
       type: 'button',
       role: 'tab',
       id: 'v3-tab-memory',
@@ -725,7 +1407,7 @@ export async function openToolsMemoryModal({dialog, api, config, initialTab = 'm
     tabsBar.append(btn);
   }
   if (showMcp) {
-    const btn = el('button', {
+    const btn = h('button', {
       type: 'button',
       role: 'tab',
       id: 'v3-tab-mcp',
@@ -739,477 +1421,6 @@ export async function openToolsMemoryModal({dialog, api, config, initialTab = 'm
   body.append(tabsBar, ...(showMemory ? [memoryPanel] : []), ...(showMcp ? [mcpPanel] : []));
   switchTab(activeTab);
 
-  if (showMemory) {
-    const memFeedback = el('p', {className: 'v3-feedback', role: 'status', hidden: true});
-    const memQuery = el('input', {
-      id: 'v3-memory-search',
-      type: 'search',
-      placeholder: '搜索团队记忆标题、内容或标签…',
-      'aria-label': '搜索团队记忆'
-    });
-    const memSearchBtn = el('button', {type: 'submit', className: 'v3-secondary', text: '检索'});
-    const memSearchForm = el('form', {className: 'v3-inline-form'}, memQuery, memSearchBtn);
-    const memList = el('div', {className: 'v3-list', id: 'v3-memory-list'});
-
-    const memTitle = el('input', {
-      id: 'v3-memory-title',
-      required: true,
-      maxLength: 120,
-      placeholder: '例如：发布前必须通过构建体积预算检查'
-    });
-    const memContent = el('textarea', {
-      id: 'v3-memory-content',
-      rows: 2,
-      required: true,
-      maxLength: 4000,
-      placeholder: '写下团队约定、背景知识或长期决策，对话时将自动注入上下文…'
-    });
-    const memTags = el('input', {
-      id: 'v3-memory-tags',
-      maxLength: 200,
-      placeholder: '标签（逗号分隔，可选，如：架构, 发布规范）'
-    });
-    const memPinned = el('input', {id: 'v3-memory-pinned', type: 'checkbox', checked: true});
-    const memSubmit = el('button', {type: 'submit', className: 'v3-primary', text: '新增团队记忆'});
-    const memForm = el(
-      'form',
-      {id: 'v3-memory-form', className: 'v3-card-form'},
-      el('strong', {text: '新增团队记忆'}),
-      el('label', {className: 'v3-field'}, '标题', memTitle),
-      el('label', {className: 'v3-field'}, '内容', memContent),
-      el(
-        'div',
-        {className: 'v3-form-row'},
-        el('label', {className: 'v3-field'}, '标签', memTags),
-        el('label', {className: 'v3-check'}, memPinned, '置顶优先注入')
-      ),
-      el('div', {className: 'v3-actions'}, memSubmit)
-    );
-
-    const archiveBadge = el('span', {className: 'v3-count-pill', text: 'SQLite 归档'});
-    const archiveQuery = el('input', {
-      id: 'v3-archive-search',
-      type: 'search',
-      placeholder: '检索历史对话、协作成果或执行记录…',
-      'aria-label': '历史归档检索'
-    });
-    const archiveSearchBtn = el('button', {type: 'submit', className: 'v3-secondary', text: '查归档'});
-    const archiveForm = el(
-      'form',
-      {id: 'v3-archive-form', className: 'v3-inline-form'},
-      archiveQuery,
-      archiveSearchBtn
-    );
-    const archiveList = el('div', {className: 'v3-list', id: 'v3-archive-list'});
-
-    memoryPanel.append(
-      memFeedback,
-      memForm,
-      el('div', {className: 'v3-section-head'}, el('h3', {text: '已保存记忆'})),
-      memSearchForm,
-      memList,
-      el('div', {className: 'v3-section-head'}, el('h3', {text: '历史归档检索'}), archiveBadge),
-      archiveForm,
-      archiveList
-    );
-
-    const showMemError = msg => {
-      memFeedback.textContent = msg || '';
-      memFeedback.hidden = !msg;
-      memFeedback.classList.toggle('is-error', Boolean(msg));
-    };
-
-    async function loadMemories() {
-      showMemError('');
-      try {
-        const q = memQuery.value.trim();
-        const url = '/api/local/memory' + (q ? '?q=' + encodeURIComponent(q) : '');
-        const data = await requestJson(api, url, 'GET');
-        const memories = Array.isArray(data?.memories) ? data.memories : [];
-        if (typeof data?.archiveCount === 'number') archiveBadge.textContent = `共 ${data.archiveCount} 条归档`;
-        if (!memories.length) {
-          memList.replaceChildren(
-            el('p', {
-              className: 'v3-empty',
-              text: q ? '未找到匹配的团队记忆。' : '还没有团队记忆，可在此新增或在聊天消息旁点「记住」。'
-            })
-          );
-          return;
-        }
-        memList.replaceChildren(
-          ...memories.map(item => {
-            const delBtn = el('button', {
-              type: 'button',
-              className: 'v3-danger',
-              text: '删除',
-              onclick: async () => {
-                delBtn.disabled = true;
-                try {
-                  await requestJson(null, '/api/local/memory/' + encodeURIComponent(item.id), 'DELETE');
-                  notify?.('已删除该条团队记忆');
-                  await loadMemories();
-                } catch (err) {
-                  showMemError(err.message);
-                  delBtn.disabled = false;
-                }
-              }
-            });
-            const tags = Array.isArray(item.tags) ? item.tags.filter(Boolean) : [];
-            return el(
-              'article',
-              {className: 'memory-card'},
-              el(
-                'div',
-                {className: 'memory-card-head'},
-                el(
-                  'div',
-                  {className: 'memory-title-row'},
-                  el('strong', {text: item.title || '未命名记忆'}),
-                  item.pinned ? el('span', {className: 'v3-pill', text: '置顶'}) : null
-                ),
-                delBtn
-              ),
-              el('p', {className: 'memory-content', text: item.content || ''}),
-              el(
-                'div',
-                {className: 'memory-meta'},
-                ...tags.map(tag => el('span', {className: 'v3-tag', text: '#' + tag})),
-                el('span', {
-                  className: 'v3-muted',
-                  text: [item.source ? `来源：${item.source}` : '', formatTime(item.updatedAt || item.createdAt)]
-                    .filter(Boolean)
-                    .join(' · ')
-                })
-              )
-            );
-          })
-        );
-      } catch (err) {
-        showMemError(err.message || '无法读取团队记忆。');
-      }
-    }
-
-    async function loadArchive() {
-      try {
-        const q = archiveQuery.value.trim();
-        const params = new URLSearchParams({limit: '20'});
-        if (q) params.set('q', q);
-        const data = await requestJson(api, '/api/local/memory/archive?' + params.toString(), 'GET');
-        const items = Array.isArray(data?.items) ? data.items : [];
-        if (!items.length) {
-          archiveList.replaceChildren(
-            el('p', {
-              className: 'v3-empty',
-              text: q ? '未在历史归档中找到匹配记录。' : '暂无历史归档记录，对话与交付成果会自动持久化到本机 SQLite。'
-            })
-          );
-          return;
-        }
-        archiveList.replaceChildren(
-          ...items.map(item =>
-            el(
-              'article',
-              {className: 'v3-archive-row'},
-              el(
-                'div',
-                {className: 'v3-archive-head'},
-                el('span', {className: 'v3-pill', text: KIND_LABELS[item.kind] || item.kind || '记录'}),
-                item.authorName ? el('strong', {text: item.authorName}) : null,
-                item.title ? el('span', {className: 'v3-archive-title', text: item.title}) : null,
-                el('span', {className: 'v3-muted', text: formatTime(item.createdAt)})
-              ),
-              el('p', {className: 'v3-archive-text', text: item.content || ''})
-            )
-          )
-        );
-      } catch (err) {
-        archiveList.replaceChildren(el('p', {className: 'v3-empty', text: err.message || '历史归档暂不可用。'}));
-      }
-    }
-
-    memSearchForm.onsubmit = e => {
-      e.preventDefault();
-      void loadMemories();
-    };
-    archiveForm.onsubmit = e => {
-      e.preventDefault();
-      void loadArchive();
-    };
-    memForm.onsubmit = async e => {
-      e.preventDefault();
-      const title = memTitle.value.trim();
-      const content = memContent.value.trim();
-      if (!title || !content) return;
-      const tags = memTags.value
-        .split(/[,，\s]+/)
-        .map(s => s.trim())
-        .filter(Boolean)
-        .slice(0, 8);
-      memSubmit.disabled = true;
-      showMemError('');
-      try {
-        await requestJson(api, '/api/local/memory', 'POST', {
-          title,
-          content,
-          tags,
-          source: 'manual',
-          pinned: memPinned.checked
-        });
-        memTitle.value = '';
-        memContent.value = '';
-        memTags.value = '';
-        notify?.('已存入团队记忆');
-        await loadMemories();
-      } catch (err) {
-        showMemError(err.message || '保存记忆失败。');
-      } finally {
-        memSubmit.disabled = false;
-      }
-    };
-
-    void loadMemories();
-    void loadArchive();
-  }
-
-  if (showMcp) {
-    const mcpFeedback = el('p', {className: 'v3-feedback', role: 'status', hidden: true});
-    const nameInput = el('input', {
-      id: 'v3-mcp-name',
-      required: true,
-      maxLength: 60,
-      placeholder: '例如：本机文档检索'
-    });
-    const transportSelect = el(
-      'select',
-      {id: 'v3-mcp-transport'},
-      el('option', {value: 'http', text: 'HTTP（Streamable / JSON-RPC）'}),
-      el('option', {value: 'stdio', text: '本机命令（stdio）'})
-    );
-    const urlInput = el('input', {
-      id: 'v3-mcp-url',
-      type: 'url',
-      placeholder: 'http://127.0.0.1:8787/mcp 或 https://...'
-    });
-    const headerKeyInput = el('input', {
-      id: 'v3-mcp-header-key',
-      placeholder: '可选认证头名，如 Authorization'
-    });
-    const headerValInput = el('input', {
-      id: 'v3-mcp-header-val',
-      type: 'password',
-      placeholder: '可选认证头值（仅本机 0600 保存，不回显）'
-    });
-    const cmdInput = el('input', {
-      id: 'v3-mcp-command',
-      placeholder: '例如：node 或 npx'
-    });
-    const argsInput = el('input', {
-      id: 'v3-mcp-args',
-      placeholder: '空格分隔参数，如：server.mjs --readonly'
-    });
-
-    const httpFields = el(
-      'div',
-      {className: 'v3-stack'},
-      el('label', {className: 'v3-field'}, '服务 URL', urlInput),
-      el(
-        'div',
-        {className: 'v3-form-grid'},
-        el('label', {className: 'v3-field'}, '自定义 Header 名（可选）', headerKeyInput),
-        el('label', {className: 'v3-field'}, 'Header 值（可选）', headerValInput)
-      )
-    );
-    const stdioFields = el(
-      'div',
-      {className: 'v3-form-grid', hidden: true},
-      el('label', {className: 'v3-field'}, '启动命令', cmdInput),
-      el('label', {className: 'v3-field'}, '命令参数（可选）', argsInput)
-    );
-
-    const syncTransport = () => {
-      const isStdio = transportSelect.value === 'stdio';
-      httpFields.hidden = isStdio;
-      stdioFields.hidden = !isStdio;
-      urlInput.disabled = isStdio;
-      headerKeyInput.disabled = isStdio;
-      headerValInput.disabled = isStdio;
-      cmdInput.disabled = !isStdio;
-      argsInput.disabled = !isStdio;
-    };
-    transportSelect.onchange = syncTransport;
-    syncTransport();
-
-    const mcpSubmit = el('button', {type: 'submit', className: 'v3-primary', text: '添加 MCP 服务'});
-    const mcpForm = el(
-      'form',
-      {id: 'v3-mcp-form', className: 'v3-card-form'},
-      el('strong', {text: '添加外部 MCP 服务'}),
-      el(
-        'div',
-        {className: 'v3-form-grid'},
-        el('label', {className: 'v3-field'}, '服务名称', nameInput),
-        el('label', {className: 'v3-field'}, '传输方式', transportSelect)
-      ),
-      httpFields,
-      stdioFields,
-      el('div', {className: 'v3-actions'}, mcpSubmit)
-    );
-    const mcpList = el('div', {className: 'v3-list', id: 'v3-mcp-list'});
-
-    mcpPanel.append(
-      el('p', {
-        className: 'v3-intro',
-        text: '添加外部 MCP 工具服务并点击「发现工具」后，即可在各成员「设置 → 外部 MCP 工具授权」里按需勾选放行。'
-      }),
-      mcpFeedback,
-      mcpForm,
-      el('div', {className: 'v3-section-head'}, el('h3', {text: '已配置 MCP 服务'})),
-      mcpList
-    );
-
-    const showMcpError = msg => {
-      mcpFeedback.textContent = msg || '';
-      mcpFeedback.hidden = !msg;
-      mcpFeedback.classList.toggle('is-error', Boolean(msg));
-    };
-
-    async function loadServers() {
-      showMcpError('');
-      try {
-        const data = await requestJson(api, '/api/local/mcp-servers', 'GET');
-        const servers = Array.isArray(data?.servers) ? data.servers : [];
-        if (!servers.length) {
-          mcpList.replaceChildren(el('p', {className: 'v3-empty', text: '还没有配置外部 MCP 服务。'}));
-          return;
-        }
-        mcpList.replaceChildren(
-          ...servers.map(s => {
-            const discoverBtn = el('button', {
-              type: 'button',
-              className: 'v3-secondary',
-              text: '发现工具',
-              onclick: async () => {
-                discoverBtn.disabled = true;
-                discoverBtn.textContent = '发现中…';
-                showMcpError('');
-                try {
-                  const res = await requestJson(
-                    api,
-                    '/api/local/mcp-servers/' + encodeURIComponent(s.id) + '/discover',
-                    'POST',
-                    {}
-                  );
-                  const count = Array.isArray(res?.tools) ? res.tools.length : 0;
-                  notify?.(`已发现 ${count} 个外部工具`);
-                  await loadServers();
-                } catch (err) {
-                  showMcpError(err.message || '工具发现失败。');
-                  await loadServers();
-                }
-              }
-            });
-            const delBtn = el('button', {
-              type: 'button',
-              className: 'v3-danger',
-              text: '删除',
-              onclick: async () => {
-                delBtn.disabled = true;
-                try {
-                  await requestJson(null, '/api/local/mcp-servers/' + encodeURIComponent(s.id), 'DELETE');
-                  notify?.('已删除外部 MCP 服务');
-                  await loadServers();
-                } catch (err) {
-                  showMcpError(err.message || '删除 MCP 服务失败。');
-                  delBtn.disabled = false;
-                }
-              }
-            });
-
-            const tools = Array.isArray(s.tools) ? s.tools : [];
-            const endpoint =
-              s.transport === 'stdio'
-                ? [s.command, ...(Array.isArray(s.args) ? s.args : [])].filter(Boolean).join(' ')
-                : s.url || '';
-            const statusText = SERVER_STATUS[s.status] || '未发现';
-
-            return el(
-              'article',
-              {className: 'mcp-server-card'},
-              el(
-                'div',
-                {className: 'mcp-server-head'},
-                el(
-                  'div',
-                  {className: 'mcp-server-title'},
-                  el('strong', {text: s.name}),
-                  el('span', {className: 'v3-pill', text: (s.transport || 'http').toUpperCase()}),
-                  el('span', {className: `v3-status-pill is-${s.status || 'idle'}`, text: statusText}),
-                  s.hasHeaders ? el('span', {className: 'v3-tag', text: '已存认证头'}) : null
-                ),
-                el('div', {className: 'mcp-server-actions'}, discoverBtn, delBtn)
-              ),
-              endpoint ? el('p', {className: 'mcp-endpoint', text: endpoint}) : null,
-              s.error ? el('p', {className: 'mcp-error', text: s.error}) : null,
-              tools.length
-                ? el(
-                    'div',
-                    {className: 'mcp-tool-pills'},
-                    ...tools.map(t =>
-                      el('span', {
-                        className: 'mcp-tool-pill',
-                        title: t.description || t.name,
-                        text: t.name
-                      })
-                    )
-                  )
-                : el('p', {className: 'v3-muted', text: '尚未发现工具，点击「发现工具」读取可用能力。'})
-            );
-          })
-        );
-      } catch (err) {
-        showMcpError(err.message || '无法读取 MCP 服务列表。');
-      }
-    }
-
-    mcpForm.onsubmit = async e => {
-      e.preventDefault();
-      const name = nameInput.value.trim();
-      const transport = transportSelect.value;
-      if (!name) return;
-      const payload = {name, transport, enabled: true};
-      if (transport === 'http') {
-        const url = urlInput.value.trim();
-        if (!url) return showMcpError('请填写 HTTP MCP 服务 URL。');
-        payload.url = url;
-        const hk = headerKeyInput.value.trim();
-        const hv = headerValInput.value.trim();
-        if (hk && hv) payload.headers = {[hk]: hv};
-      } else {
-        const command = cmdInput.value.trim();
-        if (!command) return showMcpError('请填写 stdio 启动命令。');
-        payload.command = command;
-        const argsText = argsInput.value.trim();
-        payload.args = argsText ? argsText.split(/\s+/).filter(Boolean) : [];
-      }
-      mcpSubmit.disabled = true;
-      showMcpError('');
-      try {
-        await requestJson(api, '/api/local/mcp-servers', 'POST', payload);
-        nameInput.value = '';
-        urlInput.value = '';
-        headerKeyInput.value = '';
-        headerValInput.value = '';
-        cmdInput.value = '';
-        argsInput.value = '';
-        notify?.('已添加 MCP 服务，点击「发现工具」读取工具列表');
-        await loadServers();
-      } catch (err) {
-        showMcpError(err.message || '添加 MCP 服务失败。');
-      } finally {
-        mcpSubmit.disabled = false;
-      }
-    };
-
-    void loadServers();
-  }
+  if (showMemory) mountMemoryUI({doc, target: memoryPanel, api, notify, compact: false});
+  if (showMcp) mountMcpUI({doc, target: mcpPanel, api, notify});
 }

@@ -6,7 +6,7 @@ import {createBriefingPanel} from './briefings.js';
 import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
-import {readPiSetup, savePiSetup} from './pi-model-setup.js';
+import {readPiSetup} from './pi-model-setup.js';
 import {connectLocalEvents, createStreamStore, syncStreamingMessages} from './message-stream.js';
 import {
   addTask,
@@ -582,6 +582,11 @@ function syncTypingRow(log) {
     log.insertAdjacentHTML('beforeend', typingRow(pending));
   }
 }
+const streamOptions = () => ({
+  openThinking,
+  avatarFor: streamAvatarFor,
+  onStop: handoffState?.active ? stopHandoff : undefined
+});
 function updateStreamingView(scope) {
   if (scope !== current) return;
   const log = $('#message-log');
@@ -592,7 +597,7 @@ function updateStreamingView(scope) {
     log.textContent = '';
     messageSignature = '';
   }
-  syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
+  syncStreamingMessages(log, activeDrafts, streamOptions());
   syncTypingRow(log);
   if (nearEnd) log.scrollTop = log.scrollHeight;
 }
@@ -615,7 +620,7 @@ function renderMessages() {
   if (signature === messageSignature) {
     if (list.length || activeDrafts.length || log.querySelector('.message.streaming')) {
       const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-      syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
+      syncStreamingMessages(log, activeDrafts, streamOptions());
       syncTypingRow(log);
       if (nearEnd && activeDrafts.length) log.scrollTop = log.scrollHeight;
     }
@@ -653,10 +658,17 @@ function renderMessages() {
                   ? '已回复'
                   : '已保存 · 等待回复'
               : 'Agent 回复';
-      return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${esc(m.id)}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${!m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${esc(m.id)}" aria-label="存入团队记忆">记住</button>` : ''}${current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${esc(m.id)}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
+      const id = esc(m.id);
+      const btn = (attr, text, extra = '') =>
+        `<button type="button" class="message-action-btn${extra}" ${attr}="${id}">${text}</button>`;
+      const actions =
+        !user && !m.localStatus
+          ? `<div class="message-actions" role="group" aria-label="消息操作">${current === 'group' ? btn('data-quote', '引用') : ''}${btn('data-copy-msg', '复制')}${btn('data-retry-prompt', '重试')}${localConfig?.memory ? btn('data-remember', '记住', ' message-remember') : ''}</div>`
+          : '';
+      return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${id}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${user && !m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${id}" aria-label="存入团队记忆">记住</button>` : ''}${user && current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${id}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}${actions}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
     })
     .join('');
-  syncStreamingMessages(log, activeDrafts, {openThinking, avatarFor: streamAvatarFor});
+  syncStreamingMessages(log, activeDrafts, streamOptions());
   log.insertAdjacentHTML('beforeend', typingRow(replying(list)));
   if (nearEnd) log.scrollTop = log.scrollHeight;
 }
@@ -718,7 +730,7 @@ function renderComposer() {
         ? '选一位负责交付的伙伴'
         : kind
           ? '成果对全办公室可见'
-          : 'Enter 发送 · Shift + Enter 换行';
+          : '↵ 发送';
   $('#quote-draft').hidden = !quote;
   $('#quote-text').textContent = quote ? `回复 ${quote.authorName || '你'}：${quote.content}` : '';
 }
@@ -1057,12 +1069,16 @@ const officeTabs = ['results', 'tasks', 'workflows'];
 const coordinatorPanel = localMode === 'local' && localConfig.coordinator === true ? createCoordinatorPanel(api) : null;
 const workflowViews = coordinatorPanel ? ['coordinator', 'briefings'] : ['briefings'];
 selectedWorkflow = workflowViews[0];
+function openOfficeTab(tab) {
+  if (tab === 'tasks') return showTasks();
+  toggleVisual(true);
+  return selectTab(tab, tab === 'workflows' ? (coordinatorPanel ? 'coordinator' : 'briefings') : undefined);
+}
 if (coordinatorPanel) {
   $('#subtab-coordinator').hidden = false;
   $('#open-coordinator').hidden = false;
   $('#open-coordinator').onclick = () => {
-    toggleVisual(true);
-    void selectTab('workflows', 'coordinator');
+    openOfficeTab('workflows');
     $('#tab-workflows').focus();
   };
 }
@@ -1105,10 +1121,11 @@ async function showBriefing(date) {
 }
 async function copyText(text, message) {
   try {
+    if (!navigator.clipboard?.writeText) throw Error();
     await navigator.clipboard.writeText(text);
     toast(message);
   } catch {
-    toast('无法自动复制，请在连接框中选择地址复制');
+    toast('无法自动复制，请手动选择复制');
   }
 }
 function chooseVisual(id) {
@@ -1124,12 +1141,39 @@ try {
   for (const [key, value] of Object.entries(saved))
     if (typeof value === 'string') drafts.set(key, value.slice(0, 2000));
 } catch {}
-try {
-  document.body.classList.toggle('night', localStorage.getItem('agent-office-night') === '1');
-} catch {}
+const colorScheme = matchMedia('(prefers-color-scheme: dark)');
+const desktopMac = () =>
+  localConfig?.desktopRuntime === 'mac' ||
+  document.documentElement.classList.contains('desktop-mac') ||
+  document.body.classList.contains('desktop-mac');
+const storedTheme = () => {
+  try {
+    return localStorage.getItem('agent-office-night');
+  } catch {
+    return null;
+  }
+};
+function applyTheme(night) {
+  document.body.classList.toggle('night', night);
+  $('meta[name="theme-color"]').content = night ? '#171e19' : '#f1f2eb';
+  const btn = $('#theme-toggle');
+  btn.title = night ? '切换浅色模式' : '切换深色模式';
+  btn.setAttribute('aria-label', btn.title);
+  frame.contentWindow?.postMessage({type: 'office-theme', night}, location.origin);
+}
+if (desktopMac()) {
+  document.body.classList.add('desktop-mac');
+  $('#theme-toggle').hidden = true;
+}
+const initTheme = storedTheme();
+applyTheme(desktopMac() ? colorScheme.matches : initTheme === '1' || (initTheme !== '0' && colorScheme.matches));
+colorScheme.addEventListener('change', () => {
+  if (desktopMac() || storedTheme() === null) applyTheme(colorScheme.matches);
+});
 $('#composer-input').value = drafts.get(current) || '';
 $('#connection-code').textContent = 'mcp_servers:\n  agent_office:\n    url: "' + location.origin + '/mcp"';
-let v3Mod;
+let v3Mod,
+  memoryDrawer = null;
 const loadV3 = () => (v3Mod ??= import('./v3-extras.js'));
 const closeMenu = () => ($('.office-options').open = false);
 const openPresets = () =>
@@ -1143,26 +1187,35 @@ const openPresets = () =>
     })
   );
 const openReplay = () => loadV3().then(m => m.openCaseReplayModal({dialog: $('#v3-dialog')}));
-const openToolsMemory = () =>
-  loadV3().then(m => m.openToolsMemoryModal({dialog: $('#v3-dialog'), api, config: localConfig, notify: toast}));
+const toggleMemoryDrawer = async force => {
+  if (!localConfig?.memory) return;
+  const host = $('#memory-drawer');
+  if (!(force ?? host.hidden)) return (memoryDrawer?.close(), (host.hidden = true));
+  if (compactScreen.matches) toggleVisual(false);
+  memoryDrawer = (await loadV3()).mountMemoryDrawer({
+    container: host,
+    api,
+    notify: toast,
+    onClose: () => (memoryDrawer = null)
+  });
+};
+const openMcpSettings = () =>
+  localConfig?.mcpClient && loadV3().then(m => m.openMcpSettingsModal({dialog: $('#v3-dialog'), api, notify: toast}));
 $('#open-team-presets').hidden = !studioMode();
-$('#open-tools-memory').hidden = !(localConfig?.mcpClient || localConfig?.memory);
-$('#open-team-presets').onclick = () => {
-  closeMenu();
-  void openPresets();
+$('#open-memory-drawer').hidden = !localConfig?.memory;
+$('#open-mcp-settings').hidden = !localConfig?.mcpClient;
+$('.office-quick-nav').onclick = e => {
+  const b = e.target.closest('[data-quick-tab]');
+  if (b) openOfficeTab(b.dataset.quickTab);
 };
-$('#open-tools-memory').onclick = () => {
-  closeMenu();
-  void openToolsMemory();
-};
-$('#open-case-replay').onclick = () => {
-  closeMenu();
-  void openReplay();
-};
-$('#open-connection-guide').onclick = () => {
-  closeMenu();
-  $('#connect-dialog').showModal();
-};
+for (const [sel, fn] of [
+  ['#open-team-presets', openPresets],
+  ['#open-memory-drawer', toggleMemoryDrawer],
+  ['#open-mcp-settings', openMcpSettings],
+  ['#open-case-replay', openReplay],
+  ['#open-connection-guide', () => $('#connect-dialog').showModal()]
+])
+  $(sel).onclick = () => (closeMenu(), void fn());
 $('#mcp-address').value = location.origin + '/mcp';
 if (onLoopback) {
   $('#connect-dialog > p').textContent =
@@ -1177,14 +1230,11 @@ frame.addEventListener('load', () => {
   syncOfficeFrame();
 });
 $('#theme-toggle').onclick = () => {
-  document.body.classList.toggle('night');
-  const night = document.body.classList.contains('night');
+  const night = !document.body.classList.contains('night');
   try {
     localStorage.setItem('agent-office-night', night ? '1' : '0');
   } catch {}
-  $('meta[name="theme-color"]').content = night ? '#181d19' : '#f5f4ef';
-  $('#theme-toggle').setAttribute('aria-label', night ? '切换浅色模式' : '切换深色模式');
-  frame.contentWindow?.postMessage({type: 'office-theme', night}, location.origin);
+  applyTheme(night);
 };
 $('#visual-toggle').onclick = () => {
   selectTab('results');
@@ -1236,7 +1286,7 @@ $('#handoff-max-hops').onchange = async e => {
     renderHandoff();
   }
 };
-$('#handoff-stop').onclick = async () => {
+async function stopHandoff() {
   if (!handoffEnabled || handoffSaving) return;
   handoffSaving = true;
   renderHandoff();
@@ -1250,7 +1300,8 @@ $('#handoff-stop').onclick = async () => {
     handoffSaving = false;
     renderHandoff();
   }
-};
+}
+$('#handoff-stop').onclick = stopHandoff;
 $('#composer').onsubmit = e => {
   e.preventDefault();
   send();
@@ -1289,20 +1340,40 @@ $('#message-log').onclick = e => {
   }
   const rem = e.target.closest('[data-remember]');
   if (rem) {
-    const m = currentMessages().find(item => item.id === rem.dataset.remember);
-    if (!m?.content) return;
+    const message = currentMessages().find(item => item.id === rem.dataset.remember);
+    if (!message?.content) return;
     rem.disabled = true;
-    const text = String(m.content).trim();
-    const who = (m.role || m.authorType) === 'user' ? '你' : m.authorName || '伙伴';
-    api('/api/local/memory', {
-      title: `${who}：${text.replace(/\s+/g, ' ')}`.slice(0, 60),
-      content: text.slice(0, 4000),
-      source: current === 'group' ? 'channel' : 'direct',
-      pinned: true
-    })
-      .then(() => toast('已存入团队记忆'))
-      .catch(err => toast(err.message || '存入记忆失败'))
+    loadV3()
+      .then(v3 =>
+        v3.saveMessageMemory({api, message, scope: current, notify: toast, onSaved: () => memoryDrawer?.refresh()})
+      )
       .finally(() => (rem.disabled = false));
+    return;
+  }
+  const copyMsg = e.target.closest('[data-copy-msg]');
+  if (copyMsg) {
+    const m = currentMessages().find(item => item.id === copyMsg.dataset.copyMsg);
+    if (m?.content) void copyText(m.content, '已复制');
+    return;
+  }
+  const retryPrompt = e.target.closest('[data-retry-prompt]');
+  if (retryPrompt) {
+    const list = currentMessages(),
+      idx = list.findIndex(item => item.id === retryPrompt.dataset.retryPrompt),
+      m = list[idx];
+    if (!m) return;
+    const isUser = item => (item.role || item.authorType) === 'user';
+    const src =
+      (m.replyTo && list.find(item => item.id === m.replyTo && isUser(item))) ||
+      list.find(item => item.replyId === m.id && isUser(item)) ||
+      list.slice(0, idx).reverse().find(isUser);
+    const text = (src?.content || m.replyPreview?.content || '').trim();
+    if (!text) return toast('未找到原提问');
+    $('#composer-input').value = text.slice(0, 2000);
+    if (current === 'group' && (m.authorId || m.agentId)) targets.add(m.authorId || m.agentId);
+    saveDraft();
+    renderComposer();
+    $('#composer-input').focus();
     return;
   }
   if (e.target.closest('[data-member-settings]')) {
@@ -1311,12 +1382,27 @@ $('#message-log').onclick = e => {
   }
   const localMember = e.target.closest('[data-local-member]');
   if (localMember) {
-    void createLocalMember(JSON.parse(localMember.dataset.localMember), localMember);
+    void loadV3().then(v3 =>
+      v3.createLocalMember(JSON.parse(localMember.dataset.localMember), localMember, {
+        people,
+        refresh: refreshOffice,
+        select: selectConversation,
+        notify: toast
+      })
+    );
     return;
   }
   const piModel = e.target.closest('[data-pi-model]');
   if (piModel) {
-    void usePiModel(JSON.parse(piModel.dataset.piModel), piModel);
+    void loadV3().then(v3 =>
+      v3.usePiModel(JSON.parse(piModel.dataset.piModel), piModel, {
+        loadProfiles,
+        getProfiles: () => profiles,
+        refresh: refreshOffice,
+        render,
+        notify: toast
+      })
+    );
     return;
   }
   const person = e.target.closest('[data-private]');
@@ -1493,16 +1579,8 @@ function openStudio(template) {
 }
 function handleSpaceAction(data) {
   if (!data || typeof data.action !== 'string') return;
-  if (data.action === 'open-workflows') {
-    toggleVisual(true);
-    void selectTab('workflows', coordinatorPanel ? 'coordinator' : 'briefings');
-    return;
-  }
-  if (data.action === 'open-results') {
-    toggleVisual(true);
-    void selectTab('results');
-    return;
-  }
+  if (data.action === 'open-workflows') return openOfficeTab('workflows');
+  if (data.action === 'open-results') return openOfficeTab('results');
   if (data.action === 'create-agent') {
     const deskId = typeof data.deskId === 'string' && data.deskId.trim() ? data.deskId.trim() : '';
     if ($('.workbench').classList.contains('visual-overlay')) toggleVisual(false);
@@ -1525,8 +1603,29 @@ window.addEventListener('message', e => {
     selectConversation(e.data.agentId);
   if (e.data?.type === 'office-space-action') handleSpaceAction(e.data);
 });
+function runDesktopCommand(cmd) {
+  if (officeTabs.includes(cmd)) return openOfficeTab(cmd);
+  if (cmd === 'group-chat') return (toggleVisual(false), void selectConversation('group'));
+  if (cmd === 'search-agents') {
+    if (compactScreen.matches) toggleVisual(false);
+    const s = $('#agent-search');
+    return (s.focus(), s.select?.());
+  }
+  if (cmd === 'mcp-settings') return void openMcpSettings();
+  if (cmd === 'memory-drawer') return void toggleMemoryDrawer();
+  if (cmd === 'team-presets') return studioMode() && void openPresets();
+  if (cmd === 'case-replay') return void openReplay();
+}
+document.addEventListener('office-desktop-command', e => runDesktopCommand(e.detail));
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') toggleVisual(false);
+  if (e.key === 'Escape') {
+    if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
+    return !$('#memory-drawer').hidden ? void toggleMemoryDrawer(false) : toggleVisual(false);
+  }
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+  const key = e.key.toLowerCase();
+  if (key === 'k') (e.preventDefault(), runDesktopCommand('search-agents'));
+  else if (key === ',' && localConfig?.mcpClient) (e.preventDefault(), runDesktopCommand('mcp-settings'));
 });
 document.addEventListener('visibilitychange', () => {
   frameVisibility();
@@ -1564,63 +1663,6 @@ $('#install-app').onclick = async () => {
 };
 $('#close-install').onclick = () => $('#install-dialog').close();
 
-// One click from a detected Ollama / LM Studio: reuse or add the connection, then add a member.
-async function createLocalMember({name, url, model}, button) {
-  button.disabled = true;
-  try {
-    const studio = (path = '', method = 'GET', body) =>
-      fetch('/api/studio' + path, {
-        method,
-        cache: 'no-store',
-        ...(body && {headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
-      }).then(async r => {
-        const data = await r.json();
-        if (!r.ok) throw Error(data.error || '创建失败，请重试。');
-        return data;
-      });
-    const catalog = await studio();
-    const connection =
-      catalog.connections.find(c => c.baseUrl === url && c.model === model) ||
-      (await studio('/connections', 'POST', {name: name + ' · ' + model, baseUrl: url, model})).connection;
-    const taken = new Set(people().map(a => a.name));
-    let memberName = '本机助手';
-    for (let i = 2; taken.has(memberName); i++) memberName = '本机助手 ' + i;
-    const {agent} = await studio('/agents', 'POST', {
-      name: memberName,
-      role: '用本机 ' + name + ' 处理日常工作',
-      instructions: '',
-      connectionId: connection.id
-    });
-    await loadProfiles();
-    syncTag = null;
-    await poll();
-    await selectConversation(agent.id);
-    toast('已创建「' + agent.name + '」，使用本机 ' + name + ' · ' + model + '。');
-  } catch (error) {
-    toast(error.message);
-    button.disabled = false;
-  }
-}
-async function usePiModel({name, url, model}, button) {
-  button.disabled = true;
-  try {
-    await savePiSetup({url, model});
-    toast('正在让 Pi 使用本机 ' + name + ' · ' + model + '…');
-    for (let i = 0; i < 60; i++) {
-      await new Promise(resolve => setTimeout(resolve, 2000));
-      await loadProfiles();
-      const state = profiles.find(p => p.id === 'pi-local')?.local?.state;
-      if (state && state !== 'starting') break;
-    }
-    syncTag = null;
-    await poll();
-    render();
-  } catch (error) {
-    toast(error.message);
-    button.disabled = false;
-  }
-}
-
 async function enterOffice() {
   await loadLocalSetup();
   await loadProfiles();
@@ -1646,13 +1688,8 @@ async function enterOffice() {
   else if (query.has('briefings')) {
     toggleVisual(true);
     await selectTab('workflows', 'briefings');
-  } else if (query.has('coordinator')) {
-    toggleVisual(true);
-    await selectTab('workflows', coordinatorPanel ? 'coordinator' : 'briefings');
-  } else if (query.has('workflows')) {
-    toggleVisual(true);
-    await selectTab('workflows');
-  } else if (query.has('tasks')) showTasks();
+  } else if (query.has('coordinator') || query.has('workflows')) await openOfficeTab('workflows');
+  else if (query.has('tasks')) showTasks();
   else if (query.get('panel') === 'files') panel.files();
   if (query.get('connect') === '1') $('#connect-dialog').showModal();
   const url = new URL(location.href);

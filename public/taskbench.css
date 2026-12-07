@@ -38,7 +38,7 @@ body.night #member-project {
   flex-wrap: wrap;
 }
 .tb-project-tools {
-  font-size: 12px;
+  font-size: 0.75rem;
   position: relative;
 }
 #member-project button:disabled {
@@ -54,7 +54,7 @@ body.night #member-project {
   border: 1px solid var(--line);
   border-radius: 7px;
   background: var(--surface);
-  font-size: 12px;
+  font-size: 0.75rem;
   cursor: pointer;
 }
 #tb-recent {
@@ -99,7 +99,7 @@ body.night #member-project {
 }
 #tb-model {
   margin-left: auto;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--green);
 }
 #tb-scroll {
@@ -110,7 +110,7 @@ body.night #member-project {
   scrollbar-gutter: stable;
 }
 #tb-title {
-  font-size: 15px;
+  font-size: 0.9375rem;
   margin: 8px 0 14px;
   overflow-wrap: anywhere;
 }
@@ -147,20 +147,28 @@ body.night #member-project {
   margin-left: auto;
 }
 #tb-send {
-  color: var(--surface);
+  color: var(--on-accent, var(--surface));
   background: var(--green);
   padding: 7px 12px;
   border-radius: 7px;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
+}
+#tb-send:hover:not(:disabled) {
+  color: var(--on-accent, var(--surface));
+  filter: brightness(1.06);
 }
 #tb-error,
 .tb-run-error {
   color: #ad3e32;
 }
+body.night #tb-error,
+body.night .tb-run-error {
+  color: #f4a192;
+}
 #tb-error,
 .tb-notice {
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.55;
   margin: 0;
   overflow-wrap: anywhere;
@@ -218,7 +226,7 @@ body.night #member-project {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 13px;
+  font-size: 0.8125rem;
   margin: 1px 0 10px;
 }
 .tb-pi-mark {
@@ -236,7 +244,7 @@ body.night #member-project {
 }
 .tb-state,
 .tb-agent-line time {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--tb-sub);
 }
 .tb-agent-line time {
@@ -257,7 +265,7 @@ body.night #member-project {
 }
 .tb-activity {
   margin: 7px 0 14px;
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--tb-sub);
 }
 #member-project summary {
@@ -276,7 +284,7 @@ body.night #member-project {
   font-size: 0.92em;
 }
 .tb-reply {
-  font-size: 14px;
+  font-size: 0.875rem;
   line-height: 1.8;
 }
 .tb-reply :is(p, pre, ul) {
@@ -284,7 +292,7 @@ body.night #member-project {
 }
 .tb-reply :is(h1, h2, h3) {
   margin: 12px 0 4px;
-  font-size: 16px;
+  font-size: 1rem;
 }
 .tb-reply pre {
   max-width: 100%;
@@ -313,7 +321,7 @@ body.night #member-project {
   gap: 7px;
   margin: 0;
   padding: 10px 13px;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 620;
   background: var(--tb-soft);
 }
@@ -363,12 +371,12 @@ body.night #member-project {
   margin-left: auto;
   flex: none;
   color: var(--tb-good);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 .tb-file p {
   margin: 5px 13px 10px;
   color: var(--tb-sub);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 .tb-diff {
   max-height: 330px;
@@ -376,7 +384,7 @@ body.night #member-project {
   margin: 0;
   background: var(--tb-code);
   border-top: 1px solid var(--tb-edge);
-  font: 12px/1.6 var(--tb-mono);
+  font: 0.75rem/1.6 var(--tb-mono);
   tab-size: 4;
 }
 .tb-diff span {
@@ -402,7 +410,7 @@ body.night #member-project {
   border: 1px solid var(--tb-edge);
   border-radius: 7px;
   background: var(--tb-panel);
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .tb-dialog {
   width: min(450px, calc(100% - 30px));

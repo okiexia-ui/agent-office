@@ -207,7 +207,7 @@ function badgeText(draft) {
   return '正在输出';
 }
 
-function patchStreamingElement(doc, article, refs, draft, {openThinking, onToggleThinking}) {
+function patchStreamingElement(doc, article, refs, draft, {openThinking, onToggleThinking, onStop}) {
   const name = draft.agentName || draft.agentId || 'Agent';
   if (refs.nameEl.textContent !== name) {
     refs.nameEl.textContent = name;
@@ -219,6 +219,26 @@ function patchStreamingElement(doc, article, refs, draft, {openThinking, onToggl
   article.setAttribute('aria-busy', done ? 'false' : 'true');
   article.classList.toggle('is-done', done);
   article.classList.toggle('group-message', draft.scope === 'group');
+
+  const canStop = typeof onStop === 'function' && !done;
+  if (canStop) {
+    if (!refs.stopBtn) {
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'stream-stop-btn';
+      btn.textContent = '停止';
+      btn.setAttribute('aria-label', '停止生成');
+      btn.addEventListener('click', () => refs.onStop?.(refs.draft));
+      refs.metaEl.append(btn);
+      refs.stopBtn = btn;
+    }
+    refs.onStop = onStop;
+    refs.draft = draft;
+    refs.stopBtn.hidden = false;
+  } else if (refs.stopBtn) {
+    refs.stopBtn.hidden = true;
+    refs.onStop = null;
+  }
 
   const reasoning = typeof draft.reasoning === 'string' ? draft.reasoning : '';
   if (reasoning) {
@@ -305,9 +325,13 @@ function createStreamingElement(doc, draft, options) {
   article.append(meta, bodyEl);
 
   const refs = {
+    metaEl: meta,
     personBtn,
     nameEl,
     badgeEl,
+    stopBtn: null,
+    onStop: null,
+    draft: null,
     bodyEl,
     thinkingEl: null,
     thinkingBodyEl: null,

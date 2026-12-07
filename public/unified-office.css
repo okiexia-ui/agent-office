@@ -11,9 +11,15 @@
   min-height: 42px;
   padding: 10px 15px;
 }
+.unified-office .office-heading > div {
+  min-width: 0;
+}
 .unified-office .office-heading h2 {
   margin: 0;
-  font-size: 14px;
+  font-size: 0.875rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .unified-office .workbench {
   grid-template-columns: minmax(0, 1.94fr) minmax(344px, 1fr);
@@ -33,10 +39,15 @@
   z-index: 3;
 }
 .office-options > summary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 26px;
   list-style: none;
   cursor: pointer;
   letter-spacing: 2px;
   padding: 2px 8px;
+  border-radius: 6px;
   font-weight: bold;
 }
 .office-options > div {
@@ -52,7 +63,7 @@
   box-shadow: var(--shadow);
 }
 .office-options :is(a, button) {
-  font-size: 12px;
+  font-size: 0.75rem;
   text-align: left;
   padding: 8px;
   white-space: nowrap;
@@ -69,10 +80,10 @@
   padding: 4px 10px 8px;
 }
 .unified-office .work-strip small {
-  font-size: 10px;
+  font-size: 0.6875rem;
 }
 .unified-office .results-title h2 {
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 .unified-office .visual-head {
   padding: 8px 12px;
@@ -91,10 +102,13 @@
 }
 /* Tasks open the expanded view on the 任务 tab, so the compact strip keeps the scene large. */
 .unified-office :is(#open-tasks, #open-coordinator) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
   border: 1px solid var(--line);
   border-radius: 999px;
-  padding: 2px 9px;
-  font-size: 11px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
   color: var(--muted);
 }
 .unified-office #open-tasks span:not(:empty) {
@@ -118,12 +132,12 @@
   gap: 8px;
   align-items: center;
   max-width: 240px;
-  font-size: 12px;
+  font-size: 0.75rem;
   min-height: 32px;
   padding: 4px 8px;
 }
 .unified-office .visual-picker small {
-  font-size: 10px;
+  font-size: 0.6875rem;
   color: var(--green);
   font-weight: 600;
 }
@@ -134,7 +148,7 @@
 }
 .unified-office #result-empty {
   margin: 0;
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 .unified-office .workbench.results-expanded .visual-panel {
   grid-template-rows: minmax(0, 1fr);
@@ -154,8 +168,9 @@
   gap: 9px;
 }
 .unified-office .conversation-head h1 {
-  font-size: 17px;
+  font-size: 1.0625rem;
   margin: 0 0 4px;
+  letter-spacing: -0.02em;
 }
 .unified-office .room-symbol,
 .unified-office .room-symbol .avatar {
@@ -255,7 +270,7 @@
 }
 .unified-office .connection-note {
   padding-inline: 16px;
-  font-size: 10px;
+  font-size: 0.6875rem;
 }
 .unified-office .composer-area {
   padding-inline: 14px;
@@ -293,7 +308,10 @@
     padding: 3px 9px;
   }
   .unified-office .office-heading h2 {
-    font-size: 12px;
+    font-size: 0.8125rem;
+  }
+  .unified-office .office-options > summary {
+    min-height: 28px;
   }
   .unified-office .office-caption,
   .unified-office .work-strip:not(:empty) {
@@ -322,7 +340,13 @@
     padding: 0 4px !important;
   }
   .unified-office .visual-picker button {
-    min-height: 24px;
+    min-height: 32px;
+    font-size: 0.75rem;
+  }
+  .unified-office .visual-picker small,
+  .unified-office #result-empty,
+  .unified-office .connection-note {
+    font-size: 0.75rem;
   }
   .unified-office #result-empty {
     overflow: hidden;
@@ -342,7 +366,7 @@
     padding: 5px 10px;
   }
   .unified-office .conversation-head h1 {
-    font-size: 15px;
+    font-size: 0.9375rem;
   }
   .member-tabs {
     padding-inline: 8px;
@@ -377,10 +401,10 @@
   gap: 4px;
 }
 .unified-office .conversation-row .avatar {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 5px;
-  font-size: 10px;
+  font-size: 0.6875rem;
 }
 .unified-office .conversation-row small {
   margin-top: 1px;
@@ -391,4 +415,23 @@
 .unified-office .group-mark {
   width: 15px;
   font-size: 15px;
+}
+@media (max-width: 760px) {
+  .unified-office .conversation-switcher {
+    max-height: 100px;
+  }
+  .unified-office .conversation-row {
+    min-height: 36px;
+    padding: 5px 8px;
+  }
+  .unified-office .conversation-row small {
+    font-size: 0.75rem;
+  }
+}
+body.desktop-mac.unified-office {
+  --studio-height: 44px;
+}
+body.desktop-mac.unified-office .studio-bar {
+  height: 44px;
+  padding: 0 16px 0 84px;
 }

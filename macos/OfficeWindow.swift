@@ -46,19 +46,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "chooseProjectFolder")
-        // File drops and pasted files do not go through the scoped native upload picker.
-        let directFiles = """
-        for (const name of ['dragenter', 'dragover', 'drop', 'paste']) {
-            window.addEventListener(name, event => {
-                const data = event.dataTransfer || event.clipboardData;
-                if (data && Array.from(data.types).includes('Files')) {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                }
-            }, true);
-        }
-        """
-        config.userContentController.addUserScript(WKUserScript(source: directFiles, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        installUserScripts(on: config.userContentController)
         browser = WKWebView(frame: .zero, configuration: config)
         browser.uiDelegate = self
         browser.navigationDelegate = self
@@ -87,9 +75,11 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
             message.widthAnchor.constraint(lessThanOrEqualToConstant: 560)
         ])
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1140, height: 740),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.delegate = self
         window.title = "Agent Office"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
         window.minSize = NSSize(width: 560, height: 420)
         window.isReleasedWhenClosed = false
         window.contentView = canvas
@@ -97,6 +87,12 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         window.setFrameAutosaveName("AgentOffice.Workspace")
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(accessibilityDisplayOptionsDidChange(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
         connect()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -173,6 +169,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         alert.beginSheetModal(for: window)
     }
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         timeout?.invalidate()
         if helper?.isRunning == true { helper?.terminate() }
         for transfer in transfers.values {
@@ -237,6 +234,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         let process = Process()
         let out = Pipe(), err = Pipe()
         let nodePaths = [
+            Bundle.main.url(forResource: "node", withExtension: nil, subdirectory: "bin")?.path,
             Bundle.main.object(forInfoDictionaryKey: "OfficeNodePath") as? String,
             "/opt/homebrew/bin/node", "/usr/local/bin/node"
         ].compactMap { $0 }
@@ -342,6 +340,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
     }
     func webView(_ view: WKWebView, didFinish navigation: WKNavigation!) {
         status.isHidden = true; spinner.stopAnimation(nil); browser.isHidden = false
+        syncAccessibilityOptions()
         window.makeFirstResponder(browser)
     }
     private func navigationError(_ error: Error) {
@@ -418,6 +417,66 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
     private func showError(_ error: Error) {
         NSAlert(error: error).beginSheetModal(for: window)
     }
+    private func installUserScripts(on controller: WKUserContentController) {
+        controller.removeAllUserScripts()
+        // File drops and pasted files do not go through the scoped native upload picker.
+        let directFiles = """
+        for (const name of ['dragenter', 'dragover', 'drop', 'paste']) {
+            window.addEventListener(name, event => {
+                const data = event.dataTransfer || event.clipboardData;
+                if (data && Array.from(data.types).includes('Files')) {
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+            }, true);
+        }
+        """
+        controller.addUserScript(WKUserScript(source: directFiles, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? "true" : "false"
+        let desktopChrome = """
+        document.documentElement.classList.add('desktop-mac');
+        if (document.body) {
+            document.body.classList.add('desktop-mac');
+            document.body.classList.toggle('reduce-transparency', \(reduceTransparency));
+        }
+        """
+        controller.addUserScript(WKUserScript(source: desktopChrome, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    }
+    private func syncAccessibilityOptions() {
+        guard let browser = browser, !browser.isHidden, let url = browser.url, allowed(url) else { return }
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency ? "true" : "false"
+        let script = """
+        document.documentElement.classList.add('desktop-mac');
+        if (document.body) {
+            document.body.classList.add('desktop-mac');
+            document.body.classList.toggle('reduce-transparency', \(reduced));
+        }
+        try {
+            const frameBody = document.getElementById('office-frame')?.contentDocument?.body;
+            if (frameBody) frameBody.classList.toggle('reduce-transparency', \(reduced));
+        } catch {}
+        """
+        browser.evaluateJavaScript(script, completionHandler: nil)
+    }
+    @objc private func accessibilityDisplayOptionsDidChange(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let browser = self.browser else { return }
+            self.installUserScripts(on: browser.configuration.userContentController)
+            self.syncAccessibilityOptions()
+        }
+    }
+    private static let allowedDesktopCommands: Set<String> = [
+        "results", "tasks", "workflows", "group-chat", "search-agents",
+        "mcp-settings", "memory-drawer", "team-presets", "case-replay"
+    ]
+    private func desktopCommand(_ command: String) {
+        guard Self.allowedDesktopCommands.contains(command),
+              let browser = browser, !browser.isHidden, let url = browser.url, allowed(url) else { NSSound.beep(); return }
+        let script = "document.dispatchEvent(new CustomEvent('office-desktop-command', {detail: '\(command)'}))"
+        browser.evaluateJavaScript(script) { _, error in
+            if error != nil { NSSound.beep() }
+        }
+    }
     private func projectCommand(_ command: String) {
         guard !browser.isHidden, let url = browser.url, allowed(url) else { NSSound.beep(); return }
         let script = "!document.dispatchEvent(new CustomEvent('office-project-command', {detail:'\(command)', cancelable:true}))"
@@ -427,6 +486,15 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
     }
     @objc private func newTask(_ sender: Any?) { projectCommand("new") }
     @objc private func chooseProject(_ sender: Any?) { projectCommand("folder") }
+    @objc private func openMcpSettings(_ sender: Any?) { desktopCommand("mcp-settings") }
+    @objc private func openTeamPresets(_ sender: Any?) { desktopCommand("team-presets") }
+    @objc private func searchAgents(_ sender: Any?) { desktopCommand("search-agents") }
+    @objc private func showResults(_ sender: Any?) { desktopCommand("results") }
+    @objc private func showTasks(_ sender: Any?) { desktopCommand("tasks") }
+    @objc private func showWorkflows(_ sender: Any?) { desktopCommand("workflows") }
+    @objc private func openMemoryDrawer(_ sender: Any?) { desktopCommand("memory-drawer") }
+    @objc private func showGroupChat(_ sender: Any?) { desktopCommand("group-chat") }
+    @objc private func openCaseReplay(_ sender: Any?) { desktopCommand("case-replay") }
     @objc private func refresh(_ sender: Any?) { if browser.isHidden { connect() } else { browser.reload() } }
     @objc private func changeWorkspace(_ sender: Any?) {
         let alert = NSAlert()
@@ -447,25 +515,56 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         let app = sub("Agent Office")
         app.addItem(withTitle: "关于 Agent Office", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
+        app.addItem(withTitle: "外部 MCP 工具与设置…", action: #selector(openMcpSettings(_:)), keyEquivalent: ",").target = self
         app.addItem(withTitle: "更换工作区…", action: #selector(changeWorkspace(_:)), keyEquivalent: "").target = self
         app.addItem(withTitle: "停止办公室服务…", action: #selector(stopOffice(_:)), keyEquivalent: "").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "隐藏 Agent Office", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = app.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        app.addItem(withTitle: "全部显示", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        app.addItem(.separator())
         app.addItem(withTitle: "退出 Agent Office", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+
         let file = sub("文件")
         file.addItem(withTitle: "新任务", action: #selector(newTask(_:)), keyEquivalent: "n").target = self
+        file.addItem(withTitle: "一键建队…", action: #selector(openTeamPresets(_:)), keyEquivalent: "N").target = self
         file.addItem(withTitle: "选择项目文件夹…", action: #selector(chooseProject(_:)), keyEquivalent: "o").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+
         let edit = sub("编辑")
-        for (label, action, key) in [("撤销","undo:","z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+        edit.addItem(withTitle: "撤销", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: NSSelectorFromString("redo:"), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        for (label, action, key) in [("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
             edit.addItem(withTitle: label, action: NSSelectorFromString(action), keyEquivalent: key)
         }
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "查找伙伴…", action: #selector(searchAgents(_:)), keyEquivalent: "k").target = self
+
         let view = sub("显示")
+        view.addItem(withTitle: "协作成果", action: #selector(showResults(_:)), keyEquivalent: "1").target = self
+        view.addItem(withTitle: "任务列表", action: #selector(showTasks(_:)), keyEquivalent: "2").target = self
+        view.addItem(withTitle: "目标与流程", action: #selector(showWorkflows(_:)), keyEquivalent: "3").target = self
+        view.addItem(withTitle: "团队记忆与检索", action: #selector(openMemoryDrawer(_:)), keyEquivalent: "M").target = self
+        view.addItem(withTitle: "办公室群聊", action: #selector(showGroupChat(_:)), keyEquivalent: "0").target = self
+        view.addItem(.separator())
         view.addItem(withTitle: "刷新工作台", action: #selector(refresh(_:)), keyEquivalent: "r").target = self
-        let window = sub("窗口")
-        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        NSApp.windowsMenu = window
+        let fullScreen = view.addItem(withTitle: "进入全屏", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.command, .control]
+
+        let windowMenu = sub("窗口")
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "缩放", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "前置全部窗口", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+
+        let help = sub("帮助")
+        help.addItem(withTitle: "观看 30 秒协作回放", action: #selector(openCaseReplay(_:)), keyEquivalent: "").target = self
+
+        NSApp.windowsMenu = windowMenu
+        NSApp.helpMenu = help
         NSApp.mainMenu = main
     }
 }
