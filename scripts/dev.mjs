@@ -204,7 +204,10 @@ export function createOfficeRequestHandler({backend, projects, events, handoff, 
         response = await backend.fetch(request);
       }
       if (response.headers.get('content-type')?.includes('text/event-stream') && response.body) {
-        res.writeHead(response.status, Object.fromEntries(response.headers));
+        // An event stream holds its connection for its whole life. Closing that connection when
+        // the stream ends keeps it from lingering as an idle keep-alive socket that would hold
+        // server.close() open until the keep-alive timeout.
+        res.writeHead(response.status, {...Object.fromEntries(response.headers), connection: 'close'});
         res.flushHeaders?.();
         try {
           for await (const chunk of response.body) {

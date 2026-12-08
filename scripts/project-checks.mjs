@@ -1,9 +1,14 @@
 import {randomUUID} from 'node:crypto';
 import {projectFingerprint, projectEvidenceStore} from './project-evidence.mjs';
-import {spawn} from 'node:child_process';
+import {
+  UNSANDBOXED_OPT_IN,
+  protectedOfficePort,
+  spawnNpmTest,
+  testEnvironment,
+  unattendedTestRunner
+} from './project-test-sandbox.mjs';
 import {constants} from 'node:fs';
 import {open, realpath} from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import {stripVTControlCharacters} from 'node:util';
 
@@ -59,7 +64,8 @@ async function readCommand(request) {
   }
 }
 
-function summarizeFailure(run) {
+// A failure reason, with an optional note, in at most 600 characters.
+function summarizeFailure(run, note = '') {
   const lines = run.output
     .split(/\r?\n/)
     .map(line => line.trim())
@@ -72,60 +78,46 @@ function summarizeFailure(run) {
         ? 'npm test 执行失败'
         : `npm test 失败（退出码 ${run.exitCode}）`;
   const raw = snippet ? `${prefix}：${snippet}` : `${prefix}。`;
-  if (raw.length <= 600) return raw;
-  return raw.slice(0, 599).replace(/[\uD800-\uDBFF]$/, '') + '…';
+  const room = 600 - note.length;
+  if (raw.length <= room) return raw + note;
+  return raw.slice(0, room - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' + note;
 }
 
-// This runner only accepts the user's explicit test action. Pi has no tool for invoking it.
-export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} = {}) {
+const sandboxNote = '（自动测试在隔离环境中运行：不能联网或读取个人目录，只能写入项目和临时文件夹。）';
+const unsandboxedRefusal =
+  '没有自动运行 npm test：测试会执行成员写的代码，而当前运行方式无法把测试隔离。请查看改动后在「项目」中手动运行测试；如愿意承担风险，可设置 ' +
+  UNSANDBOXED_OPT_IN +
+  '=1 允许不隔离运行。';
+// The person's own test action runs with their rights.
+const manualLaunch = ({project, onOutput, onError, onExit}) =>
+  spawnNpmTest({cwd: project, env: testEnvironment(), onOutput, onError, onExit});
+
+// Runs a project's `npm test` two ways. fetch() serves the person's explicit test action, after
+// they have seen the script, with their own rights. runDirect() serves automatic checks such as
+// the Coordinator's auto_project_test: those run code that members wrote while nobody watches, so
+// they run only in the test sandbox (project-test-sandbox.mjs) unless the person opted out of it.
+export function createProjectChecks({
+  timeout = 120000,
+  evidenceDir,
+  officeDir,
+  unattendedRunner = unattendedTestRunner
+} = {}) {
   const store = evidenceDir ? projectEvidenceStore(evidenceDir) : null;
   const records = new Map();
   let closed = false;
   function isRunning(projectPath) {
     return [...records.values()].some(r => r.run.status === 'running' && overlaps(r.path, projectPath));
   }
-  function start(projectPath, sessionId, run, receipt) {
-    const environment = {
-      PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter),
-      HOME: os.homedir(),
-      TMPDIR: os.tmpdir(),
-      LANG: process.env.LANG || 'en_US.UTF-8',
-      CI: '1',
-      NO_COLOR: '1',
-      npm_config_offline: 'true',
-      npm_config_update_notifier: 'false'
-    };
-    const windows = process.platform === 'win32';
-    if (windows) {
-      environment.SystemRoot = process.env.SystemRoot;
-      environment.USERPROFILE = os.homedir();
-    }
-    const child = spawn(
-      windows ? process.execPath : 'npm',
-      windows ? [path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), 'test'] : ['test'],
-      {
-        cwd: projectPath,
-        env: environment,
-        detached: !windows,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true
-      }
-    );
+  function start(projectPath, sessionId, run, receipt, launch = manualLaunch) {
     let reason = '',
-      force;
+      force,
+      handle = null,
+      exited = false;
     function append(chunk) {
       run.output = (run.output + stripVTControlCharacters(chunk)).slice(-maxOutput);
     }
-    child.stdout.setEncoding('utf8').on('data', append);
-    child.stderr.setEncoding('utf8').on('data', append);
     function signal(name) {
-      if (!child.pid) return;
-      try {
-        if (windows) child.kill(name);
-        else process.kill(-child.pid, name);
-      } catch (error) {
-        if (error.code !== 'ESRCH') throw error;
-      }
+      handle?.signal(name);
     }
     function stop(why = 'stopped') {
       if (reason || run.status !== 'running') return;
@@ -135,8 +127,10 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
     }
     const timer = setTimeout(() => stop('timeout'), timeout).unref();
     const done = new Promise(resolve => {
-      child.once('error', error => append('\n无法启动 npm 测试（' + error.code + '）。'));
-      child.once('close', async code => {
+      const onError = code => append('\n无法启动 npm 测试（' + code + '）。');
+      const onExit = async code => {
+        if (exited) return;
+        exited = true;
         clearTimeout(timer);
         // A test may leave descendants holding no pipes. Stop the whole group on explicit cancellation.
         if (reason) signal('SIGKILL');
@@ -165,7 +159,29 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
         }
         Object.assign(run, finished);
         resolve();
-      });
+      };
+      // Starting a sandboxed test can take a moment; a stop that arrives first ends it at once.
+      Promise.resolve()
+        .then(() =>
+          launch({
+            project: projectPath,
+            port: protectedOfficePort(),
+            dataDir: officeDir,
+            onOutput: append,
+            onError,
+            onExit
+          })
+        )
+        .then(
+          started => {
+            handle = started;
+            if (reason && !exited) signal('SIGKILL');
+          },
+          error => {
+            onError(error?.code || 'ERROR');
+            onExit(null);
+          }
+        );
     });
     records.delete(sessionId);
     if (records.size >= 64) {
@@ -190,6 +206,8 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
           output: '',
           reason: '项目的 package.json 中没有可运行的 test 脚本。'
         };
+      const runner = await unattendedRunner();
+      if (!runner) return {passed: false, exitCode: null, status: 'failed', output: '', reason: unsandboxedRefusal};
       if (closed) return {passed: false, exitCode: null, status: 'stopped', output: '', reason: '工作台正在关闭。'};
       if (abortSignal?.aborted)
         return {passed: false, exitCode: null, status: 'stopped', output: '', reason: 'npm test 已取消。'};
@@ -204,7 +222,7 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
         finishedAt: null
       };
       const directId = 'direct-' + run.id;
-      start(projectPath, directId, run, null);
+      start(projectPath, directId, run, null, runner.launch);
       const record = records.get(directId);
       const onAbort = () => record?.stop('stopped');
       if (abortSignal) {
@@ -223,7 +241,9 @@ export function createProjectChecks({timeout = 120000, evidenceDir, officeDir} =
         exitCode: run.exitCode,
         status: run.status,
         output: run.output,
-        reason: passed ? 'npm test 通过（退出码 0）。' : summarizeFailure(run)
+        reason: passed
+          ? 'npm test 通过（退出码 0）' + (runner.sandboxed ? '，在隔离环境中运行。' : '。')
+          : summarizeFailure(run, runner.sandboxed && run.status === 'failed' ? sandboxNote : '')
       };
     },
     async evidence(session, runId) {

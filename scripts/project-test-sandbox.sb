@@ -1,0 +1,30 @@
+(version 1)
+; Automatic project tests run code that members wrote while nobody is watching.
+; Paths are sandbox parameters, never executable profile text derived from a folder name.
+(allow default)
+; Nothing may act outside this process tree: no launchd jobs, Apple Events or Launch Services.
+(deny job-creation appleevent-send lsopen)
+; Network: loopback TCP, except the office itself, and sockets in the project or the
+; run's temporary folder. No name lookups either, since they can carry data out.
+(deny network-outbound)
+(allow network-outbound
+  (remote ip "localhost:*")
+  (remote unix-socket (subpath (param "PROJECT")))
+  (remote unix-socket (subpath (param "TMP"))))
+(deny network-outbound (remote ip (string-append "localhost:" (param "OFFICE_PORT"))))
+; Files: write only the project, the run's temporary folder and devices.
+(deny file-write* file-link file-clone)
+(allow file-write* file-link file-clone
+  (subpath (param "PROJECT")) (subpath (param "TMP")) (subpath "/dev"))
+; Reads: nothing in the home folder except the project and the Node.js toolchain, and
+; never the office's own data wherever it is kept. Metadata stays readable for path lookups.
+(deny file-read-data file-read-xattr file-map-executable (subpath (param "HOME")))
+(allow file-read-data file-read-xattr file-map-executable
+  (subpath (param "PROJECT")) (subpath (param "TMP")) (subpath (param "TOOLCHAIN")))
+(deny file-read* file-write* file-map-executable (subpath (param "DATA")))
+; No clipboard or keychain.
+(deny mach-lookup
+  (global-name "com.apple.pasteboard.1")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd.xpc")
+  (global-name "com.apple.security.agent"))

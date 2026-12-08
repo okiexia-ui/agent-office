@@ -20,6 +20,7 @@ import {preparePiModel} from './pi-model.mjs';
 import {runOfficePi} from './pi-office.mjs';
 import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
+import {setProtectedOfficePort} from './project-test-sandbox.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
 import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
@@ -786,6 +787,8 @@ try {
     studioFetch:
       studio && (req => (call ? studio.fetch(req) : Response.json({error: '办公室正在启动。'}, {status: 503})))
   });
+  // Automatic project tests may use loopback, but never this office's own API.
+  setProtectedOfficePort(Number(new URL(office.url).port || 80));
   await fs.writeFile(addressFile, JSON.stringify({id: instanceId, port: Number(new URL(office.url).port || 80)}), {
     mode: 0o600
   });

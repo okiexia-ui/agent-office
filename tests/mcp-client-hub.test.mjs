@@ -258,6 +258,109 @@ test('HTTP Streamable SSE response and error discovery update status without lea
   assert.ok(failed.server.error.includes('[REDACTED]'));
 });
 
+test('HTTP MCP tool calls start a session after a restart and replace an expired one', async t => {
+  const dir = await makeTempDir(t);
+  // Behaves like a session-keeping Streamable HTTP server: 400 without a session, 404 for an unknown one.
+  const sessions = new Set();
+  let sessionCount = 0;
+  const log = [];
+  const send = async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    const session = init.headers['Mcp-Session-Id'];
+    log.push({method: payload.method, session});
+    if (payload.method === 'initialize') {
+      const id = 'sess-' + ++sessionCount;
+      sessions.add(id);
+      return Response.json(
+        {jsonrpc: '2.0', id: payload.id, result: {protocolVersion: '2025-11-25'}},
+        {headers: {'Mcp-Session-Id': id}}
+      );
+    }
+    if (!session) return new Response('Mcp-Session-Id header is required', {status: 400});
+    if (!sessions.has(session)) return new Response('Session not found', {status: 404});
+    if (payload.method === 'notifications/initialized') return new Response(null, {status: 202});
+    if (payload.method === 'tools/list')
+      return Response.json({jsonrpc: '2.0', id: payload.id, result: {tools: [{name: 'lookup'}]}});
+    return Response.json({
+      jsonrpc: '2.0',
+      id: payload.id,
+      result: {content: [{type: 'text', text: 'ran in ' + session}]}
+    });
+  };
+  const allowed = ['state-srv:lookup'];
+
+  const first = openMcpClientHub({dir, send});
+  await first.upsert({id: 'state-srv', name: 'Stateful MCP', transport: 'http', url: 'https://mcp.example.test/mcp'});
+  assert.equal((await first.discover('state-srv')).server.status, 'connected');
+  assert.equal((await first.callAuthorizedTool(allowed, 'mcp__0__lookup', {})).text, 'ran in sess-1');
+  await first.close();
+
+  // A new process has no session yet: it initializes before the first call instead of failing with 400.
+  log.length = 0;
+  const reopened = openMcpClientHub({dir, send});
+  t.after(() => reopened.close());
+  assert.deepEqual(await reopened.callAuthorizedTool(allowed, 'mcp__0__lookup', {}), {
+    ok: true,
+    text: 'ran in sess-2',
+    serverId: 'state-srv',
+    toolName: 'lookup'
+  });
+  assert.deepEqual(
+    log.map(entry => entry.method),
+    ['initialize', 'notifications/initialized', 'tools/call']
+  );
+  assert.equal((await reopened.callAuthorizedTool(allowed, 'mcp__0__lookup', {})).text, 'ran in sess-2');
+  assert.equal(log.filter(entry => entry.method === 'initialize').length, 1, 'an open session is reused');
+
+  // The server forgets the session: the hub starts a new one and sends the call once more.
+  sessions.delete('sess-2');
+  log.length = 0;
+  assert.equal((await reopened.callAuthorizedTool(allowed, 'mcp__0__lookup', {})).text, 'ran in sess-3');
+  assert.deepEqual(
+    log.map(entry => [entry.method, entry.session ?? null]),
+    [
+      ['tools/call', 'sess-2'],
+      ['initialize', null],
+      ['notifications/initialized', 'sess-3'],
+      ['tools/call', 'sess-3']
+    ]
+  );
+
+  // A server that keeps no sessions is initialized once, and its 404 is reported without a retry.
+  const statelessDir = await makeTempDir(t);
+  const stateless = [];
+  const statelessHub = openMcpClientHub({
+    dir: statelessDir,
+    send: async (_url, init) => {
+      const payload = JSON.parse(init.body);
+      stateless.push(payload.method);
+      if (payload.method === 'notifications/initialized') return new Response(null, {status: 202});
+      if (payload.method === 'initialize')
+        return Response.json({jsonrpc: '2.0', id: payload.id, result: {protocolVersion: '2025-11-25'}});
+      if (payload.method === 'tools/list')
+        return Response.json({jsonrpc: '2.0', id: payload.id, result: {tools: [{name: 'lookup'}]}});
+      if (payload.params?.arguments?.missing) return new Response('Not found', {status: 404});
+      return Response.json({jsonrpc: '2.0', id: payload.id, result: {content: [{type: 'text', text: 'ok'}]}});
+    }
+  });
+  t.after(() => statelessHub.close());
+  await statelessHub.upsert({
+    id: 'plain-srv',
+    name: 'Plain MCP',
+    transport: 'http',
+    url: 'https://plain.example.test/mcp'
+  });
+  await statelessHub.discover('plain-srv');
+  stateless.length = 0;
+  const plain = ['plain-srv:lookup'];
+  assert.equal((await statelessHub.callAuthorizedTool(plain, 'mcp__0__lookup', {})).text, 'ok');
+  assert.equal((await statelessHub.callAuthorizedTool(plain, 'mcp__0__lookup', {})).text, 'ok');
+  const missing = await statelessHub.callAuthorizedTool(plain, 'mcp__0__lookup', {missing: true});
+  assert.equal(missing.ok, false);
+  assert.match(missing.text, /HTTP 404/);
+  assert.deepEqual(stateless, ['tools/call', 'tools/call', 'tools/call']);
+});
+
 test('Stdio MCP hub discovers, calls real Node child process, redacts env secrets and tears down cleanly', async t => {
   const dir = await makeTempDir(t);
   const mockServerScript = path.join(dir, 'mock-mcp-stdio.mjs');

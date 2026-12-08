@@ -1,5 +1,9 @@
 # 更新记录
 
+## 未发布
+
+- 安全：Coordinator 的 `auto_project_test` 自动测试改为在隔离环境中运行，只能写入项目和临时文件夹、只能连本机回环地址（办公室接口除外），不能读取个人目录和办公室数据。此前成员可以改写测试脚本或测试文件，让自动测试以当前用户权限执行任意命令。Mac App 以及 Linux、Windows 无法隔离测试，自动测试会提示查看改动后手动运行；可设置 `OFFICE_ALLOW_UNSANDBOXED_AUTO_TESTS=1` 恢复不隔离运行。
+
 ## 3.0.0 · 工具生态、长期记忆与快速建队 · 2026-12-06
 
 - 内置 MCP 客户端中心：支持在本机接入外部 HTTP（Streamable HTTP / JSON-RPC）和 stdio MCP 服务、自动发现工具清单并按成员颗粒度授权（`serverId:toolName`）。配置以 `0600` 权限保存在 `mcp-servers.json`，接口响应不回传原始认证头或环境变量密钥；已授权的工作室 API 成员可在多轮工具调用中执行外部工具并回报步骤。

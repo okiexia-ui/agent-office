@@ -20,6 +20,11 @@ const TOOL_NAME_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,64}$/;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding', 'connection']);
+const INITIALIZE_PARAMS = {
+  protocolVersion: '2025-11-25',
+  capabilities: {},
+  clientInfo: {name: 'agent-office', version: '3.0.0'}
+};
 
 class HubError extends Error {
   constructor(message, status = 400) {
@@ -286,6 +291,8 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
   let tail = Promise.resolve();
   let closed = false;
   let nextRpcId = 1;
+  // HTTP servers this process has initialized: the session ID each returned, or null when the
+  // server keeps no sessions. Sessions live only in memory, so a restart starts new ones.
   const httpSessions = new Map();
   const stdioClients = new Map();
 
@@ -448,15 +455,7 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
     async function ensureInitialized({timeoutMs = DISCOVER_TIMEOUT_MS, signal} = {}) {
       if (!initPromise) {
         initPromise = (async () => {
-          await request(
-            'initialize',
-            {
-              protocolVersion: '2025-11-25',
-              capabilities: {},
-              clientInfo: {name: 'agent-office', version: '3.0.0'}
-            },
-            {timeoutMs, signal}
-          );
+          await request('initialize', INITIALIZE_PARAMS, {timeoutMs, signal});
           notify('notifications/initialized', {});
         })().catch(error => {
           initPromise = null;
@@ -541,7 +540,10 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      throw new Error(`外部 MCP 服务返回 HTTP ${response.status}。`);
+      throw Object.assign(new Error(`外部 MCP 服务返回 HTTP ${response.status}。`), {
+        status: response.status,
+        sessionId: sessionId || null
+      });
     }
     const contentType = (response.headers?.get?.('content-type') || '').toLowerCase();
     const raw = await readBoundedText(response);
@@ -561,6 +563,35 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
     }
     if (!('result' in dataObj)) throw new Error('外部 MCP 服务缺少 result 字段。');
     return dataObj.result;
+  }
+
+  // Servers that keep sessions accept requests only inside an initialized session.
+  async function initializeHttp(server, {signal} = {}) {
+    httpSessions.delete(server.id);
+    try {
+      await httpRpc(server, 'initialize', INITIALIZE_PARAMS, {timeoutMs: DISCOVER_TIMEOUT_MS, signal});
+      await httpRpc(server, 'notifications/initialized', {}, {timeoutMs: 5000, signal, notification: true}).catch(
+        () => {}
+      );
+    } catch (error) {
+      httpSessions.delete(server.id);
+      throw error;
+    }
+    if (!httpSessions.has(server.id)) httpSessions.set(server.id, null);
+  }
+
+  async function callHttpTool(server, params, {signal} = {}) {
+    if (!httpSessions.has(server.id)) await initializeHttp(server, {signal});
+    try {
+      return await httpRpc(server, 'tools/call', params, {timeoutMs: CALL_TIMEOUT_MS, signal});
+    } catch (error) {
+      // A server answers 404 to a session it no longer knows, and the client must start a new
+      // one. The tool did not run, so sending the call again in the new session is safe.
+      if (error?.status !== 404 || !error.sessionId) throw error;
+      if (!httpSessions.has(server.id) || httpSessions.get(server.id) === error.sessionId)
+        await initializeHttp(server, {signal});
+      return httpRpc(server, 'tools/call', params, {timeoutMs: CALL_TIMEOUT_MS, signal});
+    }
   }
 
   function findServer(id) {
@@ -687,20 +718,7 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
       try {
         let listed;
         if (server.transport === 'http') {
-          httpSessions.delete(server.id);
-          await httpRpc(
-            server,
-            'initialize',
-            {
-              protocolVersion: '2025-11-25',
-              capabilities: {},
-              clientInfo: {name: 'agent-office', version: '3.0.0'}
-            },
-            {timeoutMs: DISCOVER_TIMEOUT_MS, signal}
-          );
-          await httpRpc(server, 'notifications/initialized', {}, {timeoutMs: 5000, signal, notification: true}).catch(
-            () => {}
-          );
+          await initializeHttp(server, {signal});
           listed = await httpRpc(server, 'tools/list', {}, {timeoutMs: DISCOVER_TIMEOUT_MS, signal});
         } else {
           await stopStdioClient(server.id);
@@ -774,12 +792,7 @@ export function openMcpClientHub({dir, send = fetch, spawnProcess = spawn, onCha
     try {
       let result;
       if (server.transport === 'http') {
-        result = await httpRpc(
-          server,
-          'tools/call',
-          {name: toolName, arguments: parsedArgs},
-          {timeoutMs: CALL_TIMEOUT_MS, signal}
-        );
+        result = await callHttpTool(server, {name: toolName, arguments: parsedArgs}, {signal});
       } else {
         let client = stdioClients.get(server.id);
         if (!client || client.isExited()) {
