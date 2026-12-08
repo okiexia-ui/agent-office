@@ -213,8 +213,28 @@ const avatar = a => {
   return `<span class="avatar" aria-hidden="true" style="--avatar-bg:${bg};--avatar-ink:${ink}">${mark}</span>`;
 };
 const streamAvatarFor = draft => avatarMeta(people().find(a => a.id === draft.agentId));
+// Rewrite an element only when its markup changes, so focus, hover and text selection survive
+// the regular sync. Browsers serialize markup their own way (attribute spacing, entities), so
+// compare with the markup written last time, and with what the element held right after it.
+const writtenMarkup = new WeakMap();
+// When a rewrite does happen, keyboard focus moves to the matching new element: same tag and
+// the same id, name and data-* attributes as the one that had focus.
+function focusSelector(focused) {
+  const attributes = [...focused.attributes].filter(
+    a => a.name === 'id' || a.name === 'name' || a.name.startsWith('data-')
+  );
+  return attributes.length
+    ? focused.localName + attributes.map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join('')
+    : null;
+}
 const setHTML = (element, html) => {
-  if (element.innerHTML !== html) element.innerHTML = html;
+  const last = writtenMarkup.get(element);
+  if (last?.source === html && last.result === element.innerHTML) return;
+  const focused = document.activeElement;
+  const selector = focused !== element && element.contains(focused) ? focusSelector(focused) : null;
+  element.innerHTML = html;
+  writtenMarkup.set(element, {source: html, result: element.innerHTML});
+  if (selector) element.querySelector(selector)?.focus({preventScroll: true});
 };
 function toast(message) {
   clearTimeout(toastTimer);
@@ -473,7 +493,7 @@ function renderSidebar() {
     visible
       .map(
         a =>
-          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}" ${current === a.id ? 'aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isOnline(a) ? '' : 'away'}"></i>${esc(status(a))}</small></span></button>`
+          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}"${current === a.id ? ' aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isOnline(a) ? '' : 'away'}"></i>${esc(status(a))}</small></span></button>`
       )
       .join('') ||
       `<p class="panel-caption">${query ? '没有匹配的伙伴' : studioMode() ? '还没有成员 · 点右上角「创建 Agent」' : '还没有伙伴连接'}</p>`
@@ -601,76 +621,105 @@ function updateStreamingView(scope) {
   syncTypingRow(log);
   if (nearEnd) log.scrollTop = log.scrollHeight;
 }
+function messageMarkup(m, list, linked) {
+  const user = (m.role || m.authorType) === 'user',
+    a = state.agents.find(a => a.id === (m.agentId || m.authorId));
+  const name = user ? '你' : m.authorName || a?.name || 'Agent',
+    results = resultsForMessage(m, list, linked);
+  const stateText =
+    m.localStatus === 'sending'
+      ? '正在发送'
+      : m.localStatus === 'failed'
+        ? '发送未确认'
+        : user
+          ? current === 'group'
+            ? '已送达频道'
+            : m.replyId
+              ? '已回复'
+              : '已保存 · 等待回复'
+          : 'Agent 回复';
+  const id = esc(m.id);
+  const btn = (attr, text, extra = '') =>
+    `<button type="button" class="message-action-btn${extra}" ${attr}="${id}">${text}</button>`;
+  const actions =
+    !user && !m.localStatus
+      ? `<div class="message-actions" role="group" aria-label="消息操作">${current === 'group' ? btn('data-quote', '引用') : ''}${btn('data-copy-msg', '复制')}${btn('data-retry-prompt', '重试')}${localConfig?.memory ? btn('data-remember', '记住', ' message-remember') : ''}</div>`
+      : '';
+  return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${id}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${user && !m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${id}" aria-label="存入团队记忆">记住</button>` : ''}${user && current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${id}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}${actions}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
+}
+// Bring the log's messages in line with the list, keyed by message id. Messages whose markup is
+// unchanged keep their elements, so reading position, selection and focus survive a new message.
+const messageSource = new WeakMap();
+function patchMessageLog(log, entries) {
+  const existing = new Map();
+  for (const child of [...log.children]) {
+    if (child.classList.contains('streaming') || child.classList.contains('typing-row')) continue;
+    const key = child.dataset.message;
+    if (key && messageSource.has(child) && !existing.has(key)) existing.set(key, child);
+    else child.remove();
+  }
+  let previous = null;
+  for (const {key, html} of entries) {
+    let node = existing.get(key);
+    existing.delete(key);
+    if (messageSource.get(node) !== html) {
+      const template = document.createElement('template');
+      template.innerHTML = html;
+      const fresh = template.content.firstElementChild;
+      messageSource.set(fresh, html);
+      node?.remove();
+      node = fresh;
+    }
+    const expected = previous ? previous.nextElementSibling : log.firstElementChild;
+    if (node !== expected) log.insertBefore(node, expected);
+    previous = node;
+  }
+  for (const node of existing.values()) node.remove();
+}
 function renderMessages() {
   const list = currentMessages(),
     linked = scopeList(visuals);
   pruneStreamScope(current, list);
   const activeDrafts = streamStore.listForScope(current);
-  const signature = JSON.stringify([
-    current,
-    list,
-    linked.map(v => [v.id, v.messageId]),
-    people().map(a => [a.id, a.name, a.status, a.local?.state, a.managedDisabled, isOnline(a)]),
-    localChoices(),
-    Boolean(localSetup?.pi?.version),
-    hasConnected,
-    !list.length && activeDrafts.length > 0
-  ]);
+  // Messages depend on who wrote them, not on whether members are online or busy: those only
+  // change the "replying" row, which syncTypingRow keeps current without touching the messages.
+  const signature = JSON.stringify(
+    list.length || activeDrafts.length
+      ? [
+          current,
+          list,
+          linked.map(v => [v.id, v.messageId]),
+          state.agents.map(a => [a.id, a.name, a.model, a.color]),
+          Boolean(localConfig?.memory)
+        ]
+      : [
+          current,
+          people().map(a => [a.id, a.name, a.status, a.local?.state, a.managedDisabled, isOnline(a)]),
+          localChoices(),
+          Boolean(localSetup?.pi?.version),
+          hasConnected
+        ]
+  );
   const log = $('#message-log');
-  if (signature === messageSignature) {
-    if (list.length || activeDrafts.length || log.querySelector('.message.streaming')) {
-      const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-      syncStreamingMessages(log, activeDrafts, streamOptions());
-      syncTypingRow(log);
-      if (nearEnd && activeDrafts.length) log.scrollTop = log.scrollHeight;
+  const changed = signature !== messageSignature;
+  const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < (changed ? 100 : 80) || !messageSignature;
+  if (changed) {
+    messageSignature = signature;
+    if (!list.length && !activeDrafts.length) {
+      if (hasConnected && current !== 'group') log.innerHTML = directEmpty(currentAgent());
+      else if (hasConnected && !state.agents.length) log.innerHTML = onboarding();
+      else
+        log.innerHTML = `<div class="empty-chat"><span class="empty-symbol" aria-hidden="true">✳</span><h2>一个想法，<br>和伙伴一起做出来。</h2><p>左边是伙伴们的办公室，右边一起讨论。点名分工、互相回应，完成的图表与文档直接交付到协作区。</p><div class="suggestions">${STARTERS}</div></div>`;
+      return;
     }
-    return;
-  }
-  const nearEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 100 || !messageSignature;
-  messageSignature = signature;
-  if (!list.length && !activeDrafts.length && hasConnected && current !== 'group') {
-    log.innerHTML = directEmpty(currentAgent());
-    return;
-  }
-  if (!list.length && !activeDrafts.length && hasConnected && !state.agents.length) {
-    log.innerHTML = onboarding();
-    return;
-  }
-  if (!list.length && !activeDrafts.length) {
-    log.innerHTML = `<div class="empty-chat"><span class="empty-symbol" aria-hidden="true">✳</span><h2>一个想法，<br>和伙伴一起做出来。</h2><p>左边是伙伴们的办公室，右边一起讨论。点名分工、互相回应，完成的图表与文档直接交付到协作区。</p><div class="suggestions">${STARTERS}</div></div>`;
-    return;
-  }
-  log.innerHTML = list
-    .map(m => {
-      const user = (m.role || m.authorType) === 'user',
-        a = state.agents.find(a => a.id === (m.agentId || m.authorId));
-      const name = user ? '你' : m.authorName || a?.name || 'Agent',
-        results = resultsForMessage(m, list, linked);
-      const stateText =
-        m.localStatus === 'sending'
-          ? '正在发送'
-          : m.localStatus === 'failed'
-            ? '发送未确认'
-            : user
-              ? current === 'group'
-                ? '已送达频道'
-                : m.replyId
-                  ? '已回复'
-                  : '已保存 · 等待回复'
-              : 'Agent 回复';
-      const id = esc(m.id);
-      const btn = (attr, text, extra = '') =>
-        `<button type="button" class="message-action-btn${extra}" ${attr}="${id}">${text}</button>`;
-      const actions =
-        !user && !m.localStatus
-          ? `<div class="message-actions" role="group" aria-label="消息操作">${current === 'group' ? btn('data-quote', '引用') : ''}${btn('data-copy-msg', '复制')}${btn('data-retry-prompt', '重试')}${localConfig?.memory ? btn('data-remember', '记住', ' message-remember') : ''}</div>`
-          : '';
-      return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${id}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${user && !m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${id}" aria-label="存入团队记忆">记住</button>` : ''}${user && current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${id}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}${actions}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
-    })
-    .join('');
+    patchMessageLog(
+      log,
+      list.map(m => ({key: String(m.id), html: messageMarkup(m, list, linked)}))
+    );
+  } else if (!list.length && !activeDrafts.length && !log.querySelector('.message.streaming')) return;
   syncStreamingMessages(log, activeDrafts, streamOptions());
-  log.insertAdjacentHTML('beforeend', typingRow(replying(list)));
-  if (nearEnd) log.scrollTop = log.scrollHeight;
+  syncTypingRow(log);
+  if (nearEnd && (changed || activeDrafts.length)) log.scrollTop = log.scrollHeight;
 }
 const visualCommand = /^\s*(?:@\S+\s+)*\/visual\s+(document|chart|table|html)\b/i;
 function deliveryKind() {
@@ -1191,13 +1240,23 @@ const toggleMemoryDrawer = async force => {
   if (!localConfig?.memory) return;
   const host = $('#memory-drawer');
   if (!(force ?? host.hidden)) return (memoryDrawer?.close(), (host.hidden = true));
+  // The menu item that opened the drawer is hidden once the menu closes, so focus returns to the
+  // menu's own button when the drawer closes.
+  const active = document.activeElement;
+  const opener =
+    !active || active === document.body || active.closest('.office-options') ? $('.office-options summary') : active;
   if (compactScreen.matches) toggleVisual(false);
   memoryDrawer = (await loadV3()).mountMemoryDrawer({
     container: host,
     api,
     notify: toast,
-    onClose: () => (memoryDrawer = null)
+    onClose: () => {
+      memoryDrawer = null;
+      const lost = document.activeElement === document.body || host.contains(document.activeElement);
+      if (lost && opener?.isConnected) opener.focus();
+    }
   });
+  memoryDrawer.focusSearch();
 };
 const openMcpSettings = () =>
   localConfig?.mcpClient && loadV3().then(m => m.openMcpSettingsModal({dialog: $('#v3-dialog'), api, notify: toast}));

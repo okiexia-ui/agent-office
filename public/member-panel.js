@@ -13,7 +13,9 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
     visuals = [],
     tab = 'chat',
     creating = false,
-    inProject = false;
+    inProject = false,
+    // What opened the create form, to give keyboard focus back when it closes.
+    opener = null;
   let epoch = 0,
     mountedSettings,
     projects,
@@ -114,11 +116,15 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
         onConnect: connect,
         onAgent: async agent => {
           if (epoch !== ticket) return;
+          opener = null;
           setTab('chat');
           await refresh();
           await select(agent.id);
         }
       });
+      // The form opens beside the conversation; start typing in it without tabbing across the page.
+      if (creating && epoch === ticket)
+        settings.querySelector('input:not([type="hidden"]):not([disabled]), textarea, select')?.focus();
     } catch {
       if (epoch === ticket) settings.textContent = '暂时无法读取成员设置，请重新打开设置。';
     }
@@ -171,7 +177,12 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
     setTab(buttons[n].dataset.memberTab);
     buttons[n].focus();
   };
-  $('cancel-create').onclick = () => setTab('chat');
+  $('cancel-create').onclick = () => {
+    const back = opener;
+    opener = null;
+    setTab('chat');
+    if (back?.isConnected) back.focus();
+  };
   $('open-project-task').onclick = () => project();
   $('back-to-chat').onclick = () => setTab('chat');
   async function projectCommand(options) {
@@ -207,6 +218,8 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
       setTab('chat');
     },
     create(template) {
+      const active = document.activeElement;
+      opener = active && active !== document.body ? active : null;
       setTab('settings', {create: true, template});
     },
     settings() {
