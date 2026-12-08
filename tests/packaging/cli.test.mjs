@@ -25,6 +25,12 @@ async function pack(cwd, dest, env) {
     maxBuffer: 8 * 1024 * 1024
   });
   const [info] = JSON.parse(stdout);
+  for (const file of ['检查和恢复登录.command', 'scripts/project-login.mjs', 'scripts/project-test-sandbox.sb']) {
+    assert.ok(
+      info.files.some(entry => entry.path === file),
+      'missing ' + file
+    );
+  }
   for (const {path: name} of info.files) {
     assert.doesNotMatch(name, /^(?:\.env(?:$|\.)|\.office-local\/|\.openai\/|\.git\/|release\/)/);
   }

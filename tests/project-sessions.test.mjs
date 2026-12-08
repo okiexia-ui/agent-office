@@ -31,6 +31,95 @@ async function idle(api, id) {
   throw new Error('Timed out waiting for Pi.');
 }
 
+test('engine selection is explicit, idempotent and independent of local Pi availability', async t => {
+  const {root, dir} = await temp(t);
+  const options = {dir, workspaceRoot: root, localAvailable: () => false};
+  const disabled = await openProjectSessions(options);
+  assert.equal((await request(disabled, '', 'POST', {engine: 'codex'})).status, 503);
+  await disabled.close();
+  const api = await openProjectSessions({
+    ...options,
+    codexAvailable: true,
+    resolveMember: id => ({id, kind: 'external', name: 'Editor', enabled: true, available: false}),
+    generate: async (_prompt, {member}) => member.kind
+  });
+  t.after(() => api.close());
+  assert.equal((await request(api, '', 'POST', {engine: '/bin/sh'})).status, 400);
+  assert.equal((await request(api, '', 'POST', {autoTest: 'false'})).status, 400);
+  assert.equal((await request(api, '', 'POST', {autoTest: true})).status, 400);
+  const form = {engine: 'codex', requestId: 'code'};
+  const {session} = await (await request(api, '', 'POST', form)).json();
+  assert.equal((await request(api, '', 'POST', {...form, engine: 'member'})).status, 409);
+  assert.equal((await request(api, '', 'POST', {...form, autoTest: true})).status, 409);
+  assert.equal(
+    (await request(api, '/' + session.id + '/messages', 'POST', {content: 'review', requestId: 'r'})).status,
+    202
+  );
+  const done = await idle(api, session.id);
+  assert.equal(done.turns[0].reply, 'codex');
+  assert.equal(done.autoTest, false);
+  assert.equal(done.turns[0].checks, undefined);
+});
+
+test('an opted-in coding turn stops after two unsuccessful repairs and records every test', async t => {
+  const {root, dir} = await temp(t);
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({scripts: {test: 'node fail.cjs'}}));
+  await fs.writeFile(path.join(root, 'fail.cjs'), "console.error('failure-sentinel'); process.exitCode = 1;");
+  const prompts = [];
+  const api = await openProjectSessions({
+    dir,
+    workspaceRoot: root,
+    localAvailable: () => true,
+    generate: async prompt => {
+      prompts.push(prompt);
+      return 'attempt ' + prompts.length;
+    }
+  });
+  t.after(() => api.close());
+  const {session} = await (await request(api, '', 'POST', {autoTest: true})).json();
+  const route = '/' + session.id + '/messages';
+  const message = {content: '修复检查', requestId: 'fix'};
+  await request(api, route, 'POST', message);
+  const turn = (await idle(api, session.id)).turns[0];
+  assert.equal(turn.status, 'failed');
+  assert.match(turn.error, /两次修复/);
+  assert.deepEqual(
+    turn.checks.map(c => c.status),
+    ['failed', 'failed', 'failed']
+  );
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1], /failure-sentinel/);
+  assert.match(prompts[2], /attempt 2/);
+  assert.equal((await request(api, route, 'POST', message)).status, 200);
+  assert.equal(prompts.length, 3);
+});
+
+test('stop cancels an in-flight automatic test without starting a repair', async t => {
+  const {root, dir} = await temp(t);
+  await fs.writeFile(path.join(root, 'package.json'), JSON.stringify({scripts: {test: 'node wait.cjs'}}));
+  await fs.writeFile(
+    path.join(root, 'wait.cjs'),
+    "require('fs').writeFileSync('started', '1'); setTimeout(() => {}, 30000);"
+  );
+  let calls = 0;
+  const api = await openProjectSessions({
+    dir,
+    workspaceRoot: root,
+    localAvailable: () => true,
+    generate: async () => 'attempt ' + ++calls
+  });
+  t.after(() => api.close());
+  const {session} = await (await request(api, '', 'POST', {autoTest: true})).json();
+  const route = '/' + session.id;
+  await request(api, route + '/messages', 'POST', {requestId: 'go', content: 'test'});
+  for (let i = 0; i < 300 && !(await fs.stat(path.join(root, 'started')).catch(() => null)); i++) await delay(20);
+  assert.equal(await fs.readFile(path.join(root, 'started'), 'utf8'), '1');
+  const stopped = (await (await request(api, route + '/stop', 'POST', {})).json()).session.turns[0];
+  assert.equal(stopped.status, 'stopped');
+  assert.equal(stopped.checks[0].status, 'stopped');
+  assert.equal(calls, 1);
+});
+
 test('new and restored project sessions stay in the selected workspace', async t => {
   const {base, root, dir} = await temp(t);
   const sibling = path.join(base, 'other workspace');

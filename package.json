@@ -15,6 +15,7 @@
     "access": "public"
   },
   "files": [
+    "检查和恢复登录.command",
     "bin/agent-office.mjs",
     "docs/*.md",
     "docs/images/*.jpg",

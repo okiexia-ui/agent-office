@@ -22,7 +22,7 @@ RUNTIME_TYPES = {
 
 
 def package_files():
-    for name in ["LICENSE", "package.json", "package-lock.json"]:
+    for name in ["LICENSE", "package.json", "package-lock.json", "检查和恢复登录.command"]:
         yield ROOT / name
     for directory, types in RUNTIME_TYPES.items():
         for file in sorted((ROOT / directory).rglob("*")):

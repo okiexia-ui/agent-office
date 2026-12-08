@@ -46,7 +46,19 @@ async function api(suffix = '', body) {
   return response.json();
 }
 const waitingStatuses = {blocked: '已阻塞', reviewing: '待验收'};
+const loginCommands = {Claude: 'claude auth login', Codex: 'codex login'};
+function waitingForLogin(turn) {
+  const account = turn?.authWait?.provider;
+  return turn?.status === 'running' && Object.hasOwn(loginCommands, account) ? account : '';
+}
 const turnStatus = {running: '执行中', done: '已完成', failed: '执行失败', stopped: '已停止'};
+const checkLabels = {running: '测试中', passed: '测试通过', failed: '测试失败', stopped: '测试已停止'};
+const phaseLabels = {started: '进行中', completed: '已完成', failed: '失败'};
+function engineLabel(engine, agentId) {
+  if (engine === 'harness') return '团队编程';
+  if (engine === 'codex') return 'Codex CLI';
+  return agentId === 'harness' ? '仅交接建议' : '成员默认';
+}
 const MODEL_CHIP = {
   ready: '本机 Pi 已就绪',
   starting: '本机 Pi 启动中…',
@@ -124,10 +136,50 @@ function patch(file) {
     '</details>'
   );
 }
+function automaticCheck(check, index) {
+  const exit = check.status === 'failed' && Number.isInteger(check.exitCode) ? ' · 退出码 ' + check.exitCode : '';
+  const log = [check.reason, check.output].filter(Boolean).join('\n');
+  const fallback = check.status === 'running' ? '正在等待测试输出…' : '这次测试没有输出。';
+  return (
+    '<details class="tb-auto-check" data-state="' +
+    esc(check.status) +
+    '"><summary>npm test · 第 ' +
+    (index + 1) +
+    ' 次 · ' +
+    esc(checkLabels[check.status] || check.status) +
+    exit +
+    '</summary><pre tabindex="0" aria-label="自动测试输出">' +
+    esc(log || fallback) +
+    '</pre></details>'
+  );
+}
+function teamProgress(turn) {
+  const flow = turn.flow || [];
+  const last = flow.at(-1);
+  if (!last && !turn.plan && !turn.reviews?.length) return '';
+  const steps = flow.map(step => {
+    const person = step.to === 'codex' ? 'Codex' : 'Claude';
+    const status =
+      step.status === 'started' && waitingForLogin(turn) ? '等待登录' : phaseLabels[step.status] || step.status;
+    return `<li><span>${esc(step.label)} · ${person}</span><small>${esc(status)}</small></li>`;
+  });
+  const reviews = (turn.reviews || []).map((review, i) => {
+    const state = review.pass ? 'passed' : 'failed';
+    const issues = review.issues.map(issue => '<li>' + esc(issue) + '</li>').join('');
+    return `<div class="tb-verdict" data-state="${state}"><b>Claude 第 ${i + 1} 次审核 · ${review.pass ? '通过' : '需返工'}</b>${issues ? '<ul>' + issues + '</ul>' : ''}</div>`;
+  });
+  return `<section class="tb-team">
+    <details class="tb-flow"><summary>${turn.status === 'running' && last ? esc(last.label) : '团队流程 · ' + steps.length + ' 步'}</summary>
+      <ol>${steps.join('')}</ol></details>
+    ${turn.plan ? '<details class="tb-plan"><summary>Claude 编程计划</summary><div class="tb-reply">' + markdown(turn.plan) + '</div></details>' : ''}
+    ${reviews.join('')}
+  </section>`;
+}
 function turnBody(turn) {
   const running = turn.status === 'running';
   const activity = turn.activity || [];
-  const waiting = running && waitingStatuses[turn.dispatchStatus];
+  const account = waitingForLogin(turn);
+  const waiting = account ? '等待 ' + account + ' 登录' : running && waitingStatuses[turn.dispatchStatus];
   const actionLabel = action =>
     esc(operation[action.operation] || action.operation) + ' <code>' + esc(action.path) + '</code>';
   return (
@@ -146,10 +198,12 @@ function turnBody(turn) {
     '</span><time>' +
     stamp(turn.finishedAt || turn.startedAt) +
     '</time></div>' +
+    teamProgress(turn) +
     (activity.length || running
       ? '<details class="tb-activity"><summary>' +
         (running
-          ? (waiting ||
+          ? ((account && '执行记录') ||
+              waiting ||
               (activity.length
                 ? '正在' + actionLabel(activity.at(-1)) + ' · 第 ' + activity.length + ' 步'
                 : turn.kind === 'external'
@@ -177,6 +231,7 @@ function turnBody(turn) {
         esc(turn.startedAt) +
         '" hidden>本机模型处理得比较慢。如果几分钟都没有新进展，可以点「停止」，把任务说得更具体或拆小一些再试。</p>'
       : '') +
+    (turn.checks || []).map(automaticCheck).join('') +
     (turn.reply ? '<div class="tb-reply">' + markdown(turn.reply) + '</div>' : '') +
     // A stop the person asked for is not an error; only failures are shown in red.
     (turn.error
@@ -210,10 +265,21 @@ export function mountMemberProjects(mount) {
       <details id="tb-recent"><summary>历史任务</summary><div class="tb-history-pop">
         <input type="search" id="tb-search" placeholder="搜索任务或项目" aria-label="搜索任务或项目"><nav id="tb-history" aria-label="项目任务列表"></nav>
       </div></details><span id="tb-model" role="status"></span></div>
+    <div class="tb-options">
+      <label>编程引擎<select id="tb-engine" aria-describedby="tb-notice">
+        <option value="harness" hidden>团队编程</option><option value="member">成员默认</option><option value="codex">Codex CLI</option>
+      </select></label>
+      <label><input type="checkbox" id="tb-auto-test" aria-describedby="tb-auto-test-note">自动测试和修复</label>
+    </div>
     <p id="tb-notice" class="tb-notice"></p>
+    <p id="tb-auto-test-note" class="tb-notice" hidden></p>
     <div id="tb-scroll"><h3 id="tb-title" hidden></h3><div id="tb-turns" aria-label="项目任务对话"></div><div id="tb-checks" hidden></div></div>
     <div id="tb-composer-wrap"><p id="tb-error" role="alert" hidden></p>
       <form id="tb-form"><label class="sr-only" for="tb-prompt">项目任务指令</label>
+        <div id="tb-auth-wait" role="status" hidden><strong></strong>
+          <p><span></span> <code></code>。登录后若未自动恢复，点下方按钮重试当前步骤。</p>
+          <button type="button" id="tb-resume-login">我已重新登录，继续</button>
+        </div>
         <textarea id="tb-prompt" rows="3" maxlength="12000" placeholder="描述这个项目里要完成的事…"></textarea>
         <div class="tb-controls"><button type="button" id="tb-folder" aria-label="选择项目文件夹"></button>
           <button type="button" id="tb-stop" hidden>停止任务</button><button type="submit" id="tb-send" aria-label="发送任务">发送任务</button></div>
@@ -225,6 +291,8 @@ export function mountMemberProjects(mount) {
     </form></dialog>`;
   mountProjectChecks(byId('checks'));
   const prompt = byId('prompt'),
+    engine = byId('engine'),
+    autoTest = byId('auto-test'),
     dialog = byId('path-dialog');
   let agent = null,
     capability = null,
@@ -264,9 +332,65 @@ export function mountMemberProjects(mount) {
       document.dispatchEvent(new CustomEvent('taskbench:session', {detail: {id: activeId, status}}));
     checkStatus = key;
   }
+  function engineAvailable() {
+    if (!capability || capability.enabled === false) return false;
+    if (engine.value === 'harness') return memberKey() === 'harness' && capability.harnessAvailable === true;
+    return engine.value === 'codex' ? capability.codexAvailable === true : capability.available === true;
+  }
+  function engineInfo(kind, available) {
+    if (!capability) return ['正在连接…', ''];
+    if (capability.enabled === false) return ['成员已停用', ''];
+    if (kind === 'harness')
+      return available
+        ? [
+            'Claude + Codex',
+            'Codex 读写项目文件，Claude 规划并审核文件差异和测试记录。最多返工 2 次，Claude 每次调用上限 $0.50。'
+          ]
+        : ['团队未就绪', '请在本机安装并登录 Claude Code 和 Codex CLI，重启办公室后再试。'];
+    if (kind === 'external' && memberKey() === 'harness')
+      return ['仅交接建议', '任务和项目路径将发给 Claude 团队，编程建议由你审核并应用。'];
+    if (kind === 'codex')
+      return available
+        ? ['已检测到 Codex CLI', '使用本机 Codex 登录，任务和读取的文件内容将发送给 Codex。']
+        : ['未检测到 Codex CLI', '请在本机安装 Codex CLI 并登录，再继续任务。'];
+    if (kind === 'external') return ['外部 MCP', '任务和目录路径将交给该成员的 MCP 客户端，由客户端汇报步骤和结果。'];
+    if (kind === 'api')
+      return [capability.modelLabel || '模型 API', '此成员会将任务及本轮工具读取的文件内容发送到所选模型连接。'];
+    const state = capability.localStatus?.state;
+    return [
+      MODEL_CHIP[state] || (available ? MODEL_CHIP.ready : MODEL_CHIP.off),
+      available ? '' : MODEL_NOTE[state] || '本机模型暂不可用。'
+    ];
+  }
   function controls() {
     const running = session?.status === 'running';
-    const available = capability?.available === true;
+    const turn = session?.turns.at(-1);
+    const account = waitingForLogin(turn);
+    const requiresReceipt = turn?.authWait?.requiresReceipt === true;
+    const login = byId('auth-wait');
+    byId('resume-login').disabled = busy || !turn?.authWait?.id;
+    if (login.dataset.provider !== account || login.dataset.receipt !== String(requiresReceipt)) {
+      login.dataset.provider = account;
+      login.dataset.receipt = String(requiresReceipt);
+      login.hidden = !account;
+      prompt.hidden = !!account;
+      login.querySelector('strong').textContent = account ? '等待 ' + account + ' 登录' : '';
+      login.querySelector('span').textContent = requiresReceipt
+        ? '双击「检查和恢复登录.command」选择 ' + account + '，或在终端运行'
+        : '请在终端运行';
+      login.querySelector('code').textContent = loginCommands[account] || '';
+    }
+    const kind = engine.value === 'member' ? capability?.kind : engine.value;
+    engine.querySelector('[value="member"]').hidden = capability?.kind === 'coding';
+    const available = engineAvailable();
+    engine.disabled = !!activeId || busy || !capability;
+    autoTest.disabled = engine.disabled || kind === 'external';
+    if (!activeId && kind === 'external') autoTest.checked = false;
+    byId('auto-test-note').hidden = !autoTest.checked;
+    byId('auto-test-note').textContent =
+      '每轮运行 npm test，失败日志会发给' +
+      (kind === 'harness' ? '团队' : '所选引擎') +
+      '，最多修复 2 次。无法隔离时默认停止，可检查改动后手动测试。';
     byId('send').hidden = !!running;
     byId('send').disabled = !available || !prompt.value.trim() || busy || pendingDetail;
     byId('stop').hidden = !running;
@@ -282,27 +406,10 @@ export function mountMemberProjects(mount) {
       .forEach(b => {
         b.disabled = busy || !available || running;
       });
-    const kind = capability?.kind,
-      state = capability?.localStatus?.state;
-    byId('model').textContent = !capability
-      ? '正在连接…'
-      : !capability.enabled
-        ? '成员已停用'
-        : kind === 'pi'
-          ? MODEL_CHIP[state] || (available ? MODEL_CHIP.ready : MODEL_CHIP.off)
-          : kind === 'api'
-            ? capability.modelLabel || '模型 API'
-            : '外部 MCP';
-    byId('notice').textContent = !capability
-      ? ''
-      : kind === 'external'
-        ? '任务和目录路径将交给该成员的 MCP 客户端。执行步骤由客户端汇报，本面板展示客户端汇报的步骤和结果。'
-        : kind === 'api'
-          ? '此成员会将任务及本轮工具读取的文件内容发送到所选模型连接。'
-          : !available
-            ? MODEL_NOTE[state] || '本机模型暂不可用。'
-            : '';
-    byId('notice').hidden = !byId('notice').textContent;
+    const [label, notice] = engineInfo(kind, available);
+    if (byId('model').textContent !== label) byId('model').textContent = label;
+    byId('notice').textContent = notice;
+    byId('notice').hidden = !notice;
     byId('title').textContent = session?.title || '';
     byId('title').hidden = !session;
     signalChecks();
@@ -323,6 +430,9 @@ export function mountMemberProjects(mount) {
             esc(r.title) +
             '<small>' +
             esc(basename(r.projectPath)) +
+            ' · ' +
+            engineLabel(r.engine, r.agentId) +
+            (r.autoTest ? ' · 自动测试' : '') +
             (r.status === 'running' ? ' · ' + (waitingStatuses[r.progress?.operation] || turnStatus.running) : '') +
             '</small></button>'
         )
@@ -340,6 +450,8 @@ export function mountMemberProjects(mount) {
     const current = next.turns.at(-1);
     let didChange = false;
     session = next;
+    engine.value = next.engine || 'member';
+    autoTest.checked = next.autoTest === true;
     folder = next.projectPath;
     pendingDetail = false;
     for (const turn of next.turns) {
@@ -376,7 +488,14 @@ export function mountMemberProjects(mount) {
       requestAnimationFrame(() => {
         scroll.scrollTop = scroll.scrollHeight;
       });
-    if (last?.status !== current?.status || last?.activity?.length !== current?.activity?.length) changed();
+    if (last?.authWait?.id && last.authWait.id !== current?.authWait?.id) message('');
+    if (
+      last?.status !== current?.status ||
+      last?.activity?.length !== current?.activity?.length ||
+      last?.authWait?.id !== current?.authWait?.id ||
+      last?.flow?.length !== current?.flow?.length
+    )
+      changed();
   }
   function choose(id, value = null, savedPrompt) {
     revision++;
@@ -386,9 +505,10 @@ export function mountMemberProjects(mount) {
     clearTimeout(timer);
     signature.clear();
     byId('turns').replaceChildren();
-    folder =
-      value?.projectPath ||
-      (id ? rows.find(r => r.id === id)?.projectPath || '' : storage.read(folderKey()) || workspaceRoot);
+    const selected = value || (id && rows.find(r => r.id === id));
+    engine.value = selected?.engine || (!id && memberKey() === 'harness' ? 'harness' : 'member');
+    autoTest.checked = selected?.autoTest === true;
+    folder = id ? selected?.projectPath || '' : storage.read(folderKey()) || workspaceRoot;
     prompt.value = savedPrompt ?? storage.read(draftKey()) ?? '';
     if (savedPrompt !== undefined) storage.write(draftKey(), savedPrompt || null);
     storage.write('last-task-' + memberKey(), activeId);
@@ -407,7 +527,12 @@ export function mountMemberProjects(mount) {
       try {
         const [catalog, detail] = await Promise.all([list(), activeId ? api('/' + activeId) : null]);
         if (version !== revision || !agent || busy) return;
-        capability = catalog.member && {...catalog.member, localStatus: catalog.localStatus};
+        capability = catalog.member && {
+          ...catalog.member,
+          localStatus: catalog.localStatus,
+          harnessAvailable: catalog.harnessAvailable,
+          codexAvailable: catalog.codexAvailable
+        };
         if (workspaceRoot !== (catalog.workspaceRoot || '')) {
           workspaceRoot = catalog.workspaceRoot || '';
           if (!activeId) folder = storage.read(folderKey()) || workspaceRoot;
@@ -487,7 +612,7 @@ export function mountMemberProjects(mount) {
   }
   async function send(text = prompt.value, retry = false) {
     const content = text.trim();
-    if (!agent || busy || pendingDetail || !content || !capability?.available || session?.status === 'running') return;
+    if (!agent || busy || pendingDetail || !content || !engineAvailable() || session?.status === 'running') return;
     const agentId = memberKey();
     if (!folder && !(await pick())) return;
     if (agentId !== memberKey() || busy) return;
@@ -501,7 +626,8 @@ export function mountMemberProjects(mount) {
         const title = content.split('\n')[0].slice(0, 80),
           key = 'pending-new-' + agentId,
           oldDraft = draftKey();
-        const data = await api('', {agentId, title, projectPath: folder, requestId: idFor(key, folder + '\n' + title)});
+        const settings = {agentId, title, projectPath: folder, engine: engine.value, autoTest: autoTest.checked};
+        const data = await api('', {...settings, requestId: idFor(key, JSON.stringify(settings))});
         targetId = data.session.id;
         if (ticket === revision) {
           choose(targetId, data.session, prompt.value);
@@ -530,13 +656,17 @@ export function mountMemberProjects(mount) {
       }
     }
   }
-  async function stop() {
+  async function controlTurn(action) {
     if (!activeId || busy) return;
+    const turn = session?.turns.at(-1);
+    const resume = action === 'resume-login';
+    if (resume && !turn?.authWait?.id) return;
     const ticket = ++revision;
     busy = true;
+    message('');
     controls();
     try {
-      const data = await api('/' + activeId + '/stop', {});
+      const data = await api('/' + activeId + '/' + action, resume ? {turnId: turn.id, waitId: turn.authWait.id} : {});
       changed();
       if (ticket === revision) render(data.session);
     } catch (e) {
@@ -552,6 +682,8 @@ export function mountMemberProjects(mount) {
   async function open(member, {taskId, newTask = false, pickFolder = false} = {}) {
     hide();
     agent = member;
+    engine.querySelector('[value="harness"]').hidden = member.id !== 'harness';
+    engine.querySelector('[value="member"]').textContent = engineLabel('member', member.id);
     mount.hidden = false;
     rows = [];
     capability = null;
@@ -571,6 +703,11 @@ export function mountMemberProjects(mount) {
     }
   };
   byId('folder').onclick = pick;
+  engine.onchange = () => {
+    message('');
+    controls();
+  };
+  autoTest.onchange = controls;
   byId('path-cancel').onclick = () => dialog.close('');
   byId('list-projects').onclick = e => {
     const p = e.target.closest('[data-path]')?.dataset.path;
@@ -599,7 +736,8 @@ export function mountMemberProjects(mount) {
     e.preventDefault();
     void send();
   };
-  byId('stop').onclick = stop;
+  byId('stop').onclick = () => controlTurn('stop');
+  byId('resume-login').onclick = () => controlTurn('resume-login');
   prompt.oninput = () => {
     storage.write(draftKey(), prompt.value || null);
     controls();

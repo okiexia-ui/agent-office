@@ -3731,6 +3731,9 @@ body.desktop-mac #theme-toggle {
   display: none !important;
 }
 
+.office-heading {
+  container-type: inline-size;
+}
 .office-heading-actions {
   display: flex;
   align-items: center;
@@ -3771,6 +3774,33 @@ body.desktop-mac #theme-toggle {
   background: var(--pale);
   color: var(--green);
   font-weight: 600;
+}
+
+/* The office can be a narrow desktop column or a phone's full width. */
+@container (max-width: 420px) {
+  .office-presence {
+    display: none;
+  }
+  .office-heading-actions,
+  .office-quick-nav {
+    gap: 3px;
+  }
+  .office-heading-actions .office-quick-nav button {
+    padding-inline: 5px;
+    min-width: 36px;
+  }
+  .office-heading-actions .office-options > summary {
+    padding-inline: 4px;
+  }
+}
+@container (max-width: 300px) {
+  .office-heading-actions .office-quick-nav button {
+    padding-inline: 3px;
+    min-width: 32px;
+  }
+  .unified-office .office-heading h2 {
+    font-size: 0.75rem;
+  }
 }
 
 .memory-drawer {

@@ -117,6 +117,7 @@ export async function openAgentStudio({
   startAgent,
   markOffline,
   localAvailable,
+  harnessAvailable = false,
   // {state: 'ready' | 'starting' | 'failed' | 'stopped' | 'off', error?}; lets Pi's chat say what to do.
   localStatus = () => ({state: localAvailable() ? 'ready' : 'off'}),
   localRole = () => '本机 Pi 助手',
@@ -221,6 +222,21 @@ export async function openAgentStudio({
     };
   }
 
+  // The coding team has no chat runner, stored credentials or permanent desk.
+  // Only the explicit CLI engines may run on its behalf.
+  const codingMembers = harnessAvailable
+    ? [
+        {
+          id: 'harness',
+          name: 'Harness 团队',
+          role: 'Claude 规划和审核，Codex 编程',
+          model: 'Claude',
+          kind: 'coding',
+          enabled: true,
+          available: false
+        }
+      ]
+    : [];
   function builtin() {
     return {
       id: 'pi-local',
@@ -386,6 +402,18 @@ export async function openAgentStudio({
 
   return {
     builtin,
+    unmanagedProjectMember(id, agents) {
+      // An existing MCP team keeps its name, disabled state and handoff mode.
+      const member = agents.find(agent => agent.id === id);
+      if (!member) return codingMembers.find(agent => agent.id === id) || null;
+      return {
+        id,
+        name: member.name,
+        kind: 'external',
+        enabled: !member.managedDisabled,
+        available: !member.managedDisabled
+      };
+    },
     recordUsage,
     hasBuiltinSettings() {
       return !!data.builtin;
@@ -423,6 +451,7 @@ export async function openAgentStudio({
           return json({
             localAvailable: localAvailable(),
             builtin: builtin(),
+            codingMembers,
             connections: data.connections.map(visibleConnection),
             agents: data.agents.map(visibleAgent)
           });

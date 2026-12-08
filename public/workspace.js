@@ -1,6 +1,7 @@
 import {MODELS, TASK_STAGES, taskFinished, validState} from './data.js';
 import {resultsForMessage, highlightedMessage} from './collaboration-view.js';
 import {mentionedAgents} from './channel.js';
+import {codingActivity, codingEngine, sceneRoster} from './coding-activity.js';
 import {escapeHTML as esc, VISUAL_KINDS, visualBody, isolatedDocument, visualDownload} from './visual-renderer.js';
 import {createBriefingPanel} from './briefings.js';
 import {createCoordinatorPanel} from './coordinator.js';
@@ -16,7 +17,8 @@ import {
   memberWork,
   openTask,
   taskCards,
-  taskFilters
+  taskFilters,
+  withCodingTasks
 } from './task-board.js';
 const $ = selector => document.querySelector(selector);
 const localConfig = await readLocalConfig();
@@ -59,6 +61,8 @@ const frame = $('#office-frame');
 const initialLink = new URL(location.href);
 let profiles = [],
   projectRuns = [],
+  codingTasks = [],
+  coding = codingActivity([]),
   coordinatorRuns = [],
   coordinatorLinks = [],
   handoffState = null,
@@ -72,6 +76,7 @@ let profiles = [],
 const handoffEnabled = localConfig?.handoff === true;
 const people = () => [...state.agents, ...profiles.filter(p => !state.agents.some(a => a.id === p.id))];
 const currentAgent = () => people().find(a => a.id === current);
+const chatMembers = () => people().filter(a => a.kind !== 'coding');
 const refreshOffice = async () => {
   await loadProfiles();
   syncTag = null;
@@ -92,9 +97,13 @@ async function loadProfiles() {
   clearTimeout(profileTimer);
   try {
     const catalog = await api('/api/studio');
-    profiles = [...(catalog.agents || []), ...(catalog.builtin ? [catalog.builtin] : [])].map(p => ({
+    profiles = [
+      ...(catalog.agents || []),
+      ...(catalog.builtin ? [catalog.builtin] : []),
+      ...(catalog.codingMembers || [])
+    ].map(p => ({
       ...p,
-      model: p.connectionId === 'local' ? 'Pi' : 'API',
+      model: p.kind === 'coding' ? p.model : p.connectionId === 'local' ? 'Pi' : 'API',
       managedDisabled: p.enabled === false,
       profileOnly: true
     }));
@@ -132,6 +141,7 @@ const operationNames = {
   test: '运行测试'
 };
 function activityFor(a) {
+  if (coding.roles.has(a.id)) return coding.roles.get(a.id);
   const coordinated = coordinatorRuns.find(r => r.agentId === a.id);
   if (coordinated) return {title: coordinated.title, step: coordinated.step, detail: coordinated.detail};
   const run = projectRuns.find(r => r.agentId === a.id);
@@ -140,10 +150,16 @@ function activityFor(a) {
     const project = run.projectPath?.split(/[/\\]/).filter(Boolean).pop() || run.title;
     return {
       id: run.id,
-      title: project,
+      engine: run.engine,
+      title:
+        run.engine === 'harness' ? 'Harness · ' + project : run.engine === 'codex' ? 'Codex · ' + project : project,
       step: p.step || 0,
-      detail: p.operation === 'report' && p.path ? p.path : operationNames[p.operation] || '处理任务',
-      waiting: ['queued', 'reviewing', 'blocked'].includes(p.operation)
+      detail: run.authWait
+        ? '等待 ' + run.authWait + ' 登录'
+        : p.operation === 'report' && p.path
+          ? p.path
+          : operationNames[p.operation] || '处理任务',
+      waiting: Boolean(run.authWait) || ['queued', 'reviewing', 'blocked'].includes(p.operation)
     };
   }
   const task = state.tasks.find(t => t.agentId === a.id && t.status === 'active');
@@ -168,6 +184,9 @@ async function loadProjectRuns() {
       projects.status === 'fulfilled'
         ? (projects.value?.sessions || []).filter(s => s.progress || s.status === 'running')
         : [];
+    codingTasks =
+      projects.status === 'fulfilled' && Array.isArray(projects.value?.codingTasks) ? projects.value.codingTasks : [];
+    coding = codingActivity(codingTasks);
     coordinatorRuns = coordinator.status === 'fulfilled' ? coordinator.value?.activities || [] : [];
     coordinatorLinks =
       coordinator.status === 'fulfilled' && Array.isArray(coordinator.value?.links) ? coordinator.value.links : [];
@@ -182,6 +201,7 @@ async function loadProjectRuns() {
     renderSidebar();
     renderHeader();
     renderHandoff();
+    renderTasks();
     if (refreshAgain) {
       refreshAgain = false;
       void loadProjectRuns();
@@ -196,11 +216,16 @@ const statusLabels = {working: '工作中', thinking: '处理中', resting: '在
 const PI_STATES = {off: '未配置本机模型', starting: '正在加载模型', failed: '模型未能启动', stopped: '模型已停止'};
 const PI_SETUP = 'https://github.com/okiexia-ui/agent-office/blob/main/docs/LOCAL-PI.md#启动';
 const isOnline = a => !a.managedDisabled && !!(a.lastSeen && Date.now() - a.lastSeen < 300000);
+// Project CLIs can be working without a chat connection or an MCP heartbeat.
+const isPresent = a => isOnline(a) || (!a.managedDisabled && codingEngine(activityFor(a)?.engine));
 function status(a) {
   if (a.managedDisabled) return '已停用';
+  const activity = activityFor(a);
+  if (codingEngine(activity?.engine))
+    return activity.waiting ? activity.detail : activity.engine === 'harness' ? '团队编程中' : 'Codex 编程中';
+  if (a.kind === 'coding') return '团队编程';
   if (a.profileOnly && a.local) return PI_STATES[a.local.state] || '尚未连接';
   if (a.profileOnly) return a.status === 'error' ? '需要配置' : '尚未连接';
-  const activity = activityFor(a);
   if (activity) return activity.waiting ? activity.detail : '工作中';
   return isOnline(a) ? statusLabels[a.status] : '等待连接';
 }
@@ -281,7 +306,7 @@ function frameVisibility() {
 }
 function sendOfficeLinks(force = false) {
   if (!frame.contentWindow) return;
-  const links = [...coordinatorLinks, ...handoffLinks]
+  const links = [...coding.links, ...coordinatorLinks, ...handoffLinks]
     .filter(l => l && typeof l === 'object')
     .map(({from, to, kind, label}) => ({from, to, kind, label}));
   const signature = JSON.stringify(links);
@@ -291,7 +316,7 @@ function sendOfficeLinks(force = false) {
 }
 // The embedded office has no connection of its own; it shows exactly what this page has.
 function sendOfficeState(forceLinks = false) {
-  const agents = state.agents.map(a => {
+  const agents = sceneRoster(state.agents, coding.roles).map(a => {
     const activity = activityFor(a);
     return {
       ...a,
@@ -380,7 +405,7 @@ function localMemberButtons() {
 }
 const MODEL_CHOICES = '本机 Pi，OpenAI、Kimi、DeepSeek、通义千问等模型服务，或本机的 Ollama、LM Studio';
 function onboarding() {
-  const waiting = people();
+  const waiting = chatMembers();
   if (studioMode())
     return `<div class="empty-chat onboarding"><span class="empty-symbol" aria-hidden="true">✳</span>${
       waiting.length
@@ -448,17 +473,21 @@ function directEmpty(a) {
 }
 function renderOfficeContext() {
   const members = people(),
-    online = members.filter(isOnline).length;
+    online = members.filter(isPresent).length;
   $('#office-presence').textContent = !hasConnected
     ? '正在同步'
     : members.length
       ? `${online} / ${members.length} 在线`
       : '还没有成员';
-  const active = state.agents.map(a => ({agent: a, task: activityFor(a)})).filter(r => r.task);
+  const active = members
+    .map(a => ({agent: a, task: activityFor(a)}))
+    .filter(r => r.task && !(r.agent.id === 'harness-codex' && coding.roles.has(r.agent.id)));
   $('#office-caption').textContent =
     current === 'group'
       ? '点办公室里的伙伴，直接开始私聊'
-      : `正在与 ${state.agents.find(a => a.id === current)?.name || '伙伴'} 对话 · 点「一起群聊」返回团队`;
+      : currentAgent()?.kind === 'coding'
+        ? 'Harness 团队编程 · 点「一起群聊」返回团队'
+        : `正在与 ${currentAgent()?.name || '伙伴'} 对话 · 点「一起群聊」返回团队`;
   setHTML(
     $('#work-strip'),
     active
@@ -485,7 +514,7 @@ function renderOfficeContext() {
 }
 function renderSidebar() {
   $('#agent-count').textContent = people().length;
-  $('#group-summary').textContent = `${people().length} 位伙伴`;
+  $('#group-summary').textContent = `${chatMembers().length} 位伙伴`;
   const query = $('#agent-search').value.trim().toLowerCase(),
     visible = people().filter(a => (a.name + ' ' + a.role + ' ' + a.id).toLowerCase().includes(query));
   setHTML(
@@ -493,7 +522,7 @@ function renderSidebar() {
     visible
       .map(
         a =>
-          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}"${current === a.id ? ' aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isOnline(a) ? '' : 'away'}"></i>${esc(status(a))}</small></span></button>`
+          `<button class="conversation-row ${current === a.id ? 'selected' : ''}" data-agent="${esc(a.id)}" title="${esc(a.role)}"${current === a.id ? ' aria-current="true"' : ''}>${avatar(a)}<span><strong>${esc(a.name)}</strong><small><i class="online-dot ${isPresent(a) ? '' : 'away'}"></i>${esc(status(a))}</small></span></button>`
       )
       .join('') ||
       `<p class="panel-caption">${query ? '没有匹配的伙伴' : studioMode() ? '还没有成员 · 点右上角「创建 Agent」' : '还没有伙伴连接'}</p>`
@@ -505,7 +534,11 @@ function renderHeader() {
   const a = currentAgent(),
     group = current === 'group';
   $('#conversation-title').textContent = group ? '办公室群聊' : a?.name || '伙伴对话';
-  $('#conversation-kind').textContent = group ? 'TEAM CONVERSATION' : 'DIRECT MESSAGE';
+  $('#conversation-kind').textContent = group
+    ? 'TEAM CONVERSATION'
+    : a?.kind === 'coding'
+      ? 'TEAM CODING'
+      : 'DIRECT MESSAGE';
   setHTML($('#room-symbol'), group ? '#' : avatar(a));
   setHTML(
     $('#room-avatars'),
@@ -515,10 +548,12 @@ function renderHeader() {
       : avatar(a)
   );
   $('#conversation-subtitle').textContent = group
-    ? `${people().length} 位 AI 伙伴 + 你 · 同一群聊，共享上下文`
-    : a
-      ? `${a.id === 'pi-local' ? a.role : a.model} · ${status(a)} · 独立私聊`
-      : '正在读取伙伴信息';
+    ? `${chatMembers().length} 位 AI 伙伴 + 你 · 同一群聊，共享上下文`
+    : a?.kind === 'coding'
+      ? 'Claude + Codex · ' + status(a)
+      : a
+        ? `${a.id === 'pi-local' ? a.role : a.model} · ${status(a)} · 独立私聊`
+        : '正在读取伙伴信息';
   $('#connection-note').textContent = !hasConnected
     ? '正在连接办公室，暂时保留当前记录。'
     : group
@@ -884,7 +919,13 @@ function render() {
   renderOfficeContext();
   renderSidebar();
   renderHeader();
-  panel.update(currentAgent(), people(), fileScope, visuals);
+  panel.update(
+    currentAgent(),
+    people(),
+    fileScope,
+    visuals,
+    profiles.some(p => p.kind === 'coding')
+  );
   renderMessages();
   renderComposer();
   renderSteps();
@@ -892,11 +933,12 @@ function render() {
   renderVisuals();
 }
 function renderTasks() {
-  const open = state.tasks.filter(t => !taskFinished(t)).length;
+  const board = withCodingTasks(state, codingTasks);
+  const open = board.tasks.filter(t => !taskFinished(t) && !(t.coding && t.status === 'paused')).length;
   $('#task-tab-count').textContent = open || '';
   $('#task-chip-count').textContent = open || '';
-  setHTML($('#task-filters'), taskFilters(state, taskFilter));
-  setHTML($('#task-list'), taskCards(state, {filter: taskFilter, avatar, esc}));
+  setHTML($('#task-filters'), taskFilters(board, taskFilter));
+  setHTML($('#task-list'), taskCards(board, {filter: taskFilter, avatar, esc}));
   $('#new-task').disabled = savingTasks;
   const member = state.agents.find(a => a.id === current);
   const hasWork = member && openTask(state, member.id);
@@ -1263,6 +1305,17 @@ const openMcpSettings = () =>
 $('#open-team-presets').hidden = !studioMode();
 $('#open-memory-drawer').hidden = !localConfig?.memory;
 $('#open-mcp-settings').hidden = !localConfig?.mcpClient;
+if (localConfig?.workbench) {
+  const coding = document.createElement('button');
+  coding.type = 'button';
+  coding.textContent = '编程';
+  coding.title = '新建项目任务';
+  coding.onclick = () => {
+    toggleVisual(false);
+    document.dispatchEvent(new CustomEvent('office-project-command', {detail: 'new', cancelable: true}));
+  };
+  $('.office-quick-nav').prepend(coding);
+}
 $('.office-quick-nav').onclick = e => {
   const b = e.target.closest('[data-quick-tab]');
   if (b) openOfficeTab(b.dataset.quickTab);
@@ -1538,7 +1591,15 @@ $('.workflow-subtabs').onkeydown = e => {
   void selectWorkflowView(workflowViews[next]);
   $('#subtab-' + workflowViews[next]).focus();
 };
-$('#panel-tasks').onclick = e => {
+$('#panel-tasks').onclick = async e => {
+  const taskId = e.target.closest('[data-coding-session]')?.dataset.codingSession;
+  if (taskId) {
+    if (!people().some(a => a.id === 'harness')) return toast('请重新连接 Harness 团队后查看编程会话。');
+    toggleVisual(false);
+    await selectConversation('harness');
+    if (current === 'harness') await panel.project({taskId});
+    return;
+  }
   const briefing = e.target.closest('[data-briefing-date]');
   if (briefing && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
     e.preventDefault();
@@ -1658,8 +1719,16 @@ $('#copy-mcp').onclick = () => copyText($('#mcp-address').value, '已复制 MCP 
 window.addEventListener('message', e => {
   if (e.origin !== location.origin || e.source !== frame.contentWindow) return;
   if (e.data?.type === 'office-ready') syncOfficeFrame();
-  if (e.data?.type === 'office-select-agent' && state.agents.some(a => a.id === e.data.agentId))
-    selectConversation(e.data.agentId);
+  if (e.data?.type === 'office-select-agent') {
+    const id = e.data.agentId;
+    if (state.agents.some(a => a.id === id)) void selectConversation(id);
+    else if (coding.roles.has(id)) {
+      const taskId = coding.roles.get(id).id;
+      void selectConversation('harness').then(() => {
+        if (current === 'harness') void panel.project({taskId});
+      });
+    }
+  }
   if (e.data?.type === 'office-space-action') handleSpaceAction(e.data);
 });
 function runDesktopCommand(cmd) {

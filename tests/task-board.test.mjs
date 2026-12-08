@@ -7,7 +7,8 @@ import {
   memberWork,
   openTask,
   taskCards,
-  taskFilters
+  taskFilters,
+  withCodingTasks
 } from '../public/task-board.js';
 
 const esc = value => String(value).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -158,4 +159,29 @@ test('cards are ordered by stage, filtered, escaped, and offer only the actions 
   assert.doesNotMatch(paused, /执行/);
   assert.match(taskCards(state, {filter: 'done', avatar, esc}), /这个阶段没有任务/);
   assert.match(taskFilters(state, 'active'), /data-task-filter="active" aria-pressed="true">执行中 <b>1<\/b>/);
+});
+
+test('coding turns are read-only board entries and never enter the office queue', () => {
+  const state = office();
+  const task = {
+    id: 'coding-a',
+    sessionId: 'a',
+    title: '<demo>',
+    owner: 'claude',
+    updatedAt: Date.now() / 1000,
+    status: 'active',
+    authWait: 'Claude',
+    steps: [{label: '审核'}]
+  };
+  const board = withCodingTasks(state, [
+    task,
+    {...task, id: 'coding-b', sessionId: 'b', authWait: null, status: 'done'}
+  ]);
+  assert.equal(state.tasks.length, 0);
+  assert.match(taskFilters(board, 'all'), /已阻塞 <b>1/);
+  const blocked = taskCards(board, {filter: 'blocked', avatar, esc});
+  assert.match(blocked, /等待 Claude 登录/);
+  assert.match(blocked, /data-coding-session="a"/);
+  assert.doesNotMatch(blocked, /<demo>|data-task-action|data-coding-session="b"/);
+  assert.match(taskCards(board, {filter: 'done', avatar, esc}), /data-coding-session="b"/);
 });

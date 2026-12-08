@@ -31,6 +31,37 @@ async function fixture(t, options = {}) {
   return {dir, studio};
 }
 
+test('Harness is a transient coding role only when both CLIs are available', async t => {
+  const {studio, dir} = await fixture(t, {localAvailable: () => false, harnessAvailable: true});
+  const catalog = await (await send(studio, 'GET')).json();
+  const team = studio.unmanagedProjectMember('harness', []);
+  assert.equal(team.kind, 'coding');
+  assert.equal(team.enabled, true);
+  assert.equal(team.available, false); // No default model or MCP runner.
+  assert.deepEqual(catalog.codingMembers, [team]);
+  assert.deepEqual(catalog.agents, []);
+  assert.deepEqual(studio.coordinatorProfiles(), []);
+  assert.equal(studio.unmanagedProjectMember('other', []), null);
+  await studio.close();
+  const reopened = await openAgentStudio({dir, localAvailable: () => false});
+  t.after(() => reopened.close());
+  assert.deepEqual((await (await send(reopened, 'GET')).json()).codingMembers, []);
+  assert.equal(reopened.unmanagedProjectMember('harness', []), null);
+});
+
+test('an existing Harness MCP member takes precedence even when disabled', async t => {
+  const {studio} = await fixture(t, {harnessAvailable: true});
+  const external = {id: 'harness', name: '团队负责人'};
+  for (const managedDisabled of [false, true]) {
+    assert.deepEqual(studio.unmanagedProjectMember('harness', [{...external, managedDisabled}]), {
+      ...external,
+      kind: 'external',
+      enabled: !managedDisabled,
+      available: !managedDisabled
+    });
+  }
+});
+
 test('connection credentials persist privately, are redacted, and need reentry when origin changes', async t => {
   let tested;
   const {studio, dir} = await fixture(t, {

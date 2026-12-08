@@ -21,6 +21,8 @@ import {runOfficePi} from './pi-office.mjs';
 import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
 import {setProtectedOfficePort} from './project-test-sandbox.mjs';
+import {findCodex, generateCodex} from './project-codex.mjs';
+import {createHarnessLead} from './project-harness.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
 import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
@@ -87,6 +89,8 @@ const env = {...process.env, OFFICE_PI_LOCAL: '1'};
 const workspaceRoot = env.OFFICE_WORKSPACE_ROOT ? await fs.realpath(env.OFFICE_WORKSPACE_ROOT) : null;
 if (workspaceRoot) env.OFFICE_WORKSPACE_ROOT = workspaceRoot;
 const shared = process.argv.includes('--shared');
+const codex = !shared && workspaceRoot ? await findCodex(env) : null;
+const harnessLead = codex ? await createHarnessLead(env) : null;
 const eventBus = shared ? null : createLocalEventBus();
 const handoff = shared
   ? null
@@ -596,6 +600,7 @@ try {
   if (!shared)
     studio = await openAgentStudio({
       dir: path.join(stateDir, 'studio'),
+      harnessAvailable: Boolean(harnessLead),
       startAgent,
       localRole: () => (model ? ('本机 Pi · ' + model.modelName).slice(0, 80) : '本机 Pi 助手'),
       stopProjects: id => projects?.stopAgent(id),
@@ -616,6 +621,9 @@ try {
     projects = await openProjectSessions({
       dir: path.join(stateDir, 'projects'),
       workspaceRoot,
+      codexAvailable: Boolean(codex),
+      harnessLead,
+      onCodingChange: () => eventBus?.publish('office.changed', {path: '/api/studio/projects', at: Date.now()}),
       localAvailable,
       localStatus,
       async resolveMember(id) {
@@ -630,16 +638,7 @@ try {
         }
         if (!call) return null;
         const {agents} = await call('office_get_state', {});
-        const member = agents.find(a => a.id === id);
-        return (
-          member && {
-            id,
-            name: member.name,
-            kind: 'external',
-            enabled: !member.managedDisabled,
-            available: !member.managedDisabled
-          }
-        );
+        return studio.unmanagedProjectMember(id, agents);
       },
       officeCall: (name, args) => call(name, args),
       generate: async (prompt, {signal: turnSignal, project, member}) => {
@@ -651,6 +650,12 @@ try {
           .filter(Boolean)
           .join('\n');
         try {
+          if (member.kind === 'codex')
+            return await generateCodex(codex, prompt, {
+              signal: AbortSignal.any([turnSignal, signal]),
+              project,
+              instructions
+            });
           if (member.kind === 'api')
             return await generateApiProject(member.connection, prompt, {
               signal: AbortSignal.any([turnSignal, signal]),
@@ -811,7 +816,10 @@ try {
     const reply = await rpc('tools/call', {name, arguments: args});
     return reply.structuredContent ?? JSON.parse(reply.content[0].text);
   };
-  if (studio && (piConfigured() || studio.hasBuiltinSettings())) {
+  if (
+    studio &&
+    (piConfigured() || studio.hasBuiltinSettings() || (codex && !(await call('office_get_state', {})).agents.length))
+  ) {
     // A configured but still loading (or offline) model has an editable seat.
     await studio.syncBuiltin({starting: true}).catch(error => console.error(error.message));
   }

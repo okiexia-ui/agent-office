@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {MODELS} from './data.js';
+import {codingEngine} from './coding-activity.js';
 import {DESKS, assignSeats, seatOf} from './layout.js';
 import {CAMERA_LIMITS, CAMERA_PRESETS, cameraFrame, boundedZoom, orbitPosition} from './camera.js';
 import {placeLabels} from './labels.js';
@@ -1523,7 +1524,9 @@ export class OfficeScene {
   }
   updateAgents(agents) {
     this.agents = assignSeats(agents);
-    const isOffline = a => a.managedDisabled || ('lastSeen' in a && (!a.lastSeen || Date.now() - a.lastSeen > 300000));
+    const isOffline = a =>
+      a.managedDisabled ||
+      (!codingEngine(a.officeActivity?.engine) && 'lastSeen' in a && (!a.lastSeen || Date.now() - a.lastSeen > 300000));
     const signature = JSON.stringify(
       this.agents.map(a => [
         a.id,
@@ -1533,6 +1536,7 @@ export class OfficeScene {
         a.seatId,
         lookKey(a),
         a.officeActivity,
+        a.projectOnly,
         a.completed || 0,
         isOffline(a),
         !a.lastSeen,
@@ -1642,11 +1646,13 @@ export class OfficeScene {
         ? '已停用'
         : offline
           ? '待连接'
-          : a.status === 'working'
-            ? '工作中'
-            : a.status === 'thinking'
-              ? '思考中'
-              : '待命';
+          : activity?.waiting && codingEngine(activity.engine)
+            ? '等待登录'
+            : a.status === 'working'
+              ? '工作中'
+              : a.status === 'thinking'
+                ? '思考中'
+                : '待命';
       const step = working
         ? [activity.title, activity.step > 0 ? '第 ' + activity.step + ' 步' : '', activity.detail]
             .filter(Boolean)
@@ -1670,7 +1676,10 @@ export class OfficeScene {
         obj.label.append(detail);
       }
       obj.label.labelWidth = 0;
-      obj.label.setAttribute('aria-label', '与 ' + a.name + ' 聊天，' + step);
+      obj.label.setAttribute(
+        'aria-label',
+        (a.projectOnly ? '查看 ' + a.name + ' 的项目，' : '与 ' + a.name + ' 聊天，') + step
+      );
       obj.label.title = a.name + ' · ' + step;
     });
     this.refreshLights();

@@ -107,6 +107,12 @@ test('Download size stays within budget', () => {
     [result.pages[page].script, ...result.pages[page].preloads].reduce((sum, file) => sum + byPath.get(file).gzip, 0);
   assert.ok(kb(initial('index.html')) < 30, `workspace scripts ${kb(initial('index.html')).toFixed(1)} KB gzip`);
   assert.ok(kb(initial('embed.html')) < 12, `embed scripts ${kb(initial('embed.html')).toFixed(1)} KB gzip`);
+  // The workspace loads after the small entry point, so guard its size separately.
+  const workspace = result.assets.find(asset => /^\/assets\/workspace-.*\.js$/.test(asset.path));
+  assert.ok(
+    workspace && kb(workspace.gzip) < 32,
+    `async workspace ${workspace && kb(workspace.gzip).toFixed(1)} KB gzip`
+  );
   const scene = result.assets.find(asset => /^\/assets\/scene-/.test(asset.path));
   assert.ok(scene, 'the 3D scene is its own lazily loaded chunk');
   assert.ok(kb(scene.gzip) < 200, `3D scene ${kb(scene.gzip).toFixed(1)} KB gzip`);
