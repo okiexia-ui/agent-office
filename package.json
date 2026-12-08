@@ -43,6 +43,7 @@
     "scripts/office-location.mjs",
     "scripts/workspace-*.mjs",
     "scripts/workspace-sandbox.sb",
+    "scripts/project-test-sandbox.sb",
     "scripts/pi-*.mjs",
     "scripts/pi-documents.py",
     "scripts/pi_paths.py",

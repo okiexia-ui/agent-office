@@ -6,6 +6,7 @@ import {createInterface} from 'node:readline/promises';
 import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
 import {selectWorkspace} from '../scripts/workspace-location.mjs';
+import {serveProjectTests} from '../scripts/project-test-sandbox.mjs';
 import {buildWorkspaceSandboxArgs} from '../scripts/workspace-sandbox.mjs';
 
 const usage = `Agent Office · 本地 3D 办公室
@@ -115,6 +116,10 @@ async function main() {
   const nodeArgs = [service, JSON.stringify(options)];
   const mac = process.platform === 'darwin';
   const env = {...process.env, OFFICE_WORKSPACE_ROOT: scope.workspace};
+  // macOS cannot sandbox a test again inside the sandboxed office, so this launcher runs the
+  // office's automatic project tests in their own, stricter sandbox.
+  if (mac) env.OFFICE_TEST_SANDBOX = 'launcher';
+  else delete env.OFFICE_TEST_SANDBOX;
   // Relative paths supplied by callers refer to the launch directory, even
   // though all project work starts inside the authorized workspace.
   for (const name of ['OFFICE_HOME', 'OFFICE_DATA_DIR', 'OFFICE_MODEL_FILE', 'OFFICE_PI_RUNTIME_DIR']) {
@@ -129,7 +134,15 @@ async function main() {
       stdio: ['inherit', 'inherit', 'inherit', 'ipc']
     }
   );
-  if (!options.noOpen && process.env.OFFICE_OPEN !== '0') child.once('message', openOffice);
+  if (mac) serveProjectTests(child, scope);
+  if (!options.noOpen && process.env.OFFICE_OPEN !== '0') {
+    const open = message => {
+      if (message?.type !== 'open-office') return;
+      child.off('message', open);
+      openOffice(message);
+    };
+    child.on('message', open);
+  }
   const interrupt = () => child.kill('SIGINT');
   const terminate = () => child.kill('SIGTERM');
   process.once('SIGINT', interrupt);
