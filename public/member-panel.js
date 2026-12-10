@@ -115,6 +115,7 @@ export function createMemberPanel({config, select, refresh, connect, prompt, ope
       mountedSettings = editor;
       await editor.mountMemberSettings(settings, {
         agent: creating ? null : member,
+        getMemberCount: () => roster.filter(a => !a.profileOnly).length,
         template,
         onChanged: refresh,
         onConnect: connect,

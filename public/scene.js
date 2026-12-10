@@ -1523,7 +1523,8 @@ export class OfficeScene {
     }
   }
   updateAgents(agents) {
-    this.agents = assignSeats(agents);
+    // Members without a workstation stay in the roster and task picker.
+    this.agents = assignSeats(agents).filter(a => a.seatId);
     const isOffline = a =>
       a.managedDisabled ||
       (!codingEngine(a.officeActivity?.engine) && 'lastSeen' in a && (!a.lastSeen || Date.now() - a.lastSeen > 300000));

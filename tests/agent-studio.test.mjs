@@ -182,12 +182,13 @@ test('validation rejects cross-origin writes, non-JSON and oversized bodies; pro
 test('office profile capacity is enforced across simultaneous creates while editing stays available', async t => {
   const {studio} = await fixture(t);
   const replies = await Promise.all(
-    Array.from({length: 17}, (_, i) => send(studio, 'POST', '/agents', {...agent, name: '编辑 ' + i}))
+    Array.from({length: 33}, (_, i) => send(studio, 'POST', '/agents', {...agent, name: '编辑 ' + i}))
   );
-  assert.equal(replies.filter(r => r.status === 201).length, 16);
+  assert.equal(replies.filter(r => r.status === 201).length, 32);
   assert.equal(replies.filter(r => r.status === 409).length, 1);
+  assert.match((await replies.find(r => r.status === 409).json()).error, /最多容纳 32 位成员/);
   const saved = await (await send(studio, 'GET')).json();
-  assert.equal(saved.agents.length, 16);
+  assert.equal(saved.agents.length, 32);
   assert.equal((await send(studio, 'PUT', '/agents/' + saved.agents[0].id, {...agent, name: '更新'})).status, 200);
 });
 
