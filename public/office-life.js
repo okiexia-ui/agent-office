@@ -1,5 +1,6 @@
 import {memberTaskSummary, memberWork, openTask} from './task-board.js';
 import {DESKS} from './layout.js';
+import {MAX_MEMBERS} from './limits.js';
 const $ = selector => document.querySelector(selector);
 const escape = value =>
   String(value ?? '').replace(
@@ -66,7 +67,7 @@ export class OfficeLife {
     if (!$('#desks-dialog').open) $('#desks-dialog').showModal();
   }
   refresh() {
-    const count = this.getState().agents.length;
+    const count = this.getState().agents.filter(a => a.seatId).length;
     $('#desk-count').textContent = `${count} / ${DESKS.length}`;
     $('#desk-summary').textContent = `${count} 个已分配 · ${DESKS.length - count} 个空位`;
     if ($('#desks-dialog').open) this.renderPicker(true);
@@ -95,9 +96,12 @@ export class OfficeLife {
     const previous = $('#desk-agent').value;
     $('#desk-agent').innerHTML =
       '<option value="">选择入座成员</option>' +
-      agents.map(a => `<option value="${escape(a.id)}">${escape(a.name)} · ${a.seatId.slice(-2)} 号</option>`).join('');
+      agents
+        .filter(a => a.seatId)
+        .map(a => `<option value="${escape(a.id)}">${escape(a.name)} · ${a.seatId.slice(-2)} 号</option>`)
+        .join('');
     $('#desk-agent').value = preserve && agents.some(a => a.id === previous) ? previous : owner?.id || '';
-    $('#desk-recruit').hidden = !!owner || agents.length >= DESKS.length;
+    $('#desk-recruit').hidden = !!owner || agents.length >= MAX_MEMBERS;
     this.updateMoveButton();
   }
   updateMoveButton() {

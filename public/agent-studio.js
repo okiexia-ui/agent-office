@@ -1,5 +1,6 @@
 // Each mount edits exactly one selected office member. The parent controls navigation.
 import {DESKS, assignSeats} from './layout.js';
+import {MAX_MEMBERS, MEMBER_LIMIT_MESSAGE} from './limits.js';
 import {MODELS} from './data.js';
 import {APPEARANCE_LABELS, APPEARANCE_OPTIONS, FACE_COLORS, appearanceOf, checkedAppearance} from './appearance.js';
 import {connectionForm, mountConnectionEditor} from './connection-editor.js';
@@ -127,7 +128,10 @@ export function unmountMemberSettings(root) {
   root.replaceChildren();
 }
 
-export async function mountMemberSettings(root, {agent = null, template, onAgent, onChanged, onConnect} = {}) {
+export async function mountMemberSettings(
+  root,
+  {agent = null, template, getMemberCount, onAgent, onChanged, onConnect} = {}
+) {
   const key = Symbol();
   mounts.set(root, key);
   const active = () => mounts.get(root) === key;
@@ -152,7 +156,7 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
       feedback('无法读取本机成员设置。', true);
       const retry = document.createElement('button');
       retry.textContent = '重新读取';
-      retry.onclick = () => mountMemberSettings(root, {agent, template, onAgent, onChanged, onConnect});
+      retry.onclick = () => mountMemberSettings(root, {agent, template, getMemberCount, onAgent, onChanged, onConnect});
       // This action remains usable even while the form is unavailable.
       controls.after(retry);
     }
@@ -309,7 +313,7 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
         });
     }
   }
-  // Every existing member has a desk in the scene; only free desks can be chosen.
+  // Members may keep their desk or choose an empty one.
   let savedSeat = '';
   let mcpToolsLoaded = false;
   if (!external && !builtin) {
@@ -377,18 +381,21 @@ export async function mountMemberSettings(root, {agent = null, template, onAgent
       option.disabled = !!occupant;
       return option;
     });
+    if (!seatId) options.unshift(new Option('未入座', ''));
     field('seat').replaceChildren(...options);
     if (seatId) field('seat').value = seatId;
     savedSeat = field('seat').value;
   }
   field('agent-form').onsubmit = e => {
     e.preventDefault();
+    if (!agent && (getMemberCount?.() >= MAX_MEMBERS || catalog.agents.length >= MAX_MEMBERS))
+      return feedback(MEMBER_LIMIT_MESSAGE, true);
     work(agent ? '正在保存设置…' : '正在创建成员…', async () => {
       const body = {name: field('agent-name').value.trim(), role: field('agent-role').value.trim()};
       if (external)
         Object.assign(body, {
           officeNotes: field('office-notes').value.trim(),
-          seatId: field('seat').value,
+          seatId: field('seat').value || null,
           color: customColor,
           enabled: field('enabled').checked
         });

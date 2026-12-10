@@ -163,7 +163,7 @@ test('History retention prunes complete pairs while preserving unanswered messag
   }
 });
 
-test('All sixteen Agents receive unique stable seats, and a seventeenth is rejected', async () => {
+test('The first sixteen members keep their seats when another member joins without a desk', async () => {
   const env = environment();
   for (let i = 1; i < 16; i++) await callTool('office_register_agent', {agent_id: 'member_' + i}, env);
   const before = await state(env);
@@ -173,10 +173,14 @@ test('All sixteen Agents receive unique stable seats, and a seventeenth is rejec
     (await state(env)).agents.map(a => a.seatId),
     before.agents.map(a => a.seatId)
   );
-  await assert.rejects(callTool('office_register_agent', {agent_id: 'full'}, env), /capacity/);
-  const duplicate = structuredClone(before);
+  const {agent} = await callTool('office_register_agent', {agent_id: 'unseated'}, env);
+  assert.equal(agent.seatId, null);
+  const duplicate = await state(env);
+  assert.deepEqual(
+    duplicate.agents.slice(0, 16).map(a => a.seatId),
+    before.agents.map(a => a.seatId)
+  );
   duplicate.agents[1].seatId = duplicate.agents[0].seatId;
-  duplicate.revision = (await state(env)).revision;
   assert.equal((await worker.fetch(request('/api/state', duplicate, 'PUT'), env)).status, 400);
   const swap = await state(env);
   [swap.agents[0].seatId, swap.agents[1].seatId] = [swap.agents[1].seatId, swap.agents[0].seatId];

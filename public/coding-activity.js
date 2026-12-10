@@ -1,3 +1,5 @@
+import {DESKS} from './layout.js';
+
 // Claude and Codex are roles in a project turn. The local MCP bridge uses these
 // seats when present. Otherwise the scene can show them without registering agents.
 const seats = new Map([
@@ -43,7 +45,7 @@ export function sceneRoster(agents, roles) {
   const roster = [...agents];
   for (const seat of seats.values()) {
     const activity = roles.get(seat.id);
-    if (!activity || roster.length >= 16 || roster.some(a => a.id === seat.id)) continue;
+    if (!activity || roster.length >= DESKS.length || roster.some(a => a.id === seat.id)) continue;
     const model = activity.engine === 'codex' ? 'Codex' : seat.model;
     roster.push({...seat, name: model, model, status: 'resting', projectOnly: true});
   }

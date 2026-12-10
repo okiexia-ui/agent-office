@@ -455,10 +455,17 @@ async function savePiSetup(request) {
   return Response.json({status: piConfigured() ? {state: 'starting'} : {state: 'off'}}, {status: 202});
 }
 
+function syncStudioMember(id, profile) {
+  return office.setAgentEnabled(id, profile.enabled, {
+    name: profile.name,
+    role: profile.role,
+    model: profile.connectionId === 'local' ? 'Pi' : 'API'
+  });
+}
+
 async function startAgent(profile, connection, onStopped = () => {}) {
   signal.throwIfAborted();
   if (!connection && !localAvailable()) throw new Error('本机模型暂不可用。');
-  if (studio && profile.id !== 'pi-local') await office.setAgentEnabled(profile.id, true);
   const lifetime = new AbortController();
   const signals = [signal, lifetime.signal];
   if (!connection && model.stopped) signals.push(model.stopped);
@@ -602,17 +609,13 @@ try {
       dir: path.join(stateDir, 'studio'),
       harnessAvailable: Boolean(harnessLead),
       startAgent,
+      registerMember: syncStudioMember,
       localRole: () => (model ? ('本机 Pi · ' + model.modelName).slice(0, 80) : '本机 Pi 助手'),
       stopProjects: id => projects?.stopAgent(id),
       updateMember: (id, fields) => office.setMemberProfile(id, fields),
       moveMember: (id, seatId) => office.setMemberSeat(id, seatId),
       styleMember: (id, appearance) => office.setMemberAppearance(id, appearance),
-      markOffline: (id, profile) =>
-        office.setAgentEnabled(id, false, {
-          name: profile.name,
-          role: profile.role,
-          model: profile.connectionId === 'local' ? 'Pi' : 'API'
-        }),
+      markOffline: syncStudioMember,
       localAvailable,
       localStatus
     });
