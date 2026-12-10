@@ -53,6 +53,7 @@
     "scripts/studio-provider.mjs",
     "scripts/textedit.jxa",
     "scripts/visual-delivery.mjs",
+    "scripts/reconcile-office-data.mjs",
     "worker/*.js"
   ],
   "scripts": {
