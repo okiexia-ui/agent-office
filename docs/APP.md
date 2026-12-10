@@ -31,6 +31,44 @@ Mac App 和 CLI 共用工作区选择与办公室数据目录。办公室全新�
 
 5. 打开新版 App，在相同工作区内核对成员、任务和模型设置。旧项目文件仍在原位置，需要继续处理的项目可复制到授权工作区，再从成员对话选择新路径。保留原办公室副本，直至核对完毕。
 
+### 升级与回滚数据对账（在副本上运行）
+
+从 2.16 升级到 3.0，或在升级后执行回滚时，可以用仓库内置的 `scripts/reconcile-office-data.mjs` 核对两份办公室数据是否存在成员、任务、会话或成果丢失。**请始终先停止服务并复制两份数据目录，只在副本上运行对账，不要直接指向正在运行的原始数据目录。**
+
+```sh
+# 1. 停止办公室服务后，分别复制升级前与升级/回滚后的目录到临时位置
+mkdir -p /tmp/office-reconcile
+cp -R "$HOME/Library/Application Support/Agent Office/Office-backup-before" /tmp/office-reconcile/before
+cp -R "$HOME/.agent-office/pi/office" /tmp/office-reconcile/after
+
+# 2. 在副本上运行对账（只读，不修改两个目录；敏感 API Key 与 MCP 凭据仅输出摘要指纹）
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after
+
+# 需要机器可读结果或严格模式（任何新增与字段变更也返回非零退出码）：
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after --json
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after --strict
+
+# 若 2.16 环境单独保存了 Harness 目录（含 outputs/ 与 log.jsonl），一并在副本上传入：
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after \
+  --before-harness /tmp/office-reconcile/harness-before \
+  --after-harness /tmp/office-reconcile/harness-after
+```
+
+脚本按四类实体汇总数量、双侧缺失 ID 与字段变更，并在检测到任意丢失（变更后缺少原有 ID、成果正文文件缺失、项目会话轮次减少、凭据清空或存储文件损坏）时返回退出码 `1`（无丢失返回 `0`，参数或目录错误返回 `2`）。默认忽略成员心跳时间 `lastSeen` 与瞬时状态 `status`，传入 `--include-volatile` 可一并比对。
+
+#### 2.16（含 Harness）与 3.0 数据目录映射
+
+脚本会自动识别目录本身或常见上层目录（如 `Office/`、`office/`、`pi/office/`），并将 2.16 与 3.0 的存储结构统一映射到四类对账对象：
+
+| 对账类别 | 2.16（含可选 Harness）存储来源 | 3.0 新增或兼容存储来源 |
+| --- | --- | --- |
+| `members`（成员与配置） | `state.json#agents`（含 Harness `harness`/`harness-*` 工位）、`studio/profiles.json`（兼容旧版省略 `enabled` 默认为 `true`）、`studio/usage.json`、`studio/pi-model.json` | 兼容上述全部路径，并纳入 `studio/mcp-servers.json`（外部 MCP 服务）与成员 `mcpTools` 授权 |
+| `tasks`（任务与卡片） | `state.json#tasks`、`state.json#briefings`（含 `attempts[].archivedTask`）、`coordinator/coordinator.json`；Harness 侧 `log.jsonl` 任务运行记录 | 兼容上述全部路径，按 `task:`、`briefing:`、`goal:`、`goal-task:`、`harness-run:` 统一编号 |
+| `sessions`（会话与记忆） | `state.json#messages`（私聊）、`state.json#channelMessages`（群聊）、`projects/<uuid>.json`（兼容旧版省略 `agentId`/`engine`/`autoTest` 的默认值） | 兼容上述全部路径，并读取 `office.sqlite`（复制至临时目录只读打开，不写 `-wal`/`-shm`）中的 `memories` 团队记忆与 `archive` 历史归档；从 `state.json` 滚动裁剪但保留在 SQLite `archive` 中的消息不误报丢失 |
+| `artifacts`（成果与输出） | `state.json#visuals`（同时兼容旧版内联 `content` 与 `objects/office%2Fvisuals%2F<id>.json` 正文）、`state.json#steps`、`files/<成员 ID>/`、`projects/test-evidence/`、`coordinator/coordinator.json` 任务 `artifact`；Harness 侧 `outputs/<run_id>/` | 兼容上述全部路径，并纳入 `office.sqlite` 中已归档的 `visual` / `step`；内联成果迁移到 `objects/` 后按正文 SHA-256 校验，不产生误报 |
+
+核对完成并确认不再需要后，请清理 `/tmp/office-reconcile` 下的临时副本。
+
 ### 从源码打包
 
 在装有 Xcode 命令行工具、Python 3 和 Node.js 22.19 或更新版本的 Mac 上，从项目根目录运行以下命令。
