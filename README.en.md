@@ -15,11 +15,10 @@ All office data stays on your machine, backed by zero-dependency `node:sqlite` t
 Install [Node.js](https://nodejs.org) 22.19 or newer, then download the Mac App or CLI package from [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest).
 
 - **Apple Silicon Mac App**: Open the `.dmg`, drag `Agent Office.app` into Applications, and launch it. On first launch, pick or create a dedicated folder inside `Documents` and confirm it as your workspace.
-- **CLI**: Download `okiexia-ui-agent-office-3.0.0.tgz` and run the commands below. The chosen workspace is remembered after the first run, so subsequent launches only need `agent-office`.
+- **CLI**. On the [latest release page](https://github.com/okiexia-ui/agent-office/releases/latest), download the `.tgz` asset. In the download directory, run the `npm install --global` command printed in that release’s notes. It uses the exact filename attached to that release. Then launch the app:
 
 ```sh
-npm install --global ./okiexia-ui-agent-office-3.0.0.tgz
-agent-office --workspace "$HOME/Documents/Agent Office"
+agent-office
 ```
 
 The CLI opens your browser at <http://127.0.0.1:3080/> (or the port printed in your terminal). Press `Ctrl+C` to stop the server. On first visit, use **One-Click Team Presets** from the welcome prompt or `•••` menu to spin up a 2–3 agent team immediately, or open the **30s Case Replay** to step through a complete read-only delivery flow without modifying local data.
@@ -70,6 +69,10 @@ Clone the repository and run `npm ci && npm start` (on macOS, keep the checkout 
 - **macOS Seatbelt workspace sandbox**: On macOS, the local office process and its child processes are confined to the chosen subfolder inside `Documents`, while Apple Events and Launch Services cross-app delegation are blocked.
 - **Secret isolation**: Model API keys and external MCP server definitions (`mcp-servers.json`) are written atomically with `0600` permissions. HTTP responses never expose raw API keys, auth headers, or environment secrets. External MCP tools are denied unless explicitly authorized on the calling agent.
 - **Explicit data flow**: API-backed agents send conversation messages, matched team memories, and project/external tool outputs only to the provider you configure for that agent. Local Pi runs inference on-device.
+
+## How I built this
+
+I had the idea for a workspace where I could see the agents working on a task. I used AI coding tools to implement it and tried the resulting app myself before sharing it.
 
 ## Development
 
