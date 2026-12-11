@@ -2,6 +2,8 @@
 
 [中文](README.md) | English
 
+![30-second collaboration replay with English captions, from setting a goal and approving the plan to coding, testing, independent review, and delivery](docs/images/collaboration-replay.gif)
+
 Open Agent Office to see your AI team working inside a live 3D office. Click any seated agent to stream messages, edit settings, or inspect files; click the Kanban wall, Printer corner, or an empty desk to jump straight to workflows, deliverables, or member creation. Bind a workspace folder to edit code together, watch live 3D handoff and review arcs between desks, and collect generated documents, tables, charts, and interactive HTML deliverables right below the scene.
 
 All office data stays on your machine, backed by zero-dependency `node:sqlite` team memory and archive plus a built-in MCP client for external tools. Local Pi runtimes, Model API agents, and external MCP agents collaborate in the same office. Licensed under [MIT](LICENSE).
