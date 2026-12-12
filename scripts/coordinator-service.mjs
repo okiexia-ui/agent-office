@@ -24,7 +24,14 @@ function delivery(goal) {
   });
 }
 
-export function coordinatorService({engine, members, workspaceRoot = null, onChange = null, onError = console.error}) {
+export function coordinatorService({
+  engine,
+  members,
+  cliProviders,
+  workspaceRoot = null,
+  onChange = null,
+  onError = console.error
+}) {
   let timer,
     current,
     again = false,
@@ -168,7 +175,14 @@ export function coordinatorService({engine, members, workspaceRoot = null, onCha
                     : ['text'],
                 reviewable: m.reviewable !== false
               })),
-              readiness: coordinatorReadiness(roster),
+              readiness: {
+                ...coordinatorReadiness(roster),
+                ...(cliProviders && {
+                  missingClis: cliProviders
+                    .filter(p => !roster.some(m => m.id === p.id && m.kind === 'cli'))
+                    .map(p => p.name)
+                })
+              },
               workspaceRoot: root || null
             });
           }

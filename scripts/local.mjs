@@ -22,10 +22,11 @@ import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
 import {setProtectedOfficePort} from './project-test-sandbox.mjs';
 import {findCodex, generateCodex} from './project-codex.mjs';
+import {createAgyReviewer} from './project-agy.mjs';
 import {createHarnessLead} from './project-harness.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
-import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
+import {createCliTaskExecutor, createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
 import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
 import {createPiFiles} from './pi-files.mjs';
@@ -626,6 +627,7 @@ try {
       workspaceRoot,
       codexAvailable: Boolean(codex),
       harnessLead,
+      agyReviewer: harnessLead && (await createAgyReviewer(env)),
       onCodingChange: () => eventBus?.publish('office.changed', {path: '/api/studio/projects', at: Date.now()}),
       localAvailable,
       localStatus,
@@ -731,6 +733,7 @@ try {
         })
         .map(a => ({id: a.id, name: a.name, role: a.role || ''}));
     };
+    const cliExecutor = createCliTaskExecutor({env});
     const callbacks = createCoordinatorRuntime({
       profiles: () => studio.coordinatorProfiles(),
       localModel: () => (localAvailable() ? model : null),
@@ -741,6 +744,7 @@ try {
       projectTest: (sessionId, runId) => projects.testEvidence(sessionId, runId),
       runProjectTest: (projectPath, testSignal) => projects.runProjectTest(projectPath, testSignal),
       externalMembers,
+      cliExecutor,
       executeProject: projectExecutor.execute,
       executeMcp: mcpExecutor.execute,
       signal
@@ -767,6 +771,7 @@ try {
     coordinator = coordinatorService({
       engine,
       members: callbacks.members,
+      cliProviders: cliExecutor.providers,
       workspaceRoot,
       onChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/goals', at: Date.now()})
     });
