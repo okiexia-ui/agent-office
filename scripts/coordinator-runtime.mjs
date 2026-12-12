@@ -70,7 +70,7 @@ function info(entry) {
     modelKey: entry.key,
     local: entry.local,
     kind: entry.kind,
-    capabilities: ['text', 'project'],
+    capabilities: entry.capabilities || ['text', 'project'],
     reviewable: true
   };
 }
@@ -88,6 +88,7 @@ export function createCoordinatorRuntime({
   recordUsage,
   projectTest,
   externalMembers,
+  cliExecutor,
   executeProject,
   executeMcp,
   runProjectTest,
@@ -119,6 +120,16 @@ export function createCoordinatorRuntime({
         loopback,
         localSource
       });
+    }
+    for (const member of (await cliExecutor?.members()) || []) {
+      if (!result.some(e => e.profile.id === member.id))
+        result.push({
+          profile: member,
+          key: member.modelKey,
+          kind: 'cli',
+          local: true,
+          capabilities: member.capabilities
+        });
     }
     return result;
   }
@@ -162,6 +173,8 @@ export function createCoordinatorRuntime({
     } else {
       person = roster.find(e => e.profile.id === args.member.id && e.key === args.member.modelKey);
     }
+    if (!person && args.member?.kind === 'cli')
+      throw errorWithUsage(new Error('未检测到 ' + args.member.name + ' CLI，请安装并登录后重试。'));
     if (!person) throw errorWithUsage(new Error('计划所用的成员或模型已变更或不可用。'));
     if (kind === 'review' && person.key === args.task.execution_model)
       throw errorWithUsage(new Error('执行和验收需要不同模型。'));
@@ -209,6 +222,27 @@ export function createCoordinatorRuntime({
       {role: 'system', content: system},
       {role: 'user', content: JSON.stringify(payload)}
     ];
+    if (person.kind === 'cli') {
+      const signals = [lifetime, args.signal].filter(Boolean);
+      const result = await cliExecutor.execute({
+        member: person.profile,
+        messages,
+        limit: args.limit,
+        signal: AbortSignal.any(signals),
+        recordUsage
+      });
+      try {
+        if (kind === 'review' && modelKey(result.modelKey) === modelKey(args.task.execution_model))
+          throw Error('验收与执行使用了同一模型。');
+        if (kind !== 'execute') result.value = parsedJSON(result.value);
+        return result;
+      } catch (error) {
+        throw errorWithUsage(
+          Error(error instanceof SyntaxError ? '本机 CLI 未返回有效 JSON。' : error.message),
+          result.usage
+        );
+      }
+    }
     // Byte-fallback tokenizers produce at most one ordinary token per UTF-8 byte.
     // Include a conservative allowance for two role wrappers and the chat template.
     const inputReserve = Buffer.byteLength(JSON.stringify(messages)) + 128;

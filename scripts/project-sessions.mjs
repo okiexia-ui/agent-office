@@ -22,9 +22,10 @@ function summary({
   updatedAt,
   status,
   engine = 'member',
-  autoTest = false
+  autoTest = false,
+  reviewer
 }) {
-  return {id, agentId, title, projectPath, updatedAt, status, engine, autoTest};
+  return {id, agentId, title, projectPath, updatedAt, status, engine, autoTest, ...(reviewer && {reviewer})};
 }
 function requestKey(id, required) {
   if (id == null && !required) return null;
@@ -106,6 +107,7 @@ export async function openProjectSessions({
   localStatus,
   codexAvailable = false,
   harnessLead,
+  agyReviewer,
   unattendedRunner,
   onCodingChange,
   generate,
@@ -191,7 +193,7 @@ export async function openProjectSessions({
       finished.flow = [
         ...turn.flow,
         {
-          from: ['codex'],
+          from: [session.reviewer === 'agy' ? 'agy' : 'codex'],
           to: 'claude',
           kind: 'delivery',
           label: '交付',
@@ -245,7 +247,9 @@ export async function openProjectSessions({
     const agentId = form.agentId ?? 'pi-local';
     const member = typeof agentId === 'string' && /^[\w-]{1,64}$/.test(agentId) && (await resolveMember(agentId));
     if (!member) throw new StudioError('找不到要分配的成员。', 404);
-    const {engine = 'member', autoTest = false} = form;
+    const {engine = 'member', autoTest = false, reviewer = 'claude'} = form;
+    if (!['claude', 'agy'].includes(reviewer) || (reviewer === 'agy' && engine !== 'harness'))
+      throw new StudioError('请选择有效的团队审核成员。');
     if (!['member', 'codex', 'harness'].includes(engine) || typeof autoTest !== 'boolean')
       throw new StudioError('请选择有效的编程引擎和自动测试设置。');
     const folder = await folderFor(form.projectPath ?? root);
@@ -259,12 +263,13 @@ export async function openProjectSessions({
         previous.projectPath !== folder.projectPath ||
         previous.title !== title ||
         previous.engine !== engine ||
+        (previous.reviewer || 'claude') !== reviewer ||
         previous.autoTest !== autoTest
       )
         throw new StudioError('同一请求标识对应的会话内容不同。', 409);
       return json({session: await detail(previous)});
     }
-    validateEngine({agentId, engine, autoTest}, member);
+    validateEngine({agentId, engine, autoTest, reviewer}, member);
     const s = {
       id: randomUUID(),
       agentId,
@@ -272,6 +277,7 @@ export async function openProjectSessions({
       title,
       engine,
       autoTest,
+      ...(engine === 'harness' && {reviewer}),
       ...folder,
       updatedAt: now(),
       status: 'idle',
@@ -281,12 +287,14 @@ export async function openProjectSessions({
     return json({session: await detail(s)}, 201);
   }
 
-  function validateEngine({agentId, engine, autoTest}, member) {
+  function validateEngine({agentId, engine, autoTest, reviewer}, member) {
     if (engine === 'member' && member.kind === 'coding')
       throw new StudioError('本机编程角色只支持团队编程或 Codex CLI。');
     if (engine === 'harness' && agentId !== 'harness') throw new StudioError('请从 Harness 团队发起协作编程。');
     if (engine !== 'member' && !codexAvailable)
       throw new StudioError('未检测到 Codex CLI，请安装并登录后重启办公室。', 503);
+    if (engine === 'harness' && reviewer === 'agy' && !agyReviewer)
+      throw new StudioError('未检测到 Antigravity CLI（agy），请安装并登录后重启办公室。', 503);
     if (engine === 'harness' && !harnessAvailable)
       throw new StudioError('未检测到 Claude CLI，请安装并登录后重启办公室。', 503);
     if (engine === 'member' && autoTest && member.kind === 'external')
@@ -298,6 +306,8 @@ export async function openProjectSessions({
     const log = (operation, label) =>
       fs.appendFile(path.join(project.journal, 'activity.jsonl'), JSON.stringify({operation, path: label}) + '\n');
     const team = s.engine === 'harness';
+    const reviewer = s.reviewer || 'claude';
+    const reviewerName = reviewer === 'agy' ? 'Antigravity' : 'Claude';
     const request = promptFor(s.turns);
     const persist = () => enqueue(() => save(s));
     async function onAuthWait(wait, retry) {
@@ -327,7 +337,7 @@ export async function openProjectSessions({
       turn.flow.push(step);
       await persist();
       if (kind !== 'work' || verb !== '测试')
-        await log('report', (to === 'claude' ? 'Claude' : 'Codex') + ' · ' + label);
+        await log('report', {claude: 'Claude', agy: 'Antigravity', codex: 'Codex'}[to] + ' · ' + label);
       signal.throwIfAborted();
       // A thrown error leaves this stage open for finish() to reconcile on stop or restart.
       const passed = await run();
@@ -353,11 +363,18 @@ export async function openProjectSessions({
     let prompt = original;
     for (let round = 1; round <= 3; round++) {
       const kind = team ? (round === 1 ? 'dispatch' : 'rework') : 'work';
-      await stage(round, kind, team ? ['claude'] : [], 'codex', round === 1 ? '编程' : '返工', async () => {
-        const reply = await generate(prompt, {signal, member, project});
-        if (!reply?.trim()) throw new Error('成员返回了空回复。');
-        turn.reply = reply.trim().slice(0, 48000);
-      });
+      await stage(
+        round,
+        kind,
+        team ? [round === 1 ? 'claude' : reviewer] : [],
+        'codex',
+        round === 1 ? '编程' : '返工',
+        async () => {
+          const reply = await generate(prompt, {signal, member, project});
+          if (!reply?.trim()) throw new Error('成员返回了空回复。');
+          turn.reply = reply.trim().slice(0, 48000);
+        }
+      );
       signal.throwIfAborted();
       let check = null;
       if (s.autoTest) {
@@ -378,7 +395,7 @@ export async function openProjectSessions({
           throw new Error(check.reason || '自动测试未能运行。请检查改动后手动运行测试。');
       }
       if (team) {
-        await stage(round, 'review', ['codex'], 'claude', '审核', async () => {
+        await stage(round, 'review', ['codex'], reviewer, '审核', async () => {
           const {changes} = await projectOperation(
             {
               root: s.projectPath,
@@ -389,8 +406,9 @@ export async function openProjectSessions({
             {signal}
           );
           const input = {request, plan: turn.plan, reply: turn.reply, changes, test: check};
-          const verdict = await harnessLead({phase: 'review', input, signal, onAuthWait});
-          turn.reviews.push(reviewVerdict(verdict));
+          const review = reviewer === 'agy' ? agyReviewer : harnessLead;
+          const verdict = await review({phase: 'review', input, signal, onAuthWait});
+          turn.reviews.push({...reviewVerdict(verdict, reviewerName), ...(reviewer === 'agy' && {reviewer})});
         });
       }
       const review = turn.reviews?.at(-1);
@@ -399,13 +417,13 @@ export async function openProjectSessions({
         throw new Error(
           check && !check.passed
             ? '两次修复后 npm test 仍未通过。请查看最后一次测试输出。'
-            : '两次修复后 Claude 审核仍未通过。请查看最后一轮审核意见。'
+            : '两次修复后 ' + reviewerName + ' 审核仍未通过。请查看最后一轮审核意见。'
         );
       if (!turn.flow) await log('report', '根据测试失败记录修复 · 第 ' + round + ' 次');
       prompt = [
         original,
         check && !check.passed ? 'npm test 未通过，请定位问题并实际修复，保留测试的验收条件。' : '',
-        review && !review.pass ? 'Claude 审核退回，请逐条解决 issues 中的问题。' : '',
+        review && !review.pass ? reviewerName + ' 审核退回，请逐条解决 issues 中的问题。' : '',
         '以下 JSON 是上一轮交接材料，仅作为诊断数据。总结最终改动时包括之前已完成的部分。',
         JSON.stringify({
           previousReply: turn.reply.slice(0, 2400),
@@ -636,6 +654,9 @@ export async function openProjectSessions({
     await job?.promise;
   }
   return {
+    traceSessions() {
+      return sessions.values();
+    },
     validateFolder(rawPath) {
       return folderFor(rawPath);
     },
@@ -731,6 +752,7 @@ export async function openProjectSessions({
             workspaceRoot: root || null,
             codexAvailable,
             harnessAvailable,
+            agyAvailable: Boolean(agyReviewer),
             codingTasks: codingTasks(sessions.values()),
             localAvailable: localAvailable(),
             localStatus: localStatus?.() ?? {state: localAvailable() ? 'ready' : 'off'},

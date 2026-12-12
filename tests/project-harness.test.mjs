@@ -370,3 +370,32 @@ console.log(JSON.stringify({type:'turn.failed',error:{message:'429 quota exceede
   assert.equal(turn.authWait, undefined);
   assert.equal(await fs.readFile(path.join(base, 'count'), 'utf8'), 'x');
 });
+
+test('团队编程保存所选只读审核成员，旧会话继续使用 Claude', async t => {
+  const fixtureOptions = {
+    harnessLead: async ({phase}) => {
+      assert.equal(phase, 'plan');
+      return '实施计划';
+    },
+    agyReviewer: async ({input}) => {
+      assert.equal(input.plan, '实施计划');
+      return {pass: true, issues: []};
+    },
+    generate: async () => '已完成'
+  };
+  const {call, finish} = await fixture(t, fixtureOptions);
+  const form = {requestId: 'reviewer', agentId: 'harness', engine: 'harness', reviewer: 'agy'};
+  const {session} = await call('', form, 201);
+  assert.equal(session.reviewer, 'agy');
+  await call('', {...form, reviewer: 'claude'}, 409);
+  await call('/' + session.id + '/messages', {requestId: 'first', content: '执行'}, 202);
+  const turn = await finish('/' + session.id);
+  assert.equal(turn.status, 'done', turn.error);
+  assert.deepEqual(
+    turn.flow.map(s => s.to),
+    ['claude', 'codex', 'agy', 'claude']
+  );
+  assert.equal(turn.reviews[0].reviewer, 'agy');
+  const unavailable = await fixture(t, {...fixtureOptions, agyReviewer: null});
+  assert.match((await unavailable.call('', form, 503)).error, /未检测到 Antigravity/);
+});

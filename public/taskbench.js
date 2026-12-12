@@ -46,7 +46,7 @@ async function api(suffix = '', body) {
   return response.json();
 }
 const waitingStatuses = {blocked: '已阻塞', reviewing: '待验收'};
-const loginCommands = {Claude: 'claude auth login', Codex: 'codex login'};
+const loginCommands = {Claude: 'claude auth login', Codex: 'codex login', Antigravity: 'agy login'};
 function waitingForLogin(turn) {
   const account = turn?.authWait?.provider;
   return turn?.status === 'running' && Object.hasOwn(loginCommands, account) ? account : '';
@@ -158,7 +158,7 @@ function teamProgress(turn) {
   const last = flow.at(-1);
   if (!last && !turn.plan && !turn.reviews?.length) return '';
   const steps = flow.map(step => {
-    const person = step.to === 'codex' ? 'Codex' : 'Claude';
+    const person = {codex: 'Codex', agy: 'Antigravity', claude: 'Claude'}[step.to] || '成员';
     const status =
       step.status === 'started' && waitingForLogin(turn) ? '等待登录' : phaseLabels[step.status] || step.status;
     return `<li><span>${esc(step.label)} · ${person}</span><small>${esc(status)}</small></li>`;
@@ -166,7 +166,7 @@ function teamProgress(turn) {
   const reviews = (turn.reviews || []).map((review, i) => {
     const state = review.pass ? 'passed' : 'failed';
     const issues = review.issues.map(issue => '<li>' + esc(issue) + '</li>').join('');
-    return `<div class="tb-verdict" data-state="${state}"><b>Claude 第 ${i + 1} 次审核 · ${review.pass ? '通过' : '需返工'}</b>${issues ? '<ul>' + issues + '</ul>' : ''}</div>`;
+    return `<div class="tb-verdict" data-state="${state}"><b>${review.reviewer === 'agy' ? 'Antigravity' : 'Claude'} 第 ${i + 1} 次审核 · ${review.pass ? '通过' : '需返工'}</b>${issues ? '<ul>' + issues + '</ul>' : ''}</div>`;
   });
   return `<section class="tb-team">
     <details class="tb-flow"><summary>${turn.status === 'running' && last ? esc(last.label) : '团队流程 · ' + steps.length + ' 步'}</summary>
@@ -269,6 +269,7 @@ export function mountMemberProjects(mount) {
       <label>编程引擎<select id="tb-engine" aria-describedby="tb-notice">
         <option value="harness" hidden>团队编程</option><option value="member">成员默认</option><option value="codex">Codex CLI</option>
       </select></label>
+      <label id="tb-reviewer-field" hidden>审核成员<select id="tb-reviewer"><option value="claude">Claude</option><option value="agy">Antigravity</option></select></label>
       <label><input type="checkbox" id="tb-auto-test" aria-describedby="tb-auto-test-note">自动测试和修复</label>
     </div>
     <p id="tb-notice" class="tb-notice"></p>
@@ -292,6 +293,7 @@ export function mountMemberProjects(mount) {
   mountProjectChecks(byId('checks'));
   const prompt = byId('prompt'),
     engine = byId('engine'),
+    reviewer = byId('reviewer'),
     autoTest = byId('auto-test'),
     dialog = byId('path-dialog');
   let agent = null,
@@ -334,12 +336,22 @@ export function mountMemberProjects(mount) {
   }
   function engineAvailable() {
     if (!capability || capability.enabled === false) return false;
-    if (engine.value === 'harness') return memberKey() === 'harness' && capability.harnessAvailable === true;
+    if (engine.value === 'harness')
+      return (
+        memberKey() === 'harness' &&
+        capability.harnessAvailable === true &&
+        (reviewer.value !== 'agy' || capability.agyAvailable)
+      );
     return engine.value === 'codex' ? capability.codexAvailable === true : capability.available === true;
   }
   function engineInfo(kind, available) {
     if (!capability) return ['正在连接…', ''];
     if (capability.enabled === false) return ['成员已停用', ''];
+    if (kind === 'harness' && reviewer.value === 'agy') {
+      if (!capability.agyAvailable) return ['未检测到 Antigravity CLI', '请在本机安装 agy 并登录，重启办公室后再试。'];
+      if (available)
+        return ['Claude + Codex + Antigravity', 'Claude 规划，Codex 编程，Antigravity 只读审核交接的差异与测试记录。'];
+    }
     if (kind === 'harness')
       return available
         ? [
@@ -375,15 +387,18 @@ export function mountMemberProjects(mount) {
       login.hidden = !account;
       prompt.hidden = !!account;
       login.querySelector('strong').textContent = account ? '等待 ' + account + ' 登录' : '';
-      login.querySelector('span').textContent = requiresReceipt
-        ? '双击「检查和恢复登录.command」选择 ' + account + '，或在终端运行'
-        : '请在终端运行';
+      login.querySelector('span').textContent =
+        requiresReceipt && account !== 'Antigravity'
+          ? '双击「检查和恢复登录.command」选择 ' + account + '，或在终端运行'
+          : '请在终端运行';
       login.querySelector('code').textContent = loginCommands[account] || '';
     }
     const kind = engine.value === 'member' ? capability?.kind : engine.value;
     engine.querySelector('[value="member"]').hidden = capability?.kind === 'coding';
     const available = engineAvailable();
     engine.disabled = !!activeId || busy || !capability;
+    byId('reviewer-field').hidden = kind !== 'harness';
+    reviewer.disabled = engine.disabled;
     autoTest.disabled = engine.disabled || kind === 'external';
     if (!activeId && kind === 'external') autoTest.checked = false;
     byId('auto-test-note').hidden = !autoTest.checked;
@@ -450,6 +465,7 @@ export function mountMemberProjects(mount) {
     const current = next.turns.at(-1);
     let didChange = false;
     session = next;
+    reviewer.value = next.reviewer || 'claude';
     engine.value = next.engine || 'member';
     autoTest.checked = next.autoTest === true;
     folder = next.projectPath;
@@ -506,6 +522,7 @@ export function mountMemberProjects(mount) {
     signature.clear();
     byId('turns').replaceChildren();
     const selected = value || (id && rows.find(r => r.id === id));
+    reviewer.value = selected?.reviewer || 'claude';
     engine.value = selected?.engine || (!id && memberKey() === 'harness' ? 'harness' : 'member');
     autoTest.checked = selected?.autoTest === true;
     folder = id ? selected?.projectPath || '' : storage.read(folderKey()) || workspaceRoot;
@@ -531,6 +548,7 @@ export function mountMemberProjects(mount) {
           ...catalog.member,
           localStatus: catalog.localStatus,
           harnessAvailable: catalog.harnessAvailable,
+          agyAvailable: catalog.agyAvailable,
           codexAvailable: catalog.codexAvailable
         };
         if (workspaceRoot !== (catalog.workspaceRoot || '')) {
@@ -626,7 +644,14 @@ export function mountMemberProjects(mount) {
         const title = content.split('\n')[0].slice(0, 80),
           key = 'pending-new-' + agentId,
           oldDraft = draftKey();
-        const settings = {agentId, title, projectPath: folder, engine: engine.value, autoTest: autoTest.checked};
+        const settings = {
+          agentId,
+          title,
+          projectPath: folder,
+          engine: engine.value,
+          ...(engine.value === 'harness' && {reviewer: reviewer.value}),
+          autoTest: autoTest.checked
+        };
         const data = await api('', {...settings, requestId: idFor(key, JSON.stringify(settings))});
         targetId = data.session.id;
         if (ticket === revision) {
@@ -707,6 +732,7 @@ export function mountMemberProjects(mount) {
     message('');
     controls();
   };
+  reviewer.onchange = controls;
   autoTest.onchange = controls;
   byId('path-cancel').onclick = () => dialog.close('');
   byId('list-projects').onclick = e => {

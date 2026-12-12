@@ -1,0 +1,123 @@
+.trace-trigger,
+#trace-view button,
+#trace-view select {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 0.85rem;
+}
+.trace-trigger {
+  white-space: nowrap;
+}
+#trace-view {
+  width: min(720px, 94vw);
+  max-height: 88vh;
+  box-sizing: border-box;
+  overflow: auto;
+  padding: clamp(16px, 3vw, 28px);
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+}
+#trace-view::backdrop {
+  background: rgb(12 23 19 / 0.5);
+}
+.trace-head,
+.trace-controls,
+.trace-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.trace-head {
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+#trace-view h2,
+#trace-view h3,
+#trace-view h4 {
+  margin: 0;
+}
+#trace-view h2 {
+  font-size: 1.3rem;
+}
+#trace-view h3 {
+  font-size: 1rem;
+}
+#trace-view small,
+#trace-view .trace-note {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+#trace-quota {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 22px;
+}
+#trace-quota article {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+#trace-quota p {
+  margin: 9px 0 3px;
+  font-size: 0.83rem;
+}
+#trace-quota small,
+#trace-quota progress {
+  display: block;
+}
+#trace-quota progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--green);
+  margin: 5px 0;
+}
+#trace-quota .trace-tokens {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 8px;
+  font-weight: 600;
+}
+#trace-select-label {
+  font-size: 0.83rem;
+}
+#trace-select {
+  width: min(90%, 460px);
+}
+#trace-detail {
+  margin-top: 14px;
+  overflow-wrap: anywhere;
+}
+.trace-step {
+  display: grid;
+  gap: 4px;
+  border-left: 3px solid var(--green);
+  padding: 8px 12px;
+  background: var(--pale);
+  margin: 10px 0;
+}
+.trace-links:has(a) {
+  margin-top: 12px;
+}
+.trace-links a {
+  color: var(--green);
+}
+@media (max-width: 550px) {
+  #trace-quota {
+    grid-template-columns: 1fr;
+  }
+  #trace-view {
+    max-height: 92dvh;
+  }
+  .studio-actions .trace-trigger {
+    font-size: 0.73rem;
+    padding: 5px;
+  }
+}

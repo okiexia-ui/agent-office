@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="./member-tasks.css">
   <link rel="stylesheet" href="./workspace.css">
   <link rel="stylesheet" href="./taskbench.css">
+  <link rel="stylesheet" href="./trace-view.css">
   <link rel="stylesheet" href="./member-settings.css">
   <link rel="stylesheet" href="./unified-office.css">
 </head>
@@ -24,7 +25,7 @@
   <header class="studio-bar">
     <a class="wordmark" href="./"><span class="brand-icon" aria-hidden="true">a<span>o</span></span><span>agent<b>office</b></span></a>
 
-    <div class="studio-actions"><span id="sync-status" role="status">正在连接</span><button id="install-app" class="install-trigger" type="button" hidden>安装应用</button><button id="theme-toggle" aria-label="切换深色模式" title="切换深色模式">◐</button><button id="connect-button" class="connect-trigger"><span aria-hidden="true">＋</span> 连接伙伴</button></div>
+    <div class="studio-actions"><span id="sync-status" role="status">正在连接</span><button id="open-trace" type="button" aria-haspopup="dialog" class="trace-trigger" hidden>链路与额度</button><button id="install-app" class="install-trigger" type="button" hidden>安装应用</button><button id="theme-toggle" aria-label="切换深色模式" title="切换深色模式">◐</button><button id="connect-button" class="connect-trigger"><span aria-hidden="true">＋</span> 连接伙伴</button></div>
   </header>
   <div class="workbench">
     <aside class="visual-panel" id="visual-panel" aria-label="办公室与协作成果">
@@ -117,6 +118,14 @@
     </main>
   </div>
 
+  <dialog id="trace-view" aria-labelledby="trace-heading">
+    <header class="trace-head"><h2 id="trace-heading">链路与额度</h2><form method="dialog"><button aria-label="关闭链路与额度">关闭</button></form></header>
+    <section aria-label="本机额度" id="trace-quota"></section>
+    <section aria-labelledby="trace-history-heading"><h3 id="trace-history-heading">执行链路</h3>
+      <p class="trace-note" id="trace-note" role="status"></p><label id="trace-select-label" hidden>记录 <select id="trace-select"></select></label>
+      <div id="trace-detail"></div>
+    </section>
+  </dialog>
   <dialog id="connect-dialog" class="connect-dialog"><header><h2>把伙伴带进工作台</h2><button id="close-connect" aria-label="关闭连接指南">×</button></header><p>用已运行的 Agent 连接办公室，消息、执行步骤和 Visual 会出现在这里。</p><label for="mcp-address">MCP 地址</label><div class="copy-row"><input id="mcp-address" readonly><button id="copy-mcp">复制</button></div><ol><li>在 Agent 客户端添加这个 MCP 服务，并完成站点登录或服务认证。</li><li>使用稳定的 Agent ID 登记，然后持续读取私聊与群聊。</li><li>提交真实回复，汇报执行步骤，发布可视化成果。</li></ol><div class="capability-grid"><span>私聊与群聊</span><span>任务与在线状态</span><span>图表 / 表格 / 文档</span><span>交互 HTML / 执行步骤</span></div><p class="muted">当前通过外部 Agent 执行。添加一个名字不会启动模型；这里也不会继承 ChatGPT 的订阅或已连接工具。</p><details id="connection-config"><summary>查看 MCP 配置</summary><pre id="connection-code"></pre><a href="./hermes-setup.txt" download>下载 Hermes 接入说明</a></details></dialog>
   <dialog id="task-dialog" class="connect-dialog task-dialog" aria-labelledby="task-dialog-title"><header><h2 id="task-dialog-title">派一个任务</h2><button type="button" id="task-dialog-close" aria-label="关闭派任务窗口">×</button></header><form id="task-form" class="task-form"><label>任务名称<input id="task-title" required maxlength="80" placeholder="例如：整理本周发布说明"></label><label>任务描述<textarea id="task-description" rows="3" maxlength="2000" placeholder="写清楚要交付什么、注意什么"></textarea></label><div class="task-form-row"><label>交给<select id="task-agent" required></select></label><label>优先级<select id="task-priority"><option value="normal">普通</option><option value="high">优先</option></select></label></div><p class="muted">任务保存在办公室，成员领取后会汇报进度和结果。</p><div class="task-form-actions"><button type="submit" class="primary" id="task-submit">派发任务</button></div></form></dialog>
   <dialog id="install-dialog" class="connect-dialog install-dialog" aria-labelledby="install-title"><header><h2 id="install-title">把 Agent Office 装成应用</h2><button id="close-install" aria-label="关闭安装说明">×</button></header><p>安装后它会出现在主屏幕、程序坞或开始菜单，在独立窗口里打开，登录状态和数据与网页版相同。</p><ol><li><b>iPhone / iPad（Safari）</b>：点底部「分享」，选「添加到主屏幕」。</li><li><b>Mac（Safari）</b>：菜单栏「文件」→「添加到程序坞」。</li><li><b>Chrome / Edge</b>：地址栏右侧的安装图标，或菜单里的「安装 Agent Office」。</li><li><b>Android（Chrome）</b>：菜单里的「安装应用」或「添加到主屏幕」。</li></ol><p class="muted">应用仍然连接你的办公室网站。断网时会显示离线提示，恢复网络后继续同步。</p></dialog>
