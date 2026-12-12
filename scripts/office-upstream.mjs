@@ -184,7 +184,8 @@ export async function localBackend(
   events = null,
   handoff = null,
   mcpHub = null,
-  memory = null
+  memory = null,
+  legacyServices = []
 ) {
   const remote = createOfficeUpstream(env);
   let writes = 0;
@@ -225,6 +226,7 @@ export async function localBackend(
           ? response({
               mode: remote ? 'remote' : 'local',
               remoteOrigin: remote?.origin || null,
+              ...(!remote && legacyServices.length ? {legacyServices} : {}),
               ...(studioFetch && !remote ? {studio: true} : {}),
               ...(projects && !remote ? {workbench: true} : {}),
               ...(env.OFFICE_WORKSPACE_ROOT && !remote ? {workspaceRoot: env.OFFICE_WORKSPACE_ROOT} : {}),

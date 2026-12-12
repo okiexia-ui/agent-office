@@ -36,6 +36,7 @@
     "scripts/coordinator-executors.mjs",
     "scripts/local.mjs",
     "scripts/local-events.mjs",
+    "scripts/legacy-harness-services.mjs",
     "scripts/channel-handoff.mjs",
     "scripts/local-bucket.mjs",
     "scripts/mcp-client-hub.mjs",

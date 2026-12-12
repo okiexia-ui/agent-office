@@ -264,6 +264,7 @@ export async function startOfficeServer({
   handoff,
   mcpHub,
   memory,
+  legacyServices,
   // Optional handler for /api/local/* (activity and shutdown for the desktop app).
   control
 } = {}) {
@@ -279,7 +280,8 @@ export async function startOfficeServer({
     events,
     handoff,
     mcpHub,
-    memory
+    memory,
+    legacyServices
   );
   const server = http.createServer(
     createOfficeRequestHandler({

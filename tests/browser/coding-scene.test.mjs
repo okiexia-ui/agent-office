@@ -3,7 +3,7 @@ import {mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 
 test('live coding seats open their project and the four shortcuts fit on small screens', {timeout: 45000}, async t => {
@@ -67,10 +67,7 @@ test('live coding seats open their project and the four shortcuts fit on small s
     await server.close();
     await rm(dir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1140, height: 800}});
   page.setDefaultTimeout(18000);
   const errors = [];

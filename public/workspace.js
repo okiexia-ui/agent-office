@@ -7,6 +7,7 @@ import {createBriefingPanel} from './briefings.js';
 import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
+import {showLegacyServiceNotice} from './legacy-service-notice.js';
 import {readPiSetup} from './pi-model-setup.js';
 import {connectLocalEvents, createStreamStore, syncStreamingMessages} from './message-stream.js';
 import {
@@ -23,6 +24,7 @@ import {
 const $ = selector => document.querySelector(selector);
 const localConfig = await readLocalConfig();
 const localMode = localConfig?.mode;
+if (localMode === 'local') showLegacyServiceNotice(localConfig.legacyServices);
 const draftKey = 'agent-office-workspace-drafts-live';
 let state = {agents: [], tasks: [], activities: []},
   current = new URLSearchParams(location.search).get('agent') || 'group';

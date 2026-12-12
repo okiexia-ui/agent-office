@@ -2,17 +2,14 @@ import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import worker from '../../dist/server/index.js';
 import {callTool} from '../../worker/index.js';
 import {MemoryBucket} from '../memory-bucket.mjs';
 
 let browser;
 before(async () => {
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
 });
 after(() => browser?.close());
 

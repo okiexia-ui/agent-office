@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
 import {callTool} from '../../worker/index.js';
@@ -30,10 +30,7 @@ test('workspace downloads a saved HTML visual that still runs inside an isolated
     },
     env
   );
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
   await page.goto(server.url + '/?visual=' + visual.id);
