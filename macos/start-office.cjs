@@ -142,6 +142,19 @@ async function launchOffice({
     if (owner) return owner === 'borrowed' ? {url: active, borrowed: true} : {url: active};
   }
   if (await health(base, identity, version, workspaceRoot)) return {url: base + '/'};
+  // Back up 2.16 data and mark its schemaVersion before the service first opens it.
+  const {describeProtection, protectOfficeData} = await import(
+    pathToFileURL(path.join(runtime, 'scripts', 'office-backup.mjs'))
+  );
+  env.OFFICE_BACKUP_DIR = env.OFFICE_BACKUP_DIR
+    ? path.resolve(configRoot, env.OFFICE_BACKUP_DIR)
+    : path.join(support, 'Backups');
+  const protection = await protectOfficeData(realDir, {backupRoot: env.OFFICE_BACKUP_DIR});
+  const protectionNote = [describeProtection(protection), protection.warning && '警告：' + protection.warning]
+    .filter(Boolean)
+    .join('\n');
+  if (protectionNote) await fs.appendFile(path.join(support, 'office.log'), protectionNote + '\n', {mode: 0o600});
+  const warning = protection.warning ? {warning: protection.warning} : {};
   if (env.OFFICE_MODEL_FILE) env.OFFICE_MODEL_FILE = path.resolve(configRoot, env.OFFICE_MODEL_FILE);
   for (const key of ['OFFICE_PI_BIN', 'OFFICE_LLAMA_BIN', 'CHROMIUM_EXECUTABLE_PATH']) {
     if (env[key]?.includes('/')) env[key] = path.resolve(configRoot, env[key]);
@@ -171,7 +184,8 @@ async function launchOffice({
   const end = Date.now() + 30000;
   try {
     do {
-      if (await health(base, identity, version, workspaceRoot)) return {url: base + '/', startedPid: child.pid};
+      if (await health(base, identity, version, workspaceRoot))
+        return {url: base + '/', startedPid: child.pid, ...warning};
       if (failed || child.exitCode !== null || child.signalCode !== null) break;
       await delay(300);
     } while (Date.now() < end);

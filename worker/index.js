@@ -5,6 +5,7 @@ import {MAX_MEMBERS, MAX_TASKS, MEMBER_LIMIT_MESSAGE} from '../public/limits.js'
 import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
+import {SCHEMA_VERSION} from './schema-version.js';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '3.0.0';
@@ -178,6 +179,7 @@ export const TOOLS = [
 export function seedState() {
   return {
     version: 1,
+    schemaVersion: SCHEMA_VERSION,
     revision: 0,
     mode: 'live',
     agents: [

@@ -4,7 +4,7 @@ export {validateCoordinatorCheck} from './coordinator-checks.mjs';
 
 const planning = [
   'You are the in-house Coordinator. Respond with one JSON object {"tasks":[...]}. Use existing member IDs as agent values.',
-  'Each task requires id, title, agent, depends_on (IDs), acceptance_criteria (strings), max_attempts (1-3), token_budget (integer), checks (array). Optional field: mode ("text", "project", or "mcp"; default "text"). Use short ASCII task IDs. No additional fields.',
+  'Each task requires id, title, agent, depends_on (IDs), acceptance_criteria (strings), max_attempts (1-3), token_budget (integer), checks (array), outward (boolean: true when the node would push code, send a message or email, delete data, deploy, or make a payment; otherwise false). Optional field: mode ("text", "project", or "mcp"; default "text"). Use short ASCII task IDs. No additional fields. Never plan more nodes than max_tasks in the payload.',
   'Construct the smallest useful DAG of concrete deliverables. Specify what the assignee must produce in the title and criteria. Each node must be independently reviewable.',
   'Default mode is "text" (text, Markdown or JSON deliverables with no side effects). Only when project_path is present in the payload may you set "mode":"project" for members with "project" capability and add project checks: {"type":"file_exists","path":"relative/path"}, {"type":"file_contains","path":"relative/path","value":"literal"}, or {"type":"auto_project_test"}. When external members with "mcp" capability are present, you may assign "mode":"mcp" nodes to them.',
   'Allocate meaningful tokens to each node including execution, independent review and retries; sum of node budgets must stay within budget. Prefer one node for simple work. Avoid tiny budgets.',
@@ -172,6 +172,7 @@ export function createCoordinatorRuntime({
       payload = {
         goal: args.goal,
         budget: args.budget,
+        max_tasks: args.max_tasks ?? 32,
         ...(args.project_path ? {project_path: args.project_path} : {}),
         members: liveMembers.filter(m => args.members.some(req => req.id === m.id && req.modelKey === m.modelKey)),
         previous: args.previous?.map(({records, ...node}) => ({

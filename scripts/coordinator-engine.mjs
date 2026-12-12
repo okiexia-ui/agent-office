@@ -8,6 +8,13 @@ import {validateCoordinatorCheck} from './coordinator-checks.mjs';
 const MAX_BUDGET = 10_000_000;
 const MAX_PLAN_CALLS = 3;
 const MAX_REPLANS = 1;
+// Explicit goals may plan 1–32 nodes; orders from a private chat keep Harness 2.16's limit of 5.
+export const GOAL_MAX_TASKS = 32;
+export const PRIVATE_CHAT_MAX_TASKS = 5;
+const SOURCES = new Set(['goal', 'private_chat']);
+// Actions that reach outside the office. A plan with any of them waits for a person to approve it.
+const OUTWARD_WORDS =
+  /推送|发送|删除|部署|付款|支付|\b(?:push(?:es|ed|ing)?|send(?:s|ing)?|sent|delet(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|pay(?:s|ing|ment|ments)?|paid)\b/i;
 const VALID_MODES = new Set(['text', 'project', 'mcp']);
 const PROJECT_CHECK_TYPES = new Set(['file_exists', 'file_contains', 'auto_project_test']);
 const PLAN_FIELDS = [
@@ -19,7 +26,8 @@ const PLAN_FIELDS = [
   'acceptance_criteria',
   'max_attempts',
   'token_budget',
-  'checks'
+  'checks',
+  'outward'
 ];
 
 function invalid(message, status = 400) {
@@ -39,7 +47,7 @@ function stringList(value, label, allowEmpty) {
     invalid(label + ' 需要有效的数组。');
   return value.map(v => nonempty(v, label, 1000));
 }
-function graphTask(raw) {
+function graphTask(raw, requireOutward = false) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('任务必须是对象。');
   const {
     id,
@@ -50,12 +58,16 @@ function graphTask(raw) {
     acceptance_criteria,
     max_attempts,
     token_budget,
-    checks = []
+    checks = [],
+    outward
   } = raw;
   if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id))
     invalid('任务 ID 必须是 1–64 位字母、数字、下划线或横线。');
   if (typeof mode !== 'string' || !VALID_MODES.has(mode))
     invalid('任务 ' + id + ' 的 mode 必须是 text、project 或 mcp。');
+  if (outward !== undefined && typeof outward !== 'boolean') invalid('任务 ' + id + ' 的 outward 必须是布尔值。');
+  if (requireOutward && outward === undefined)
+    invalid('任务 ' + id + ' 缺少 outward：请标明是否推送、发送、删除、部署或付款。');
   if (!Array.isArray(checks) || checks.length > 16) invalid('checks 需要最多 16 项程序检查。');
   for (const c of checks) validateCoordinatorCheck(c);
   const deps = stringList(depends_on, 'depends_on', true);
@@ -69,11 +81,32 @@ function graphTask(raw) {
     acceptance_criteria: stringList(acceptance_criteria, 'acceptance_criteria', false),
     max_attempts: integer(max_attempts, 'max_attempts', 10),
     token_budget: integer(token_budget, 'token_budget', MAX_BUDGET),
-    checks: structuredClone(checks)
+    checks: structuredClone(checks),
+    outward: outward === true
   };
 }
 function fields(t) {
-  return Object.fromEntries(PLAN_FIELDS.map(k => [k, k === 'mode' ? (t.mode ?? 'text') : t[k]]));
+  return Object.fromEntries(
+    PLAN_FIELDS.map(k => [k, k === 'mode' ? (t.mode ?? 'text') : k === 'outward' ? t.outward === true : t[k]])
+  );
+}
+// Whether a validated plan may start without a person: only private-chat orders of at most 5
+// nodes with no outward action — no node flagged outward, no outward keyword in the order or in
+// a node's title or acceptance criteria, and no external MCP node.
+export function approvalDecision(goal, tasks, {maxTasks = PRIVATE_CHAT_MAX_TASKS} = {}) {
+  const reasons = [];
+  if (tasks.length > maxTasks) reasons.push('计划有 ' + tasks.length + ' 项，超过 ' + maxTasks + ' 项');
+  const flagged = tasks.filter(t => t.outward === true).map(t => t.id);
+  if (flagged.length) reasons.push('节点标记为对外操作：' + flagged.join('、'));
+  const words = new Set();
+  for (const text of [goal, ...tasks.flatMap(t => [t.title, ...(t.acceptance_criteria || [])])]) {
+    const found = String(text ?? '').match(new RegExp(OUTWARD_WORDS.source, 'gi'));
+    for (const word of found || []) words.add(word.toLowerCase());
+  }
+  if (words.size) reasons.push('包含对外操作关键词：' + [...words].join('、'));
+  const mcp = tasks.filter(t => (t.mode ?? 'text') === 'mcp').map(t => t.id);
+  if (mcp.length) reasons.push('含外部 MCP 节点：' + mcp.join('、'));
+  return {auto: reasons.length === 0, reasons};
 }
 function modelId(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -147,11 +180,17 @@ function currentView(w) {
 }
 
 function makePlan(raw, w, members) {
-  if (!Array.isArray(raw?.tasks) || raw.tasks.length < 1 || raw.tasks.length > 32) invalid('计划须包含 1–32 个任务。');
+  const max = w.max_tasks ?? GOAL_MAX_TASKS;
+  if (!Array.isArray(raw?.tasks) || raw.tasks.length < 1 || raw.tasks.length > max)
+    invalid(
+      w.source === 'private_chat'
+        ? '私聊计划最多 ' + max + ' 项，请合并任务后重新规划。'
+        : '计划须包含 1–' + max + ' 个任务。'
+    );
   const old = new Map(w.tasks.map(t => [t.id, t]));
   const specs = new Map();
   for (const item of raw.tasks) {
-    const task = graphTask(item);
+    const task = graphTask(item, w.source === 'private_chat');
     if (specs.has(task.id)) invalid('重复任务 ID ' + task.id);
     specs.set(task.id, task);
   }
@@ -178,7 +217,7 @@ function makePlan(raw, w, members) {
     return keep;
   }
   for (const id of specs.keys()) canReuse(id);
-  if (specs.size > 32) invalid('计划不能超过 32 个任务。');
+  if (specs.size > max) invalid('计划不能超过 ' + max + ' 个任务。');
   const history = new Map(
     [...w.plans.flatMap(v => v.tasks), ...w.tasks].filter(t => t.attempts > 0).map(t => [t.id, t])
   );
@@ -389,8 +428,20 @@ export async function openCoordinator({
     }
     return true;
   }
-  const create = async ({goal, token_budget, request_id, project_path} = {}) => {
+  function approve(w, message) {
+    w.status = 'running';
+    w.approved_links = externalChecks(w.tasks);
+    w.approved_requirements = w.tasks.map(({id, acceptance_criteria, checks}) => ({
+      id,
+      acceptance_criteria,
+      checks
+    }));
+    w.reason = '';
+    event(w, 'approved', message);
+  }
+  const create = async ({goal, token_budget, request_id, project_path, source = 'goal'} = {}) => {
     goal = nonempty(goal, '目标', 8000);
+    if (!SOURCES.has(source)) invalid('未知的目标来源。');
     integer(token_budget, 'token_budget', MAX_BUDGET);
     if (request_id !== undefined) request_id = nonempty(request_id, 'request_id', 128);
     let rawProjectPath = null;
@@ -414,6 +465,7 @@ export async function openCoordinator({
       if (prior) {
         if (
           prior.goal !== goal ||
+          (prior.source ?? 'goal') !== source ||
           prior.token_budget !== token_budget ||
           (prior.project_path ?? null) !== normalizedProjectPath
         )
@@ -426,6 +478,8 @@ export async function openCoordinator({
       const w = {
         id: randomUUID(),
         request_id,
+        source,
+        max_tasks: source === 'private_chat' ? PRIVATE_CHAT_MAX_TASKS : GOAL_MAX_TASKS,
         goal,
         project_path: normalizedProjectPath,
         project_identity: projectIdentity,
@@ -460,15 +514,7 @@ export async function openCoordinator({
       )
         invalid('目标版本有变化，请刷新后操作。', 409);
       if (action === 'approve' && w.status === 'awaiting_approval') {
-        w.status = 'running';
-        w.approved_links = externalChecks(w.tasks);
-        w.approved_requirements = w.tasks.map(({id, acceptance_criteria, checks}) => ({
-          id,
-          acceptance_criteria,
-          checks
-        }));
-        w.reason = '';
-        event(w, 'approved', '用户批准了第 ' + w.plan_version + ' 版计划。');
+        approve(w, '用户批准了第 ' + w.plan_version + ' 版计划。');
       } else if (action === 'accept' && w.status === 'awaiting_acceptance') {
         w.status = 'delivered';
         event(w, 'delivered', '用户验收通过，已交付。');
@@ -520,6 +566,7 @@ export async function openCoordinator({
               previous: w.tasks.length ? w.tasks : w.plans.at(-1)?.tasks || [],
               feedback: [...new Set([w.planning_note, w.reason].filter(Boolean))].join('\n'),
               budget: available(w),
+              max_tasks: w.max_tasks ?? GOAL_MAX_TASKS,
               limit
             }
           }
@@ -664,8 +711,17 @@ export async function openCoordinator({
           w.tasks = tasks;
           w.plan_version++;
           w.reason = '';
-          w.status = automatic ? 'running' : 'awaiting_approval';
           event(w, 'plan_validated', '第 ' + w.plan_version + ' 版任务图已通过程序校验。');
+          if (w.source === 'private_chat') {
+            // Private-chat orders start on their own only when the decision allows it, including after a replan.
+            const decision = approvalDecision(w.goal, tasks, {maxTasks: w.max_tasks});
+            if (decision.auto) approve(w, '私聊计划不超过 ' + w.max_tasks + ' 项且无对外操作，已自动批准。');
+            else {
+              w.status = 'awaiting_approval';
+              w.reason = '需要人工批准：' + decision.reasons.join('；') + '。';
+              event(w, 'awaiting_approval', w.reason);
+            }
+          } else w.status = automatic ? 'running' : 'awaiting_approval';
         } else if (op.kind === 'execute') {
           t.artifact = nonempty(result?.value, '交付内容', 100000);
           t.execution_model = modelId(result.modelKey || op.modelKey);

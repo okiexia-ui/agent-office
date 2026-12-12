@@ -14,7 +14,8 @@ import {createChannelHandoff} from './channel-handoff.mjs';
 import {openMcpClientHub} from './mcp-client-hub.mjs';
 import {formatMemoryContext, openOfficeMemory} from './office-memory.mjs';
 import {VERSION} from '../worker/index.js';
-import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
+import {officeRunnerDir, activeOfficeUrl, macSupport} from './office-location.mjs';
+import {describeProtection, protectOfficeData} from './office-backup.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
 import {preparePiModel} from './pi-model.mjs';
 import {runOfficePi} from './pi-office.mjs';
@@ -28,6 +29,7 @@ import {openCoordinator} from './coordinator-engine.mjs';
 import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
 import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
+import {createPrivateChatIntake} from './coordinator-intake.mjs';
 import {createPiFiles} from './pi-files.mjs';
 import {
   PiSetupError,
@@ -197,10 +199,13 @@ function mcpClient(url) {
 }
 
 let office,
+  dataProtection,
   model,
   studio,
   projects,
   coordinator,
+  coordinatorEngine,
+  intake,
   files,
   mcpHub,
   memory,
@@ -249,7 +254,15 @@ async function desktopControl(request) {
   if (request.headers.get('x-agent-office-control') !== '1')
     return Response.json({error: '缺少本机控制请求头。'}, {status: 403});
   if (url.pathname === '/api/local/instance' && request.method === 'GET')
-    return Response.json({id: instanceId, version: VERSION, workspaceRoot}, {headers: {'Cache-Control': 'no-store'}});
+    return Response.json(
+      {
+        id: instanceId,
+        version: VERSION,
+        workspaceRoot,
+        ...(dataProtection?.warning && {warning: dataProtection.warning})
+      },
+      {headers: {'Cache-Control': 'no-store'}}
+    );
   if (url.pathname === '/api/local/activity' && request.method === 'GET')
     return Response.json(await runningWork(url.origin), {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/pi' && request.method === 'GET')
@@ -604,6 +617,18 @@ try {
     }
     throw new Error('这个办公室已经在运行。请打开已启动的工作台。');
   });
+  // Data protection comes before any service opens the office: back up 2.16 data, then mark it.
+  if (!shared) {
+    dataProtection = await protectOfficeData(stateDir, {
+      backupRoot: path.resolve(
+        env.OFFICE_BACKUP_DIR ||
+          (process.platform === 'darwin' ? path.join(macSupport(), 'Backups') : path.join(officeHome, 'backups'))
+      )
+    });
+    const note = describeProtection(dataProtection);
+    if (note) console.log(note);
+    if (dataProtection.warning) console.error('警告：' + dataProtection.warning);
+  }
   if (!shared)
     studio = await openAgentStudio({
       dir: path.join(stateDir, 'studio'),
@@ -764,6 +789,7 @@ try {
           }
         }
       : rawEngine;
+    coordinatorEngine = rawEngine;
     coordinator = coordinatorService({
       engine,
       members: callbacks.members,
@@ -831,6 +857,25 @@ try {
   if (piConfigured()) await bootPi();
   await studio?.restore();
   coordinator?.start();
+  // Private chats to the Harness seat become Coordinator goals while this process runs.
+  if (coordinator && !shared) {
+    const budget = Number(env.OFFICE_PRIVATE_CHAT_BUDGET);
+    intake = createPrivateChatIntake({
+      officeCall: (name, args) => call(name, args),
+      coordinator: coordinatorEngine,
+      ...(Number.isSafeInteger(budget) && budget > 0 && {tokenBudget: budget}),
+      baseUrl: () => office.url,
+      wake: () => coordinator.wake(),
+      subscribe: eventBus
+        ? cb =>
+            eventBus.subscribe(event => {
+              if (event.type === 'office.changed') cb();
+            })
+        : undefined,
+      onError: error => console.error('私聊接单：' + error.message)
+    });
+    await intake.start();
+  }
   console.log(shared ? '正在使用远程共享办公室。' : '可以在本地工作台创建 Agent。');
   if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
 } catch (error) {
@@ -842,6 +887,7 @@ try {
   controller.abort();
   handoff?.stop();
   try {
+    await intake?.stop();
     await coordinator?.close();
     await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.(), mcpHub?.close()]);
     await model?.close();
