@@ -14,7 +14,8 @@ import {createChannelHandoff} from './channel-handoff.mjs';
 import {openMcpClientHub} from './mcp-client-hub.mjs';
 import {formatMemoryContext, openOfficeMemory} from './office-memory.mjs';
 import {VERSION} from '../worker/index.js';
-import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
+import {officeRunnerDir, activeOfficeUrl, macSupport} from './office-location.mjs';
+import {describeProtection, protectOfficeData} from './office-backup.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
 import {preparePiModel} from './pi-model.mjs';
 import {runOfficePi} from './pi-office.mjs';
@@ -197,6 +198,7 @@ function mcpClient(url) {
 }
 
 let office,
+  dataProtection,
   model,
   studio,
   projects,
@@ -249,7 +251,15 @@ async function desktopControl(request) {
   if (request.headers.get('x-agent-office-control') !== '1')
     return Response.json({error: '缺少本机控制请求头。'}, {status: 403});
   if (url.pathname === '/api/local/instance' && request.method === 'GET')
-    return Response.json({id: instanceId, version: VERSION, workspaceRoot}, {headers: {'Cache-Control': 'no-store'}});
+    return Response.json(
+      {
+        id: instanceId,
+        version: VERSION,
+        workspaceRoot,
+        ...(dataProtection?.warning && {warning: dataProtection.warning})
+      },
+      {headers: {'Cache-Control': 'no-store'}}
+    );
   if (url.pathname === '/api/local/activity' && request.method === 'GET')
     return Response.json(await runningWork(url.origin), {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/pi' && request.method === 'GET')
@@ -604,6 +614,18 @@ try {
     }
     throw new Error('这个办公室已经在运行。请打开已启动的工作台。');
   });
+  // Data protection comes before any service opens the office: back up 2.16 data, then mark it.
+  if (!shared) {
+    dataProtection = await protectOfficeData(stateDir, {
+      backupRoot: path.resolve(
+        env.OFFICE_BACKUP_DIR ||
+          (process.platform === 'darwin' ? path.join(macSupport(), 'Backups') : path.join(officeHome, 'backups'))
+      )
+    });
+    const note = describeProtection(dataProtection);
+    if (note) console.log(note);
+    if (dataProtection.warning) console.error('警告：' + dataProtection.warning);
+  }
   if (!shared)
     studio = await openAgentStudio({
       dir: path.join(stateDir, 'studio'),

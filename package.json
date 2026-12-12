@@ -42,6 +42,7 @@
     "scripts/office-memory.mjs",
     "scripts/office-upstream.mjs",
     "scripts/office-location.mjs",
+    "scripts/office-backup.mjs",
     "scripts/workspace-*.mjs",
     "scripts/workspace-sandbox.sb",
     "scripts/project-test-sandbox.sb",
