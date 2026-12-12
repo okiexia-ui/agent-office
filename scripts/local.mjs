@@ -29,6 +29,7 @@ import {openCoordinator} from './coordinator-engine.mjs';
 import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
 import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
+import {createPrivateChatIntake} from './coordinator-intake.mjs';
 import {createPiFiles} from './pi-files.mjs';
 import {
   PiSetupError,
@@ -203,6 +204,8 @@ let office,
   studio,
   projects,
   coordinator,
+  coordinatorEngine,
+  intake,
   files,
   mcpHub,
   memory,
@@ -786,6 +789,7 @@ try {
           }
         }
       : rawEngine;
+    coordinatorEngine = rawEngine;
     coordinator = coordinatorService({
       engine,
       members: callbacks.members,
@@ -853,6 +857,25 @@ try {
   if (piConfigured()) await bootPi();
   await studio?.restore();
   coordinator?.start();
+  // Private chats to the Harness seat become Coordinator goals while this process runs.
+  if (coordinator && !shared) {
+    const budget = Number(env.OFFICE_PRIVATE_CHAT_BUDGET);
+    intake = createPrivateChatIntake({
+      officeCall: (name, args) => call(name, args),
+      coordinator: coordinatorEngine,
+      ...(Number.isSafeInteger(budget) && budget > 0 && {tokenBudget: budget}),
+      baseUrl: () => office.url,
+      wake: () => coordinator.wake(),
+      subscribe: eventBus
+        ? cb =>
+            eventBus.subscribe(event => {
+              if (event.type === 'office.changed') cb();
+            })
+        : undefined,
+      onError: error => console.error('私聊接单：' + error.message)
+    });
+    await intake.start();
+  }
   console.log(shared ? '正在使用远程共享办公室。' : '可以在本地工作台创建 Agent。');
   if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
 } catch (error) {
@@ -864,6 +887,7 @@ try {
   controller.abort();
   handoff?.stop();
   try {
+    await intake?.stop();
     await coordinator?.close();
     await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.(), mcpHub?.close()]);
     await model?.close();
