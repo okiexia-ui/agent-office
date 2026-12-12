@@ -10,6 +10,7 @@ import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
 import {createLocalEventBus} from './local-events.mjs';
+import {detectLegacyHarnessServices} from './legacy-harness-services.mjs';
 import {createChannelHandoff} from './channel-handoff.mjs';
 import {openMcpClientHub} from './mcp-client-hub.mjs';
 import {formatMemoryContext, openOfficeMemory} from './office-memory.mjs';
@@ -782,6 +783,7 @@ try {
     });
   }
   office = await startOfficeServer({
+    legacyServices: shared ? [] : await detectLegacyHarnessServices(),
     coordinator,
     stateDir,
     env,

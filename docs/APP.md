@@ -73,6 +73,19 @@ node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-
 
 核对完成并确认不再需要后，请清理 `/tmp/office-reconcile` 下的临时副本。
 
+### 停用 Harness 2.16 旧服务
+
+先等旧任务结束并退出 Harness.app。3.0 本机办公室服务启动时，会查看当前用户的 `~/Library/LaunchAgents/` 和 launchd 加载状态。若检测到以下服务，工作台会显示对应的停用方法。
+
+| 旧服务 | 在原 `office-harness` 目录中执行 |
+| --- | --- |
+| 自动接单 `local.agent-office.harness` | 双击「停用自动接单.command」 |
+| 3086 监控面板 `local.agent-office.harness.monitor` | 在终端运行 `python3 monitor_service.py disable` |
+
+如需确认，运行 `launchctl print gui/$(id -u)/local.agent-office.harness`，再检查 `launchctl print gui/$(id -u)/local.agent-office.harness.monitor`。停用后两条命令均应报告找不到服务。如果旧脚本因 plist 遗失而拒绝停用，可先用上述命令核对已加载程序的路径确属旧安装，再对对应的服务标识手动执行 `launchctl disable gui/$(id -u)/服务标识` 和 `launchctl bootout gui/$(id -u)/服务标识`。
+
+重新启动 3.0 办公室服务后，已停用且未加载的服务提示会消失，即使旧脚本留下了 plist。确认迁移完成后，可将 `~/Library/LaunchAgents/` 中上述两个同名 plist 移到备份目录，连同 Harness.app 和旧 `.command` 入口一起归档。这些操作均由用户执行。
+
 ### 从源码打包
 
 在装有 Xcode 命令行工具、Python 3 和 Node.js 22.19 或更新版本的 Mac 上，从项目根目录运行以下命令。

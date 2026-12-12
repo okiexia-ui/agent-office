@@ -25,6 +25,26 @@
   grid-template-columns: minmax(0, 1.94fr) minmax(344px, 1fr);
   min-height: 0;
 }
+.legacy-services-notice {
+  margin: 6px 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid #b77b26;
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+.legacy-services-notice summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+.legacy-services-notice ul {
+  margin: 4px 0;
+  padding-inline-start: 1.3em;
+}
 .unified-office .visual-panel {
   grid-template-rows: minmax(0, 1fr) auto;
   padding: 10px;

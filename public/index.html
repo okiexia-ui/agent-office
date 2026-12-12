@@ -68,6 +68,14 @@
       </section>
     </aside>
     <main class="conversation" id="conversation">
+      <details id="legacy-services-notice" class="legacy-services-notice" open hidden>
+        <summary>检测到 Harness 2.16 的后台服务</summary>
+        <ul>
+          <li data-service="local.agent-office.harness" hidden>旧自动接单<span></span>。请在原 office-harness 目录双击「停用自动接单.command」，避免重复接单。</li>
+          <li data-service="local.agent-office.harness.monitor" hidden>旧监控面板<span></span>。请在原 office-harness 目录运行 <code>python3 monitor_service.py disable</code>，停用 3086 面板。</li>
+        </ul>
+        停用后重新启动 3.0 办公室服务以更新提示。
+      </details>
       <header class="conversation-head"><span id="room-symbol" class="room-symbol" aria-hidden="true">#</span><div class="room-title"><span class="eyebrow" id="conversation-kind">TEAM CONVERSATION</span><h1 id="conversation-title">办公室群聊</h1><p id="conversation-subtitle">让伙伴在同一个上下文里协作</p></div><div class="room-avatars" id="room-avatars" aria-hidden="true"></div><button class="visual-toggle" id="visual-toggle" aria-label="打开协作成果" aria-expanded="false">成果 <span id="mobile-result-count"></span> ◫</button></header>
       <aside id="memory-drawer" class="memory-drawer" aria-label="团队记忆与历史归档" hidden></aside>
       <section class="team-directory" id="sidebar" aria-label="群聊与伙伴私聊"><div class="team-toolbar"><span>你的伙伴 <b id="agent-count"></b></span><label class="team-search"><input id="agent-search" type="search" placeholder="找伙伴" aria-label="搜索伙伴"></label><button id="start-chat">@ 全员讨论</button></div><div class="conversation-switcher"><button class="conversation-row group-row selected" id="group-chat" aria-current="true"><span class="group-mark" aria-hidden="true">#</span><span><strong>一起群聊</strong><small id="group-summary">全员共享</small></span></button><nav id="conversations" aria-label="选择伙伴私聊"></nav></div></section>
