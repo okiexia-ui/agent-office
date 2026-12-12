@@ -54,7 +54,11 @@ node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-
   --after-harness /tmp/office-reconcile/harness-after
 ```
 
-脚本按四类实体汇总数量、双侧缺失 ID 与字段变更，并在检测到任意丢失（变更后缺少原有 ID、成果正文文件缺失、项目会话轮次减少、凭据清空或存储文件损坏）时返回退出码 `1`（无丢失返回 `0`，参数或目录错误返回 `2`）。默认忽略成员心跳时间 `lastSeen` 与瞬时状态 `status`，传入 `--include-volatile` 可一并比对。
+报告分别列出两份 `state.json` 的 `schemaVersion`。2.16 没有这个顶层字段，按 `1` 读取；3.0 的 32 人编制写入 `2`，原有的 `version: 1` 保留。只提供 Harness 输出、没有办公室状态时，报告显示「未知」。结构版本升级单独列为差异，不计入丢失项；只改版本时，普通模式通过，`--strict` 返回 `1`。变更后的版本低于变更前时，两种模式均返回 `1`，JSON 报告的 `schemaDowngrade` 为 `true`。
+
+脚本按四类实体汇总数量、双侧缺失 ID 与字段变更。变更后缺少原有 ID、成果正文文件缺失、项目会话轮次减少、凭据清空或存储文件损坏时，退出码为 `1`。核对通过时返回 `0`，参数、目录或结构版本格式错误时返回 `2`。默认忽略成员心跳时间 `lastSeen` 与瞬时状态 `status`，传入 `--include-volatile` 可一并比对。
+
+回滚到 2.16 时，先导出升级后要保留的成果并退出 3.0，再用升级前备份恢复办公室。对账时将升级前备份作为第一个参数，恢复后的副本作为第二个参数。
 
 #### 2.16（含 Harness）与 3.0 数据目录映射
 

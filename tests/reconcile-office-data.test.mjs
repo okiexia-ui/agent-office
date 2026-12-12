@@ -11,6 +11,7 @@ import {formatReport, reconcileOfficeDirs} from '../scripts/reconcile-office-dat
 const exec = promisify(execFile);
 const scriptPath = path.resolve(import.meta.dirname, '..', 'scripts', 'reconcile-office-data.mjs');
 const SESSION_ID = '11111111-2222-4333-8444-555555555555';
+const SCHEMA_VERSION = 2; // 32-member format from worker/schema-version.js on the migration branch.
 
 async function makeTempDir(t, prefix = 'reconcile-office-test-') {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
@@ -97,6 +98,7 @@ async function seedV3Office(dir) {
   await fs.mkdir(dir, {recursive: true});
   await writeJson(path.join(dir, 'state.json'), {
     version: 1,
+    schemaVersion: SCHEMA_VERSION,
     revision: 12,
     mode: 'live',
     updatedAt: 1700000005000,
@@ -384,6 +386,8 @@ test('identical v3.0 snapshots reconcile cleanly, work on chmod 500 dirs, and re
   assert.equal(report.hasLoss, false);
   assert.equal(report.before.layout, 'v3.0-office');
   assert.equal(report.after.layout, 'v3.0-office');
+  assert.equal(report.before.schemaVersion, SCHEMA_VERSION);
+  assert.equal(report.after.schemaVersion, SCHEMA_VERSION);
 
   // Verify real counts across all 4 categories
   assert.equal(report.categories.members.counts.before, 5); // 2 members + 1 connection + 1 pi-model + 1 mcp-server
@@ -507,6 +511,7 @@ test('v2.16 (+ Harness sidecar) -> v3.0 upgrade handles legacy defaults, inline 
   await fs.cp(beforeDir, afterDir, {recursive: true});
   // 1) Migrate inline visual body out of state.json into objects/
   const afterState = JSON.parse(await fs.readFile(path.join(afterDir, 'state.json'), 'utf8'));
+  afterState.schemaVersion = SCHEMA_VERSION;
   const inlineContent = afterState.visuals[0].content;
   delete afterState.visuals[0].content;
   await writeJson(path.join(afterDir, 'objects', encodeURIComponent('office/visuals/vis-inline.json')), {
@@ -616,6 +621,7 @@ test('v3.0 -> v2.16 rollback detects losses across all four categories and exits
   await fs.rm(path.join(afterDir, 'files', 'pi-local', 'notes', 'todo.txt'));
 
   const state = JSON.parse(await fs.readFile(path.join(afterDir, 'state.json'), 'utf8'));
+  delete state.schemaVersion;
   state.agents = state.agents.filter(a => a.id !== 'agent-analyst');
   state.tasks = state.tasks.filter(task => task.id !== 'task-1');
   await writeJson(path.join(afterDir, 'state.json'), state);
@@ -626,6 +632,7 @@ test('v3.0 -> v2.16 rollback detects losses across all four categories and exits
 
   const report = await reconcileOfficeDirs(beforeDir, afterDir);
   assert.equal(report.ok, false);
+  assert.equal(report.schemaDowngrade, true);
   assert.equal(report.hasLoss, true);
   assert.equal(report.exitCode, 1);
 
@@ -638,6 +645,40 @@ test('v3.0 -> v2.16 rollback detects losses across all four categories and exits
   assert.ok(report.categories.sessions.missingInAfter.includes('chat:msg-old'));
   assert.ok(report.categories.artifacts.missingInAfter.includes('file:pi-local/notes/todo.txt'));
   assert.ok(report.categories.artifacts.missingInAfter.includes('coordinator-artifact:wf-1/t1'));
+});
+
+test('schemaVersion changes are reported independently of data loss and downgrade fails the CLI', async t => {
+  const root = await makeTempDir(t);
+  const legacy = path.join(root, 'legacy');
+  const current = path.join(root, 'current');
+  await writeJson(path.join(legacy, 'state.json'), {version: 1});
+  await writeJson(path.join(current, 'state.json'), {version: 1, schemaVersion: SCHEMA_VERSION});
+  const upgrade = await reconcileOfficeDirs(legacy, current);
+  assert.equal(upgrade.before.schemaVersion, 1);
+  assert.equal(upgrade.after.schemaVersion, SCHEMA_VERSION);
+  assert.equal(upgrade.after.layout, 'v3.0-office');
+  assert.equal(upgrade.exitCode, 0);
+  assert.equal(upgrade.hasAnyDiff, true);
+  assert.equal(upgrade.schemaDowngrade, false);
+  assert.equal(upgrade.lossCount, 0);
+  assert.match(formatReport(upgrade), /schemaVersion = 1[\s\S]*schemaVersion = 2/);
+  assert.equal((await reconcileOfficeDirs(legacy, current, {strict: true})).exitCode, 1);
+
+  await assert.rejects(exec(process.execPath, [scriptPath, current, legacy, '--json']), err => {
+    const report = JSON.parse(err.stdout);
+    assert.equal(err.code, 1);
+    assert.equal(report.schemaDowngrade, true);
+    assert.equal(report.hasLoss, false);
+    assert.equal(report.lossCount, 0);
+    assert.match(formatReport(report), /schemaVersion 降级（2 → 1）/);
+    return true;
+  });
+  await writeJson(path.join(current, 'state.json'), {version: 1, schemaVersion: 1});
+  assert.equal((await reconcileOfficeDirs(legacy, current, {strict: true})).exitCode, 0);
+  for (const invalid of [null, '2', 1.5, 0]) {
+    await writeJson(path.join(current, 'state.json'), {version: 1, schemaVersion: invalid});
+    await assert.rejects(reconcileOfficeDirs(legacy, current), /schemaVersion 必须为正整数/);
+  }
 });
 
 test('detects payload integrity losses on surviving IDs (visual body, session turns, API key, corrupt JSON)', async t => {

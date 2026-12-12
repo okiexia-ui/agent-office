@@ -29,9 +29,9 @@ const USAGE = `Agent Office 数据对账工具（升级 / 回滚核验）
   -h, --help                 查看帮助
 
 退出码：
-  0  未检测到数据丢失（--strict 模式下表示完全一致）
-  1  检测到数据丢失（或 --strict 模式下存在差异）
-  2  参数错误或无法读取指定目录
+  0  未检测到数据丢失或结构版本降级（--strict 模式下表示完全一致）
+  1  检测到数据丢失、结构版本降级，或 --strict 模式下存在差异
+  2  参数错误、无法读取指定目录或结构版本格式错误
 
 安全提示：请始终先复制办公室数据目录，再在副本上执行本脚本；脚本以只读方式读取，不会修改源目录。`;
 
@@ -128,10 +128,7 @@ async function walkFiles(rootDir, prefix = '') {
   return out;
 }
 
-/**
- * Resolve an office data directory and detect whether it matches v2.16, v3.0, and/or Harness sidecar layouts.
- */
-export async function detectOfficeLayout(inputDir, {harnessDir = null} = {}) {
+async function readOfficeLayout(inputDir, {harnessDir = null} = {}) {
   const resolvedInput = path.resolve(inputDir);
   const inputStat = await statSafe(resolvedInput);
   if (!inputStat?.isDirectory()) {
@@ -187,25 +184,43 @@ export async function detectOfficeLayout(inputDir, {harnessDir = null} = {}) {
     );
   }
 
+  const stateFile = officeDir && (await readJsonFile(path.join(officeDir, 'state.json'), {label: 'state.json'}));
+  const state = stateFile?.data;
+  let schemaVersion = null;
+  if (state && typeof state === 'object' && !Array.isArray(state)) {
+    schemaVersion = Object.hasOwn(state, 'schemaVersion') ? state.schemaVersion : 1;
+    if (!Number.isSafeInteger(schemaVersion) || schemaVersion < 1) {
+      throw new Error(`${officeDir}/state.json 的 schemaVersion 必须为正整数。`);
+    }
+  }
   const hasSqlite = Boolean(officeDir && (await isFile(path.join(officeDir, 'office.sqlite'))));
   const hasMcpServers = Boolean(officeDir && (await isFile(path.join(officeDir, 'studio', 'mcp-servers.json'))));
   let layout;
   if (!officeDir && resolvedHarness) {
     layout = 'harness-only';
-  } else if (hasSqlite || hasMcpServers) {
+  } else if (schemaVersion > 1 || hasSqlite || hasMcpServers) {
     layout = resolvedHarness ? 'v3.0-office+harness' : 'v3.0-office';
   } else {
     layout = resolvedHarness ? 'v2.16-office+harness' : 'v2.16-office';
   }
 
   return {
-    inputDir: resolvedInput,
-    officeDir,
-    harnessDir: resolvedHarness,
-    layout,
-    hasSqlite,
-    hasMcpServers
+    stateFile,
+    info: {
+      inputDir: resolvedInput,
+      officeDir,
+      harnessDir: resolvedHarness,
+      layout,
+      schemaVersion,
+      hasSqlite,
+      hasMcpServers
+    }
   };
+}
+
+/** Resolve directory metadata without exposing the contents of state.json. */
+export async function detectOfficeLayout(inputDir, options) {
+  return (await readOfficeLayout(inputDir, options)).info;
 }
 
 /**
@@ -298,7 +313,7 @@ async function readHarnessLogs(harnessDir, errors) {
  * Load a normalized read-only snapshot of an Agent Office directory (v2.16 or v3.0) and optional Harness sidecar.
  */
 export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVolatile = false} = {}) {
-  const info = await detectOfficeLayout(inputDir, {harnessDir});
+  const {info, stateFile} = await readOfficeLayout(inputDir, {harnessDir});
   const warnings = [];
   const errors = [];
   const categories = {
@@ -341,11 +356,10 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
     const dir = info.officeDir;
 
     // 1. state.json (Worker / localBucket office/state-v2.json)
-    const stateRes = await readJsonFile(path.join(dir, 'state.json'), {optional: true, label: 'state.json'});
-    if (stateRes.error) {
-      errors.push(stateRes.error);
-    } else if (stateRes.exists && stateRes.data && typeof stateRes.data === 'object') {
-      const state = stateRes.data;
+    if (stateFile.error) {
+      errors.push(stateFile.error);
+    } else if (info.schemaVersion !== null) {
+      const state = stateFile.data;
 
       // 1a. state.json#agents -> members
       for (const agent of Array.isArray(state.agents) ? state.agents : []) {
@@ -529,8 +543,10 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
           createdAt: step.createdAt ?? null
         });
       }
-    } else if (!stateRes.exists) {
+    } else if (!stateFile.exists) {
       warnings.push('未找到 state.json');
+    } else {
+      errors.push('state.json 顶层必须为对象');
     }
 
     // 2. Remaining unreferenced files in objects/ -> artifacts
@@ -961,6 +977,7 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
     inputDir: info.inputDir,
     resolvedDir: info.officeDir || info.harnessDir,
     officeDir: info.officeDir,
+    schemaVersion: info.schemaVersion,
     harnessDir: info.harnessDir,
     layout: info.layout,
     warnings,
@@ -1037,7 +1054,11 @@ function detectPayloadLosses(category, id, beforeRec, afterRec) {
 export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = false} = {}) {
   const categoryReports = {};
   let totalLosses = 0;
-  let hasAnyDiff = false;
+  const beforeVersion = beforeSnapshot.schemaVersion;
+  const afterVersion = afterSnapshot.schemaVersion;
+  const comparable = Number.isInteger(beforeVersion) && Number.isInteger(afterVersion);
+  const schemaDowngrade = comparable && afterVersion < beforeVersion;
+  let hasAnyDiff = comparable && beforeVersion !== afterVersion;
 
   for (const category of CATEGORIES) {
     const beforeMap = beforeSnapshot.categories[category];
@@ -1089,13 +1110,14 @@ export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = fals
   if (storageLosses.length) hasAnyDiff = true;
 
   const hasLoss = totalLosses > 0;
-  const ok = !hasLoss && (!strict || !hasAnyDiff);
+  const ok = !hasLoss && !schemaDowngrade && (!strict || !hasAnyDiff);
 
   return {
     ok,
     strict,
     hasLoss,
     hasAnyDiff,
+    schemaDowngrade,
     lossCount: totalLosses,
     exitCode: ok ? 0 : 1,
     storageLosses,
@@ -1105,6 +1127,7 @@ export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = fals
       officeDir: beforeSnapshot.officeDir,
       harnessDir: beforeSnapshot.harnessDir,
       layout: beforeSnapshot.layout,
+      schemaVersion: beforeVersion,
       warnings: beforeSnapshot.warnings,
       errors: beforeSnapshot.errors
     },
@@ -1114,6 +1137,7 @@ export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = fals
       officeDir: afterSnapshot.officeDir,
       harnessDir: afterSnapshot.harnessDir,
       layout: afterSnapshot.layout,
+      schemaVersion: afterVersion,
       warnings: afterSnapshot.warnings,
       errors: afterSnapshot.errors
     },
@@ -1151,10 +1175,12 @@ export function formatReport(report) {
   const lines = [];
   lines.push('=== Agent Office 数据对账报告 ===');
   lines.push(`升级前（before）: ${report.before.resolvedDir}  [${report.before.layout}]`);
+  lines.push(`  schemaVersion = ${report.before.schemaVersion ?? '未知'}`);
   if (report.before.harnessDir && report.before.harnessDir !== report.before.resolvedDir) {
     lines.push(`  Harness 目录  : ${report.before.harnessDir}`);
   }
   lines.push(`变更后（after） : ${report.after.resolvedDir}  [${report.after.layout}]`);
+  lines.push(`  schemaVersion = ${report.after.schemaVersion ?? '未知'}`);
   if (report.after.harnessDir && report.after.harnessDir !== report.after.resolvedDir) {
     lines.push(`  Harness 目录  : ${report.after.harnessDir}`);
   }
@@ -1213,6 +1239,10 @@ export function formatReport(report) {
     for (const loss of report.storageLosses) lines.push(`  ! ${loss.detail}`);
   }
 
+  if (report.schemaDowngrade) {
+    lines.push('', `错误：schemaVersion 降级（${report.before.schemaVersion} → ${report.after.schemaVersion}）。`);
+  }
+
   for (const [label, warnings] of [
     ['before', report.before.warnings],
     ['after', report.after.warnings]
@@ -1228,6 +1258,8 @@ export function formatReport(report) {
     lines.push(report.strict ? '结论：通过（两份数据完全一致，无丢失、无差异）。' : '结论：通过（未检测到数据丢失）。');
   } else if (report.hasLoss) {
     lines.push(`结论：失败（检测到 ${report.lossCount} 项数据丢失或损坏，退出码 1）。`);
+  } else if (report.schemaDowngrade) {
+    lines.push('结论：失败（数据结构版本降级，退出码 1）。');
   } else {
     lines.push('结论：失败（--strict 模式下检测到新增或字段变更，退出码 1）。');
   }
