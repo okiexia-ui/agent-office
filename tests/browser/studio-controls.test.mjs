@@ -63,11 +63,10 @@ test(
       await new Promise(resolve => provider.close(resolve));
       await fs.rm(stateDir, {recursive: true, force: true});
     });
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-      args: ['--enable-unsafe-swiftshader']
-    });
+    browser = await chromium.launch({executablePath: process.env.CHROMIUM_EXECUTABLE_PATH});
     const page = await browser.newPage({viewport: {width: 390, height: 810}});
+    // Reopening member settings also reloads the 3D scene. This test exercises the forms and their real APIs.
+    await page.route('**/embed.html', route => route.fulfill({contentType: 'text/html', body: '<!doctype html>'}));
     page.setDefaultTimeout(5000);
     const field = id => page.locator('#studio-' + id);
     const catalog = async () => (await page.request.get(server.url + '/api/studio')).json();

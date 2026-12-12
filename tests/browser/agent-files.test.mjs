@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
 import {createPiFiles} from '../../scripts/pi-files.mjs';
@@ -32,10 +32,7 @@ test('a Pi member can receive and return files in a nested folder from its priva
     await server.close();
     await fs.rm(stateDir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 390, height: 810}});
   // Same limit as the other browser tests. The first page of a CI run also starts Chrome and
   // the 3D scene cold, so its first wait gets longer.

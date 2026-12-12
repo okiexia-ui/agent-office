@@ -81,6 +81,8 @@ node macos/smoke.mjs "release/Agent Office.app"
 
 构建时选择尚不存在的输出路径。App 使用构建机的架构和本机签名，运行程序随 App 提供。配置和日志位于 `~/Library/Application Support/Agent Office`。将 App 放到「应用程序」、「下载」或将要授权的工作区，再打开。
 
+从源码运行 `npm run test:browser` 时，`pi-tools-integration.test.mjs` 需要调用真实 Pi 工具，`project-workbench.test.mjs` 需要 Pi 修改项目文件并恢复会话。工作树没有可选 Pi 运行库时，这两项会计入 `skipped`；可先运行 `npm run pi:install` 再验证。测试结果里的 `cancelled` 单独统计，超过用例总时限也会计入该项。
+
 如需在应用包内随附指定版本的 Node.js 运行时，可额外传入可选参数 `--bundle-node`（不传时构建结果与默认完全一致）：
 
 ```sh
