@@ -2,6 +2,9 @@ import {randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {findClaude, generateClaude} from './project-harness.mjs';
+import {findCodex, runCodex} from './project-codex.mjs';
+import {findAgy, generateAgy, agyModel} from './project-agy.mjs';
 import {projectOperation} from './pi-documents.mjs';
 import {generatePi} from './pi-process.mjs';
 import {generateApiProject, stripThinking} from './studio-provider.mjs';
@@ -474,4 +477,55 @@ export function createMcpTaskExecutor({officeCall, subscribeWake, pollMs = 1500,
       }
     }
   };
+}
+
+const cliProviders = [
+  {id: 'claude', name: 'Claude', role: '规划、撰写与审核', find: findClaude, run: generateClaude},
+  {id: 'codex', name: 'Codex', role: '技术分析与审核', find: findCodex, run: runCodex},
+  {id: 'agy', name: 'Antigravity', role: '整理材料与独立审核', find: findAgy, run: generateAgy}
+];
+
+// These text-only seats are virtual. They do not consume a permanent office desk.
+export function createCliTaskExecutor({env = process.env, timeoutMs} = {}) {
+  async function members() {
+    const binaries = await Promise.all(cliProviders.map(p => p.find(env)));
+    return cliProviders.flatMap((p, i) =>
+      binaries[i]
+        ? [
+            {
+              id: p.id,
+              name: p.name,
+              role: p.role,
+              kind: 'cli',
+              local: true,
+              capabilities: ['text'],
+              reviewable: true,
+              modelKey: p.id === 'agy' ? agyModel : p.id
+            }
+          ]
+        : []
+    );
+  }
+  async function execute({member, messages, limit, signal, recordUsage}) {
+    const provider = cliProviders.find(p => p.id === member.id);
+    if (!provider) throw errorWithUsage(Error('不支持的本机 CLI 执行器。'));
+    const binary = await provider.find(env);
+    if (!binary)
+      throw errorWithUsage(Error('未检测到 ' + provider.name + ' CLI（' + provider.id + '），请安装并登录后重试。'));
+    const prompt = messages.map(m => m.content).join('\n\n');
+    if (!Number.isSafeInteger(limit) || Buffer.byteLength(prompt) + 32 > limit)
+      throw errorWithUsage(Error('本次 token 限额不足以容纳交接材料。'));
+    let used;
+    try {
+      const result = await provider.run(binary, prompt, {env, signal, timeoutMs});
+      if (!result.usage) throw Error(provider.name + ' 未返回完整 token 用量，已保留本次预算。');
+      used = result.usage.input + result.usage.output;
+      recordUsage?.(member.id, result.usage);
+      if (used > limit) throw Error('本机 CLI 报告的 token 超出请求限额。');
+      return {value: result.text, usage: used, modelKey: result.model || member.modelKey};
+    } catch (error) {
+      throw errorWithUsage(error, used ?? limit, used == null);
+    }
+  }
+  return {members, execute, providers: cliProviders.map(({id, name}) => ({id, name}))};
 }

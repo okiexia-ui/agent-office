@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
 import {callTool} from '../../worker/index.js';
@@ -20,10 +20,7 @@ test('workbench schedules an edition and recovers delivery against the approved 
     await server.close();
     await fs.rm(dir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1200, height: 800}});
   page.setDefaultTimeout(15000);
   await page.goto(server.url);

@@ -425,7 +425,13 @@ export function createCoordinatorPanel(api) {
     workspaceHint.hidden = !text;
   }
   function showReadiness() {
-    const text = blocked() ? (readiness.message || '') + '可点右上角「创建 Agent」添加成员。' : '';
+    const missing = readiness?.missingClis || [];
+    const text = [
+      blocked() ? (readiness.message || '') + '可点右上角「创建 Agent」添加成员。' : '',
+      missing.length ? '未检测到可派单的 ' + missing.join('、') + ' CLI，请检查本机安装路径。' : ''
+    ]
+      .filter(Boolean)
+      .join(' ');
     if (notice.textContent !== text) notice.textContent = text;
     notice.hidden = !text;
     submit.disabled = busy || blocked();

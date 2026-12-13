@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {generateApi, listApiModels, ModelServiceError, validateBaseUrl} from './studio-provider.mjs';
 import {checkedAppearance} from '../public/appearance.js';
+import {MAX_MEMBERS, MEMBER_LIMIT_MESSAGE} from '../public/limits.js';
 
 export class StudioError extends Error {
   constructor(message, status = 400) {
@@ -115,6 +116,7 @@ function defaultTest(connection, {signal}) {
 export async function openAgentStudio({
   dir,
   startAgent,
+  registerMember,
   markOffline,
   localAvailable,
   harnessAvailable = false,
@@ -329,6 +331,16 @@ export async function openAgentStudio({
     }
     const run = {status: 'starting'};
     runners.set(agent.id, run);
+    // Office membership and task assignment are available even while the model is offline.
+    if (registerMember) {
+      try {
+        await updateRoster(agent.id, agent, registerMember);
+      } catch (error) {
+        run.status = 'error';
+        run.error = error instanceof StudioError ? error.message : '未能同步办公室成员。';
+        return error;
+      }
+    }
     if (agent.connectionId === 'local' && !localAvailable()) {
       run.status = 'error';
       run.error = '本机模型尚未就绪。可启动本机模型或为这个 Agent 选择 API 连接。';
@@ -378,8 +390,7 @@ export async function openAgentStudio({
           await reconcile(agent);
         return json({connection: visibleConnection(connection)}, previous ? 200 : 201);
       }
-      if (!previous && data.agents.length >= 16)
-        throw new StudioError('工作室已保存 16 个 Agent，已达到上限。可以编辑已有 Agent 的职责和模型。', 409);
+      if (!previous && data.agents.length >= MAX_MEMBERS) throw new StudioError(MEMBER_LIMIT_MESSAGE, 409);
       const connectionId = textField(fields.connectionId, '模型连接', 64);
       if (connectionId !== 'local') findRecord(data.connections, connectionId, 'API 连接');
       const parsedMcpTools = checkedMcpTools(fields.mcpTools);
@@ -394,8 +405,15 @@ export async function openAgentStudio({
         ...(mcpTools?.length ? {mcpTools} : {}),
         ...(previous?.appearance && {appearance: previous.appearance})
       };
+      const before = data;
       await save(group, agent);
-      await reconcile(agent);
+      const registrationError = await reconcile(agent);
+      if (!previous && registrationError) {
+        // External and built-in members also occupy roster slots.
+        await persist(before);
+        runners.delete(agent.id);
+        throw registrationError;
+      }
       return json({agent: visibleAgent(agent)}, previous ? 200 : 201);
     });
   }

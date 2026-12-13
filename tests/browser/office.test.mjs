@@ -2,17 +2,14 @@ import {test, before, after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {once} from 'node:events';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import worker from '../../dist/server/index.js';
 import {callTool} from '../../worker/index.js';
 import {MemoryBucket} from '../memory-bucket.mjs';
 
 let browser;
 before(async () => {
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
 });
 after(() => browser?.close());
 
@@ -162,6 +159,51 @@ test('A rejected recruit rolls back while offline and stays out of the next succ
     JSON.parse(env.BUCKET.value).agents.map(a => a.name),
     ['Hermes', 'Saved recruit']
   );
+});
+
+test('a full roster renders 16 characters and a member without a desk can receive a task', async t => {
+  const {page, origin, env} = await office(t);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  for (let n = 2; n < 32; n++) await callTool('office_register_agent', {agent_id: 'member-' + n}, env);
+  await openLiveOffice(page, origin);
+  await page.locator('#recruit-btn').click();
+  assert.match(await page.locator('#agent-seat option:checked').textContent(), /未入座/);
+  await page.locator('#agent-name').fill('第 32 位成员');
+  const [saved] = await Promise.all([
+    stateResponse(page, 'PUT', 200),
+    page.locator('#recruit-form button[type=submit]').click()
+  ]);
+  const last = (await saved.json()).agents.at(-1);
+  assert.equal(last.seatId, null);
+  await page.locator('#recruit-btn').click();
+  await page.locator('#toast').filter({hasText: '最多容纳 32 位成员'}).waitFor();
+  assert.equal(await page.locator('#recruit-dialog').isVisible(), false);
+  await page.locator('#desks-btn').click();
+  assert.match(await page.locator('#desk-summary').textContent(), /16 个已分配 · 0 个空位/);
+  assert.equal(await page.locator('#desk-map [data-desk]').count(), 16);
+  await page.locator('[data-close="desks-dialog"]').click();
+  const officeLabels = page.locator('#agent-labels [data-agent-id]');
+  await officeLabels.nth(15).waitFor({state: 'attached'});
+  assert.equal(await officeLabels.count(), 16);
+
+  await page.goto(origin + '/');
+  await page.locator('#conversations [data-agent="' + last.id + '"]').click();
+  assert.equal(await page.locator('#conversations [data-agent]').count(), 32);
+  const labels = page.frameLocator('#office-frame').locator('#agent-labels [data-agent-id]');
+  await labels.nth(15).waitFor({state: 'attached'});
+  assert.equal(await labels.count(), 16);
+  assert.ok(!(await labels.evaluateAll(nodes => nodes.map(n => n.dataset.agentId))).includes(last.id));
+  await page.locator('#assign-task').click();
+  assert.equal(await page.locator('#task-agent').inputValue(), last.id);
+  await page.locator('#task-title').fill('校验交付内容');
+  await Promise.all([stateResponse(page, 'PUT', 200), page.locator('#task-submit').click()]);
+  await page.reload();
+  await page.locator('#conversation-title').filter({hasText: last.name}).waitFor();
+  const [task] = JSON.parse(env.BUCKET.value).tasks;
+  assert.equal(task.agentId, last.id);
+  assert.equal(task.title, '校验交付内容');
+  assert.deepEqual(errors, []);
 });
 
 test('A late poll cannot overwrite the outcome of a newer save', {timeout: 30000}, async t => {

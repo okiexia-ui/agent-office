@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {setTimeout as wait} from 'node:timers/promises';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 
 // The model is the only stub. Each invocation uses the actual MCP process and
 // can only make the second edit when Office returns the failed test's output.
@@ -128,7 +128,7 @@ async function startOffice(t, team = false) {
   }
   assert.match(log, /可以在本地工作台创建 Agent/);
   const origin = log.match(/本机工作台 (http:\/\/127\.0\.0\.1:\d+)/)[1];
-  browser = await chromium.launch({executablePath: process.env.CHROMIUM_EXECUTABLE_PATH});
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1240, height: 1080}});
   page.setDefaultTimeout(30000);
   const errors = [];

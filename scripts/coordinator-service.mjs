@@ -24,7 +24,14 @@ function delivery(goal) {
   });
 }
 
-export function coordinatorService({engine, members, workspaceRoot = null, onChange = null, onError = console.error}) {
+export function coordinatorService({
+  engine,
+  members,
+  cliProviders,
+  workspaceRoot = null,
+  onChange = null,
+  onError = console.error
+}) {
   let timer,
     current,
     again = false,
@@ -64,6 +71,7 @@ export function coordinatorService({engine, members, workspaceRoot = null, onCha
       timer.unref();
       wake();
     },
+    wake,
     async activeCount() {
       return (await engine.list()).filter(g => ['planning', 'running', 'replanning'].includes(g.status)).length;
     },
@@ -168,7 +176,14 @@ export function coordinatorService({engine, members, workspaceRoot = null, onCha
                     : ['text'],
                 reviewable: m.reviewable !== false
               })),
-              readiness: coordinatorReadiness(roster),
+              readiness: {
+                ...coordinatorReadiness(roster),
+                ...(cliProviders && {
+                  missingClis: cliProviders
+                    .filter(p => !roster.some(m => m.id === p.id && m.kind === 'cli'))
+                    .map(p => p.name)
+                })
+              },
               workspaceRoot: root || null
             });
           }
@@ -183,7 +198,9 @@ export function coordinatorService({engine, members, workspaceRoot = null, onCha
           (!Number.isSafeInteger(fields.plan_version) || fields.plan_version < (fields.action === 'reject' ? 0 : 1))
         )
           return json({error: '请提交当前计划版本。'}, 400);
-        const goal = id ? await engine.act(id, fields) : await engine.create(fields);
+        // Only the in-process private-chat intake may create private-chat goals.
+        const {source, ...form} = fields;
+        const goal = id ? await engine.act(id, form) : await engine.create(form);
         notify();
         wake();
         return json({goal}, id ? 200 : 201);

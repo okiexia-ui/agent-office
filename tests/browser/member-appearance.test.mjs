@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {openAgentStudio} from '../../scripts/agent-studio.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
@@ -45,10 +45,7 @@ test(
       await studio.close();
       await fs.rm(stateDir, {recursive: true, force: true});
     });
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-      args: ['--enable-unsafe-swiftshader']
-    });
+    browser = await launchOfficeBrowser();
     const page = await browser.newPage({viewport: {width: 390, height: 810}});
     page.setDefaultTimeout(5000);
     const field = id => page.locator('#studio-' + id);

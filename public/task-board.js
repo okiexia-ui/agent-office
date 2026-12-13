@@ -1,4 +1,5 @@
 import {TASK_STAGES, taskFinished} from './data.js';
+import {MAX_TASKS} from './limits.js';
 
 export {TASK_STAGES as STAGES};
 const FILTERS = [['all', '全部'], ...Object.entries(TASK_STAGES)];
@@ -197,7 +198,7 @@ export function addTask(state, {title, description = '', agentId, priority = 'no
   const a = next.agents.find(agent => agent.id === agentId);
   if (!a) throw Error('请选择一位已连接的成员。');
   if (a.managedDisabled) throw Error('这位成员已停用，请先在它的「设置」里启用。');
-  if (next.tasks.length >= 200) throw Error('办公室已达到 200 项任务上限。');
+  if (next.tasks.length >= MAX_TASKS) throw Error(`办公室已达到 ${MAX_TASKS} 项任务上限。`);
   next.tasks.push({
     id: crypto.randomUUID(),
     title,

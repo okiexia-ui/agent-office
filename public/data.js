@@ -1,3 +1,5 @@
+import {MAX_MEMBERS, MAX_TASKS} from './limits.js';
+
 export const MODELS = {
   API: {color: '#376988', bg: '#e2eff5', mark: '◇', className: 'api', skills: ['模型 API', '文本协作', '任务处理']},
   Pi: {color: '#4d8078', bg: '#e4eeeb', mark: 'π', className: 'pi', skills: ['本地推理', '文本协作', '任务处理']},
@@ -62,8 +64,7 @@ export function validState(s) {
   return (
     s?.version === 1 &&
     Array.isArray(s.agents) &&
-    s.agents.length >= 0 &&
-    s.agents.length <= 16 &&
+    s.agents.length <= MAX_MEMBERS &&
     s.agents.every(
       a =>
         typeof a.id === 'string' &&
@@ -74,7 +75,7 @@ export function validState(s) {
     ) &&
     new Set(s.agents.map(a => a.id)).size === s.agents.length &&
     Array.isArray(s.tasks) &&
-    s.tasks.length <= 200 &&
+    s.tasks.length <= MAX_TASKS &&
     s.tasks.every(
       t =>
         typeof t.title === 'string' &&

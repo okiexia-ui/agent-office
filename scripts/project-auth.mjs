@@ -14,6 +14,7 @@ export function authenticationFailed(message) {
     /\b401\b|\bunauthori[sz]ed\b|\bnot (?:logged|signed) in\b|未登录|登录已过期/i.test(text) ||
     /(?:login|authentication) (?:required|failed|error)|failed to authenticate/i.test(text) ||
     /please (?:run [^\n]{0,30}login|log in|sign in|log out and sign in)/i.test(text) ||
+    /invalid grant|(?:token|session) expired|token could not be refreshed/i.test(text) ||
     /(?:invalid|expired|revoked) (?:api key|access token|refresh token)/i.test(text) ||
     /(?:access|refresh) token (?:has )?(?:expired|been revoked|reused|was already used)/i.test(text)
   );
@@ -26,6 +27,8 @@ export class LoginRequired extends Error {
 }
 
 export function loginStatus(binary, provider, options, signal) {
+  // agy has an interactive login but no non-interactive login status command.
+  if (provider === 'Antigravity') return Promise.resolve('unknown');
   const args = provider === 'Claude' ? ['auth', 'status', '--json'] : ['login', 'status'];
   return new Promise(resolve => {
     const child = execFile(
@@ -92,7 +95,7 @@ export async function withProjectLogin({binary, provider, options, signal, onAut
         current = await probe();
       }
     }
-    const command = provider === 'Claude' ? 'claude auth login' : 'codex login';
+    const command = {Claude: 'claude auth login', Codex: 'codex login', Antigravity: 'agy login'}[provider];
     let signedOut = current === 'out';
     let manual;
     function offerRetry() {

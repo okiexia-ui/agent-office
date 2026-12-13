@@ -8,7 +8,7 @@ import path from 'node:path';
 import {json} from 'node:stream/consumers';
 import {setTimeout as wait} from 'node:timers/promises';
 import test from 'node:test';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 
 const repo = path.resolve(import.meta.dirname, '../..');
 const pi = path.join(repo, '.office-local/pi-runtime/node_modules/.bin/pi');
@@ -34,13 +34,11 @@ test(
   'local project task edits a real file through Pi, shows the patch, tests it, and resumes after reload',
   {timeout: 90000},
   async t => {
-    if (
-      !(await access(pi).then(
-        () => true,
-        () => false
-      ))
-    ) {
-      t.skip('requires the optional bundled Pi runtime');
+    try {
+      await access(pi);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      t.skip('缺少可选 Pi 运行库，可先运行 npm run pi:install');
       return;
     }
     const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), 'office-project-ui-')));
@@ -144,7 +142,7 @@ test(
     }
     assert.match(log, /可以在本地工作台创建 Agent/);
     const origin = log.match(/本机工作台 (http:\/\/127\.0\.0\.1:\d+)/)[1];
-    browser = await chromium.launch({executablePath: process.env.CHROMIUM_EXECUTABLE_PATH});
+    browser = await launchOfficeBrowser();
     const page = await browser.newPage({viewport: {width: 1240, height: 840}});
     page.setDefaultTimeout(15000);
     const errors = [];

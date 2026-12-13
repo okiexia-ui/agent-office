@@ -7,6 +7,7 @@ import {createBriefingPanel} from './briefings.js';
 import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
+import {showLegacyServiceNotice} from './legacy-service-notice.js';
 import {readPiSetup} from './pi-model-setup.js';
 import {connectLocalEvents, createStreamStore, syncStreamingMessages} from './message-stream.js';
 import {
@@ -23,6 +24,21 @@ import {
 const $ = selector => document.querySelector(selector);
 const localConfig = await readLocalConfig();
 const localMode = localConfig?.mode;
+if (localMode === 'local') showLegacyServiceNotice(localConfig.legacyServices);
+if (localMode === 'local') {
+  const trigger = $('#open-trace');
+  trigger.hidden = false;
+  let open;
+  trigger.onclick = async () => {
+    try {
+      open ??= import('./trace-view.js').then(m => m.mountTraceView());
+      (await open)();
+    } catch {
+      open = null;
+      toast('无法打开链路与额度，请刷新后重试。');
+    }
+  };
+}
 const draftKey = 'agent-office-workspace-drafts-live';
 let state = {agents: [], tasks: [], activities: []},
   current = new URLSearchParams(location.search).get('agent') || 'group';
@@ -1805,6 +1821,9 @@ async function enterOffice() {
       if (!people().some(a => a.id === owner)) throw Error();
       await selectConversation(owner);
       await panel.project({taskId: session.id});
+      const turnId = query.get('turn');
+      if (session.turns?.some(t => t.id === turnId))
+        document.getElementById('tb-turn-' + turnId)?.scrollIntoView({block: 'center'});
     } catch {
       toast('这个项目会话暂时无法打开。');
     }

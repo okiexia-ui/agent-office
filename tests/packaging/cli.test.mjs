@@ -7,6 +7,7 @@ import path from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
+import {gunzipSync} from 'node:zlib';
 
 const exec = promisify(execFile);
 const root = path.resolve(import.meta.dirname, '../..');
@@ -15,6 +16,28 @@ function npmCommand(name, args) {
   if (!windows) return [name, args];
   const bin = path.join(path.dirname(process.execPath), 'node_modules/npm/bin', name + '-cli.js');
   return [process.execPath, [bin, ...args]];
+}
+
+// Windows tar cannot read the package's non-ASCII file names, so unpack the npm tarball here.
+async function untar(file, dest) {
+  const data = gunzipSync(await readFile(file));
+  const text = (start, length) => data.toString('utf8', start, start + length).replace(/\0.*$/s, '');
+  let next;
+  for (let at = 0; at + 512 <= data.length && data[at];) {
+    const size = parseInt(text(at + 124, 12).trim() || '0', 8);
+    const type = String.fromCharCode(data[at + 156] || 48);
+    const body = data.subarray(at + 512, at + 512 + size);
+    const prefix = text(at + 345, 155);
+    const name = next ?? (prefix ? prefix + '/' : '') + text(at, 100);
+    next = undefined;
+    if (type === 'x') next = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString('utf8'))?.[1];
+    else if (type === '0' || type === '\0') {
+      const target = path.join(dest, name);
+      await mkdir(path.dirname(target), {recursive: true});
+      await writeFile(target, body);
+    }
+    at += 512 + Math.ceil(size / 512) * 512;
+  }
 }
 
 async function pack(cwd, dest, env) {
@@ -117,7 +140,7 @@ test('offline npx opens the packaged 3D office and preserves members and tasks a
 
   // Make the earlier installation from the shipped files. Only its npm version differs.
   // This tests a cache-replacing package upgrade without requiring a published prerelease.
-  await exec('tar', ['-xzf', current.file, '-C', dir]);
+  await untar(current.file, dir);
   const source = path.join(dir, 'package');
   const manifest = path.join(source, 'package.json');
   const meta = JSON.parse(await readFile(manifest, 'utf8'));

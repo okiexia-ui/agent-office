@@ -1,9 +1,11 @@
 import {Problem, str, id} from './validation.js';
 import {BRIEFING_TOOLS, callBriefingTool, failBriefingTask} from './briefings.js';
 import {DESKS, assignSeats} from '../public/layout.js';
+import {MAX_MEMBERS, MAX_TASKS, MEMBER_LIMIT_MESSAGE} from '../public/limits.js';
 import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
+import {SCHEMA_VERSION} from './schema-version.js';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '3.0.0';
@@ -155,7 +157,7 @@ export const TOOLS = [
         agent_id: agentId,
         request_id: idField,
         content: textField('Work discussion message', 4000),
-        mentions: {type: 'array', items: agentId, maxItems: 16},
+        mentions: {type: 'array', items: agentId, maxItems: MAX_MEMBERS},
         reply_to: idField,
         task_id: idField
       },
@@ -177,6 +179,7 @@ export const TOOLS = [
 export function seedState() {
   return {
     version: 1,
+    schemaVersion: SCHEMA_VERSION,
     revision: 0,
     mode: 'live',
     agents: [
@@ -211,6 +214,11 @@ function member(s, agentId) {
   const a = s.agents.find(a => a.id === agentId);
   if (!a) throw new Problem('Agent not found. Register the Agent first.', 404);
   return a;
+}
+function addMember(s, agentId) {
+  if (s.agents.length >= MAX_MEMBERS) throw new Problem(MEMBER_LIMIT_MESSAGE, 409);
+  s.agents = assignSeats([...s.agents, {id: agentId, status: 'resting', completed: 0, lastSeen: null}]);
+  return s.agents.at(-1);
 }
 function task(s, taskId) {
   const t = s.tasks.find(t => t.id === taskId);
@@ -247,7 +255,7 @@ async function snapshot(env) {
   if (!object) {
     const state = seedState();
     if (env.PI_OFFICE) state.agents = [];
-    return {state, etag: null};
+    return {state: normalizeState(state), etag: null};
   }
   return {state: normalizeState(await object.json()), etag: object.etag};
 }
@@ -277,8 +285,11 @@ export async function setManagedAgentEnabled(env, agentId, enabled, profile) {
   if (typeof enabled !== 'boolean') throw new Problem('Invalid enabled flag.');
   id(agentId, 'agent_id');
   await mutate(env, state => {
-    const agent = state.agents.find(a => a.id === agentId);
-    if (!agent) return NO_CHANGE;
+    let agent = state.agents.find(a => a.id === agentId);
+    if (!agent) {
+      if (!profile) return NO_CHANGE;
+      agent = addMember(state, agentId);
+    }
     const name = str(profile?.name ?? agent.name, 'name', 24);
     const role = str(profile?.role ?? agent.role, 'role', 80);
     const model = pick(profile?.model ?? agent.model, MODELS, 'model');
@@ -356,11 +367,8 @@ export async function setOfficeMemberProfile(env, agentId, profile) {
     let agent = s.agents.find(a => a.id === agentId);
     if (!agent) {
       if (!builtin) throw new Problem('找不到这位成员，请让它先连接办公室。', 404);
-      if (s.agents.length >= DESKS.length) throw new Problem('办公室工位已满。', 409);
-      agent = {id: agentId, model: 'Pi', completed: 0, status: 'resting', lastSeen: null};
-      s.agents.push(agent);
-      s.agents = assignSeats(s.agents);
-      agent = member(s, agentId);
+      agent = addMember(s, agentId);
+      agent.model = 'Pi';
     }
     if (builtin && profile.starting) Object.assign(agent, {lastSeen: null, status: 'resting'});
     if (!builtin) {
@@ -528,8 +536,8 @@ async function postChannel(env, authorId, input) {
   const requestId = id(input.requestId, 'requestId'),
     content = str(input.content, 'content', authorId === null ? 2000 : 4000);
   const requested = input.mentions ?? [];
-  if (!Array.isArray(requested) || requested.length > 16)
-    throw new Problem('mentions must contain at most 16 Agent IDs.');
+  if (!Array.isArray(requested) || requested.length > MAX_MEMBERS)
+    throw new Problem(`mentions must contain at most ${MAX_MEMBERS} Agent IDs.`);
   const requestedMentions = [...new Set(requested.map(value => id(value, 'mention')))].sort();
   const replyTo = input.replyTo == null ? null : id(input.replyTo, 'replyTo'),
     requestedTask = input.taskId == null ? null : id(input.taskId, 'taskId');
@@ -685,25 +693,20 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
   const result = await mutate(env, s => {
     if (name === 'office_register_agent') {
       const existing = s.agents.find(x => x.id === a.agent_id);
-      if (!existing && s.agents.length >= 16) throw new Problem('Office capacity is 16 members.', 409);
-      const displayName = str(a.name ?? existing?.name ?? a.agent_id, 'name', 24);
-      const model = pick(a.model ?? existing?.model ?? 'Hermes', MODELS, 'model');
+      const agent = existing || addMember(s, a.agent_id);
+      const displayName = str(a.name ?? agent.name ?? a.agent_id, 'name', 24);
+      const model = pick(a.model ?? agent.model ?? 'Hermes', MODELS, 'model');
       const role = str(
-        a.role ??
-          (existing?.role === '等待 Hermes 连接' ? '自主执行与协作伙伴' : existing?.role) ??
-          '自主执行与协作伙伴',
+        a.role ?? (agent.role === '等待 Hermes 连接' ? '自主执行与协作伙伴' : agent.role) ?? '自主执行与协作伙伴',
         'role',
         80
       );
-      const agent = existing || {id: a.agent_id, status: 'resting', completed: 0, lastSeen: null};
       const firstConnection = !agent.lastSeen;
       if (!agent.officeProfile) Object.assign(agent, {name: displayName, role});
       agent.model = model;
       present(agent);
-      if (!existing) s.agents.push(agent);
       if (firstConnection) activity(s, agent.name, '已连接到办公室');
-      s.agents = assignSeats(s.agents);
-      return {agent: s.agents.find(x => x.id === agent.id), ...inbox(s, agent.id), ...channelInbox(s, agent.id)};
+      return {agent, ...inbox(s, agent.id), ...channelInbox(s, agent.id)};
     }
     if (name === 'office_heartbeat') {
       const agent = member(s, a.agent_id);
@@ -764,7 +767,7 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         return {task: previous};
       }
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
-      if (s.tasks.length >= 200) throw new Problem('Task capacity is 200.', 409);
+      if (s.tasks.length >= MAX_TASKS) throw new Problem(`Task capacity is ${MAX_TASKS}.`, 409);
       const t = {
         id: 'task_' + requestId.slice(0, 59),
         requestId,
@@ -860,11 +863,11 @@ export function validateReplacement(input, current) {
     !Array.isArray(input.agents) ||
     !Array.isArray(input.tasks) ||
     !Array.isArray(input.activities) ||
-    input.agents.length > 16 ||
-    input.tasks.length > 200 ||
+    input.tasks.length > MAX_TASKS ||
     input.activities.length > 40
   )
     throw new Problem('Invalid office data.');
+  if (input.agents.length > MAX_MEMBERS) throw new Problem(MEMBER_LIMIT_MESSAGE, 409);
   if (current.agents.some(a => (a.managedDisabled || a.officeProfile) && !input.agents.some(next => next?.id === a.id)))
     throw new Problem('这位成员的档案已保存在办公室，请在成员设置中管理。', 409);
   for (const briefing of current.briefings || []) {

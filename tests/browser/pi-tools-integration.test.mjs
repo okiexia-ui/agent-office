@@ -40,7 +40,7 @@ test(
       await access(pi);
     } catch (error) {
       if (error.code === 'ENOENT') {
-        t.skip('bundled Pi is optional; run npm run pi:install first');
+        t.skip('缺少可选 Pi 运行库，可先运行 npm run pi:install');
         return;
       }
       throw error;

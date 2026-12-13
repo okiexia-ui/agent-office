@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import test from 'node:test';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {callTool} from '../../worker/index.js';
@@ -65,10 +65,7 @@ test(
       await server.close();
       await fs.rm(dir, {recursive: true, force: true});
     });
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-      args: ['--enable-unsafe-swiftshader']
-    });
+    browser = await launchOfficeBrowser();
     const page = await browser.newPage({viewport: {width: 1140, height: 740}});
     page.setDefaultTimeout(12000);
     const errors = [];
@@ -130,10 +127,7 @@ test('a new office explains an offline Pi instead of asking for a first member',
     await server.close();
     await fs.rm(dir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1140, height: 740}});
   page.setDefaultTimeout(12000);
   const errors = [];
@@ -171,10 +165,7 @@ test('the chat shows who is writing a reply, and only to messages still waiting'
     await server.close();
     await fs.rm(dir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1140, height: 740}});
   page.setDefaultTimeout(12000);
   await page.goto(server.url + '/?agent=writer');
@@ -215,10 +206,7 @@ test('office tasks are dispatched and followed in the same office, and old task 
     await server.close();
     await fs.rm(dir, {recursive: true, force: true});
   });
-  browser = await chromium.launch({
-    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-    args: ['--enable-unsafe-swiftshader']
-  });
+  browser = await launchOfficeBrowser();
   const page = await browser.newPage({viewport: {width: 1140, height: 740}});
   page.setDefaultTimeout(12000);
   const errors = [];
