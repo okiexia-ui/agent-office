@@ -107,9 +107,15 @@ body.night #trace-view {
   margin-bottom: 12px;
 }
 #trace-slot-count {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
   color: var(--muted);
   font-size: 0.875rem;
   text-wrap: pretty;
+}
+#trace-slot-count span {
+  white-space: nowrap;
 }
 #trace-attention {
   background: var(--notice-bg);
@@ -279,6 +285,7 @@ body.night #trace-view {
   #trace-slot-count {
     font-size: 0.8rem;
     line-height: 1.65;
+    gap: 0 10px;
   }
   #trace-attention {
     padding: 10px 11px;

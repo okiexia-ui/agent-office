@@ -126,7 +126,7 @@ export function mountTraceView() {
     const signature = JSON.stringify(data);
     if (signature === slotSignature) return;
     slotSignature = signature;
-    byId('trace-slot-count').textContent =
+    const running =
       '执行中 ' +
       data.running +
       ' / ' +
@@ -135,12 +135,12 @@ export function mountTraceView() {
       data.coding +
       ' / ' +
       data.settings.codingSlots +
-      '） · 排队 ' +
-      data.queued +
-      ' · 暂缓 ' +
-      data.held +
-      ' · 待确认 ' +
-      data.confirmation;
+      '）';
+    byId('trace-slot-count').replaceChildren(
+      ...[running, '排队 ' + data.queued, '暂缓 ' + data.held, '待确认 ' + data.confirmation].map(label =>
+        el('span', label)
+      )
+    );
     const jobs = [...data.tasks].sort((a, b) => priority[a.state] - priority[b.state]);
     const first = jobs.find(t => t.state === 'confirmation' || t.state === 'held');
     const focus = document.activeElement;
@@ -201,7 +201,11 @@ export function mountTraceView() {
     const focused = detail.contains(document.activeElement) ? document.activeElement : null;
     const meta = el(
       'small',
-      [row.archived ? '已归档' : '', statuses[row.status] || row.status, date(row.updatedAt)]
+      [
+        row.archived ? '已归档' : '',
+        steps[frame]?.status === row.status ? '' : statuses[row.status] || row.status,
+        steps[frame]?.at === row.updatedAt ? '' : date(row.updatedAt)
+      ]
         .filter(Boolean)
         .join(' · ')
     );
@@ -282,7 +286,8 @@ export function mountTraceView() {
     if (row.kind === 'goal' && row.id.startsWith('goal-'))
       link('查看目标', '/?' + new URLSearchParams({coordinator: row.id.slice(5)}));
     const footer = el('div', null, 'trace-footer');
-    footer.append(controls, links, meta);
+    footer.append(controls, links);
+    if (meta.textContent) footer.append(meta);
     detail.replaceChildren(current, footer);
     if (focused && focused !== detail) {
       const equivalent = [...detail.querySelectorAll('button,a')].find(

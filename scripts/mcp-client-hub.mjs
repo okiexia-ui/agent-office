@@ -23,7 +23,7 @@ const FORBIDDEN_HEADERS = new Set(['host', 'content-length', 'transfer-encoding'
 const INITIALIZE_PARAMS = {
   protocolVersion: '2025-11-25',
   capabilities: {},
-  clientInfo: {name: 'agent-office', version: '3.0.0'}
+  clientInfo: {name: 'agent-office', version: '3.0.1'}
 };
 
 class HubError extends Error {

@@ -127,17 +127,7 @@ time,
 .brand-icon {
   height: 35px;
   width: 35px;
-  border: 1px solid var(--green);
-  border-radius: 11px;
-  font-size: 22px;
-  line-height: 30px;
-  color: var(--green);
-  padding: 0 4px;
-  letter-spacing: -7px;
-}
-.brand-icon span {
-  position: relative;
-  top: 5px;
+  display: block;
 }
 .studio-tagline {
   font-size: 0.75rem;
@@ -1526,9 +1516,6 @@ body.night .inline-error {
   .brand-icon {
     width: 29px;
     height: 29px;
-    font-size: 19px;
-    line-height: 25px;
-    border-radius: 9px;
   }
   .studio-actions {
     gap: 9px;
@@ -4115,4 +4102,25 @@ body.reduce-transparency :is(.float, .camera-dock, .scene-top) {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   background: var(--surface);
+}
+
+@media (max-width: 360px) {
+  .studio-bar {
+    gap: 6px;
+    padding: 0 9px;
+  }
+  .studio-actions {
+    gap: 5px;
+  }
+  .wordmark {
+    gap: 6px;
+    font-size: 17px;
+  }
+  .connect-trigger {
+    padding-inline: 6px;
+    white-space: nowrap;
+  }
+  .connect-trigger span {
+    display: none;
+  }
 }
