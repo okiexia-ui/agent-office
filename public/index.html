@@ -23,7 +23,7 @@
 <body class="unified-office">
   <a class="skip" href="#composer-input">跳到消息输入框</a>
   <header class="studio-bar">
-    <a class="wordmark" href="./"><span class="brand-icon" aria-hidden="true">a<span>o</span></span><span>agent<b>office</b></span></a>
+    <a class="wordmark" href="./"><img class="brand-icon" width="35" height="35" src="./icons/icon.svg" alt=""><span>agent<b>office</b></span></a>
 
     <div class="studio-actions"><span id="sync-status" role="status">正在连接</span><button id="open-trace" type="button" aria-haspopup="dialog" class="trace-trigger" hidden>链路与额度</button><button id="install-app" class="install-trigger" type="button" hidden>安装应用</button><button id="theme-toggle" aria-label="切换深色模式" title="切换深色模式">◐</button><button id="connect-button" class="connect-trigger"><span aria-hidden="true">＋</span> 连接伙伴</button></div>
   </header>
@@ -120,14 +120,23 @@
 
   <dialog id="trace-view" aria-labelledby="trace-heading">
     <header class="trace-head"><h2 id="trace-heading">链路与额度</h2><form method="dialog"><button aria-label="关闭链路与额度">关闭</button></form></header>
-    <section id="trace-slots" hidden aria-label="共享执行位"><h3>执行位</h3><p id="trace-slot-count" role="status"></p><ul id="trace-slot-holds"></ul>
+    <section id="trace-slots" hidden aria-label="共享执行位">
+      <p id="trace-slot-count" role="status"></p>
+      <div id="trace-attention" hidden></div>
+    </section>
+    <section aria-labelledby="trace-history-heading">
+      <div class="trace-history-head"><h3 id="trace-history-heading">执行链路</h3>
+        <label id="trace-select-label" hidden><select id="trace-select" aria-label="选择执行记录"></select></label>
+      </div>
+      <p class="trace-note" id="trace-note" role="status"></p>
+      <div id="trace-detail" tabindex="-1"></div>
+    </section>
+    <section aria-label="本机额度" id="trace-quota"></section>
+    <section id="trace-management" hidden aria-label="任务与设置">
+      <details id="trace-queue"><summary id="trace-queue-label">全部任务</summary><ul id="trace-slot-holds"></ul></details>
       <details><summary>执行位设置</summary><form id="trace-slot-settings"><label>执行位总数 <input name="slots" type="number" min="1" max="32" required></label>
         <label>重型编程上限 <input name="codingSlots" type="number" min="0" max="32" required></label>
-        <button type="submit">保存设置</button><span id="trace-slot-note" role="status"></span></form></details></section>
-    <section aria-label="本机额度" id="trace-quota"></section>
-    <section aria-labelledby="trace-history-heading"><h3 id="trace-history-heading">执行链路</h3>
-      <p class="trace-note" id="trace-note" role="status"></p><label id="trace-select-label" hidden>记录 <select id="trace-select"></select></label>
-      <div id="trace-detail"></div>
+        <button type="submit">保存设置</button><span id="trace-slot-note" role="status"></span></form></details>
     </section>
   </dialog>
   <dialog id="connect-dialog" class="connect-dialog"><header><h2>把伙伴带进工作台</h2><button id="close-connect" aria-label="关闭连接指南">×</button></header><p>用已运行的 Agent 连接办公室，消息、执行步骤和 Visual 会出现在这里。</p><label for="mcp-address">MCP 地址</label><div class="copy-row"><input id="mcp-address" readonly><button id="copy-mcp">复制</button></div><ol><li>在 Agent 客户端添加这个 MCP 服务，并完成站点登录或服务认证。</li><li>使用稳定的 Agent ID 登记，然后持续读取私聊与群聊。</li><li>提交真实回复，汇报执行步骤，发布可视化成果。</li></ol><div class="capability-grid"><span>私聊与群聊</span><span>任务与在线状态</span><span>图表 / 表格 / 文档</span><span>交互 HTML / 执行步骤</span></div><p class="muted">当前通过外部 Agent 执行。添加一个名字不会启动模型；这里也不会继承 ChatGPT 的订阅或已连接工具。</p><details id="connection-config"><summary>查看 MCP 配置</summary><pre id="connection-code"></pre><a href="./hermes-setup.txt" download>下载 Hermes 接入说明</a></details></dialog>

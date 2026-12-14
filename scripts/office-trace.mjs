@@ -28,7 +28,8 @@ function boardRows(state, legacy) {
     rows.set(t.id, {
       id: 'task-' + t.id,
       kind: 'task',
-      title: t.requestId?.startsWith('hf_msg_') ? '私聊派单' : label(t.title, '看板任务'),
+      title:
+        t.source === 'private_chat' || t.requestId?.startsWith('hf_msg_') ? '私聊派单' : label(t.title, '看板任务'),
       status: t.status,
       updatedAt: time(t.updatedAt || t.completedAt || t.failedAt || t.startedAt || t.createdAt || t.created),
       steps: [],
@@ -56,7 +57,8 @@ function boardRows(state, legacy) {
 // Archived board tasks (scripts/task-archive.mjs) replay from the links saved when they left the board.
 function archivedRow(t) {
   const links = t.links || {};
-  const title = t.requestId?.startsWith('hf_msg_') ? '私聊派单' : label(t.title, '看板任务');
+  const title =
+    t.source === 'private_chat' || t.requestId?.startsWith('hf_msg_') ? '私聊派单' : label(t.title, '看板任务');
   const steps = [
     ...list(links.steps).map(s => step(s.title, [], s.agentName || s.agentId, s.status, s.createdAt)),
     ...list(links.handoffs).flatMap(m =>
@@ -148,7 +150,7 @@ function goalRow(g) {
     const closed = typeof r.passed === 'boolean';
     steps.push(
       step(
-        label(t.title, '执行') + ' · 第 ' + r.attempt + ' 次',
+        (g.source === 'private_chat' ? '执行' : label(t.title, '执行')) + ' · 第 ' + r.attempt + ' 次',
         from,
         r.agent,
         r.artifact ? 'completed' : closed ? 'failed' : t.status,
@@ -163,12 +165,13 @@ function goalRow(g) {
     }
   }
   if (!steps.length) {
-    for (const h of list(g.history)) steps.push(step(h.message, [], 'Coordinator', g.status, h.at));
+    for (const h of list(g.history))
+      steps.push(step(g.source === 'private_chat' ? '私聊任务' : h.message, [], 'Coordinator', g.status, h.at));
   }
   return {
     id: 'goal-' + g.id,
     kind: 'goal',
-    title: label(g.goal, '协作目标'),
+    title: g.source === 'private_chat' ? '私聊任务' : label(g.goal, '协作目标'),
     status: g.status,
     updatedAt: time(g.updated_at),
     steps: steps.sort((a, b) => a.at - b.at),

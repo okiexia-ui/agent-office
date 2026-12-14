@@ -65,15 +65,16 @@ export function mountTaskHistory(root, {openTrace, members = () => []} = {}) {
   );
   root.hidden = false;
 
-  let items = [],
+  let nextCursor = null,
+    items = [],
     total = 0,
     controller,
     timer;
-  function params(offset) {
+  function params(cursor) {
     const query = new URLSearchParams();
     for (const [key, value] of new FormData(form)) if (value) query.set(key, String(value));
     query.set('limit', '30');
-    query.set('offset', String(offset));
+    if (cursor) query.set('cursor', cursor);
     return query;
   }
   function card(t) {
@@ -106,27 +107,34 @@ export function mountTaskHistory(root, {openTrace, members = () => []} = {}) {
       )
     );
   }
-  async function load(offset = 0) {
+  async function load(cursor = null) {
     controller?.abort();
-    controller = new AbortController();
+    const active = (controller = new AbortController());
+    more.disabled = true;
     try {
-      const res = await fetch('/api/local/tasks?' + params(offset), {signal: controller.signal, cache: 'no-store'});
+      const res = await fetch('/api/local/tasks?' + params(cursor), {signal: active.signal, cache: 'no-store'});
       const data = await res.json().catch(() => ({}));
+      if (active.signal.aborted) return;
       if (!res.ok) throw Error(data.error || '任务检索暂时不可用。');
-      items = offset ? [...items, ...data.items] : data.items;
+      const known = new Set(cursor ? items.map(i => i.id) : []);
+      const batch = data.items.filter(i => !known.has(i.id));
+      items = cursor ? [...items, ...batch] : batch;
+      nextCursor = data.nextCursor;
       total = data.total;
       summary.textContent =
         '共 ' +
         total +
         ' 项' +
         (data.archivedCount ? '（看板 ' + data.liveCount + ' 项，归档 ' + data.archivedCount + ' 项）' : '');
-      list.replaceChildren(
-        ...(items.length ? items.map(card) : [el('p', {className: 'v3-empty', textContent: '没有找到匹配的任务。'})])
-      );
-      more.hidden = items.length >= total;
+      if (!cursor) list.replaceChildren();
+      if (!items.length) list.append(el('p', {className: 'v3-empty', textContent: '没有找到匹配的任务。'}));
+      else list.append(...batch.map(card));
+      more.hidden = !nextCursor;
     } catch (error) {
-      if (error.name === 'AbortError') return;
+      if (active.signal.aborted || error.name === 'AbortError') return;
       summary.textContent = error.message;
+    } finally {
+      if (controller === active) more.disabled = false;
     }
   }
   function refreshMembers() {
@@ -139,14 +147,17 @@ export function mountTaskHistory(root, {openTrace, members = () => []} = {}) {
   }
   form.onsubmit = event => {
     event.preventDefault();
+    clearTimeout(timer);
     void load();
   };
   form.oninput = () => {
     clearTimeout(timer);
+    controller?.abort();
+    more.hidden = true;
     timer = setTimeout(load, 250);
   };
   member.onfocus = refreshMembers;
-  more.onclick = () => load(items.length);
+  more.onclick = () => load(nextCursor);
   refreshMembers();
   void load();
 }

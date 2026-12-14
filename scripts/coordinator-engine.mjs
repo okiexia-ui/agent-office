@@ -946,6 +946,7 @@ export async function openCoordinator({
                       ...input.task,
                       id: input.task?.id || w.id,
                       key: op.id,
+                      traceId: 'goal-' + w.id,
                       owner: member?.id || input.task?.agent,
                       title: input.task?.title || w.goal,
                       goal: w.goal,
@@ -984,6 +985,13 @@ export async function openCoordinator({
     return scanPromise;
   }
   return {
+    // Resolve a private message across restarts without exposing request ids on the HTTP API.
+    privateOrders: async ids =>
+      new Map(
+        (await load()).workflows
+          .filter(w => w.source === 'private_chat' && ids.has(w.request_id))
+          .map(w => [w.request_id, currentView(w)])
+      ),
     list: async () =>
       (await load()).workflows.map(w => {
         const view = currentView(w);

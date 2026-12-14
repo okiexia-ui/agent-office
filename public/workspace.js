@@ -4,7 +4,6 @@ import {mentionedAgents} from './channel.js';
 import {codingActivity, codingEngine, sceneRoster} from './coding-activity.js';
 import {escapeHTML as esc, VISUAL_KINDS, visualBody, isolatedDocument, visualDownload} from './visual-renderer.js';
 import {createBriefingPanel} from './briefings.js';
-import {createCoordinatorPanel} from './coordinator.js';
 import {createMemberPanel} from './member-panel.js';
 import {onLoopback, readLocalConfig} from './local-mode.js';
 import {showLegacyServiceNotice} from './legacy-service-notice.js';
@@ -24,7 +23,16 @@ import {
 const $ = selector => document.querySelector(selector);
 const localConfig = await readLocalConfig();
 const localMode = localConfig?.mode;
-if (localMode === 'local') showLegacyServiceNotice(localConfig.legacyServices);
+if (localMode === 'local') {
+  showLegacyServiceNotice(localConfig.legacyServices);
+  if (localConfig.intakePause) {
+    const warning = document.createElement('p');
+    warning.className = 'legacy-services-notice';
+    warning.setAttribute('role', 'alert');
+    warning.textContent = '私聊接单已暂停。' + localConfig.intakePause + '。请确认旧服务已停用，再重启 Agent Office。';
+    $('#legacy-services-notice').before(warning);
+  }
+}
 if (localMode === 'local') {
   const trigger = $('#open-trace');
   trigger.hidden = false;
@@ -695,13 +703,21 @@ function messageMarkup(m, list, linked) {
               : '已保存 · 等待回复'
           : 'Agent 回复';
   const id = esc(m.id);
+  const goal = current !== 'group' && !user && m.privateGoal;
+  const goalId = goal && /^[A-Za-z0-9_-]{1,80}$/.test(goal.id) ? goal.id : '';
+  const orderActions = goalId
+    ? `<a class="result-link" href="/?coordinator=${goalId}">${goal.status === 'awaiting_approval' ? '查看计划并批准' : '查看协作目标'}</a>` +
+      (['delivered', 'awaiting_acceptance'].includes(goal.status)
+        ? `<a class="result-link" href="/api/coordinator/goals/${goalId}/delivery" download>下载私聊成果</a>`
+        : '')
+    : '';
   const btn = (attr, text, extra = '') =>
     `<button type="button" class="message-action-btn${extra}" ${attr}="${id}">${text}</button>`;
   const actions =
     !user && !m.localStatus
       ? `<div class="message-actions" role="group" aria-label="消息操作">${current === 'group' ? btn('data-quote', '引用') : ''}${btn('data-copy-msg', '复制')}${btn('data-retry-prompt', '重试')}${localConfig?.memory ? btn('data-remember', '记住', ' message-remember') : ''}</div>`
       : '';
-  return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${id}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${user && !m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${id}" aria-label="存入团队记忆">记住</button>` : ''}${user && current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${id}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(m.content, state.agents)}</div>${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}${actions}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
+  return `<article class="message ${user ? 'user' : 'agent'} ${current === 'group' ? 'group-message' : ''}" data-message="${id}"><div class="message-meta">${user ? '<strong>你</strong>' : `<button class="message-person" data-private="${esc(a?.id || m.authorId || m.agentId || '')}" aria-label="与 ${esc(name)} 私聊">${avatar(a)}<strong>${esc(name)}</strong></button><span class="speaker-role">你的伙伴</span>`}<time>${time(m.createdAt)}</time>${user && !m.localStatus && localConfig?.memory ? `<button class="message-remember" data-remember="${id}" aria-label="存入团队记忆">记住</button>` : ''}${user && current === 'group' && !m.localStatus ? `<button class="message-reply" data-quote="${id}" aria-label="回复 ${esc(name)}">↩</button>` : ''}</div>${m.replyPreview ? `<blockquote>${esc(m.replyPreview.authorName)}：${esc(m.replyPreview.content)}</blockquote>` : ''}<div class="message-body">${highlightedMessage(goalId ? m.content.replace(/\n+(?:请在工作台批准|完整交付)：https?:\/\/[^\s]+$/, '') : m.content, state.agents)}</div>${orderActions}${results.map(v => `<button class="result-link" data-visual="${esc(v.id)}">${esc(v.title)}<span>查看${VISUAL_KINDS[v.kind]} ↗</span></button>`).join('')}${actions}<div class="message-state"><span>${stateText}</span>${m.localStatus === 'failed' ? `<button data-retry="${esc(m.requestId)}">重试</button>` : ''}</div></article>`;
 }
 // Bring the log's messages in line with the list, keyed by message id. Messages whose markup is
 // unchanged keep their elements, so reading position, selection and focus survive a new message.
@@ -1178,7 +1194,27 @@ async function deliver(message, scope) {
   }
 }
 const officeTabs = ['results', 'tasks', 'workflows'];
-const coordinatorPanel = localMode === 'local' && localConfig.coordinator === true ? createCoordinatorPanel(api) : null;
+// Keep the planner and its templates out of the chat/office entry bundle.
+let planner;
+const coordinatorPanel =
+  localMode === 'local' && localConfig.coordinator === true
+    ? {
+        async refresh() {
+          let panel;
+          try {
+            planner ??= import('./coordinator.js').then(m =>
+              m.createCoordinatorPanel(api, initialLink.searchParams.get('coordinator'))
+            );
+            panel = await planner;
+          } catch {
+            planner = null;
+            toast('无法加载工作流，请重新打开。');
+            return;
+          }
+          return panel.refresh();
+        }
+      }
+    : null;
 const workflowViews = coordinatorPanel ? ['coordinator', 'briefings'] : ['briefings'];
 selectedWorkflow = workflowViews[0];
 function openOfficeTab(tab) {

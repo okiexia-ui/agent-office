@@ -15,14 +15,20 @@ All office data stays on your machine, backed by zero-dependency `node:sqlite` t
 Install [Node.js](https://nodejs.org) 22.19 or newer, then download the Mac App or CLI package from [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest).
 
 - **Apple Silicon Mac App**: Open the `.dmg`, drag `Agent Office.app` into Applications, and launch it. On first launch, pick or create a dedicated folder inside `Documents` and confirm it as your workspace.
-- **CLI**: Download `okiexia-ui-agent-office-3.0.0.tgz` and run the commands below. The chosen workspace is remembered after the first run, so subsequent launches only need `agent-office`.
+- **CLI** — Use the filename of the downloaded package in the example below. To build 3.0.1 from this checkout, run `npm ci` and `npm pack` first. The chosen workspace is remembered after the first run, so subsequent launches only need `agent-office`.
 
 ```sh
-npm install --global ./okiexia-ui-agent-office-3.0.0.tgz
+npm install --global ./okiexia-ui-agent-office-3.0.1.tgz
 agent-office --workspace "$HOME/Documents/Agent Office"
 ```
 
 The CLI opens your browser at <http://127.0.0.1:3080/> (or the port printed in your terminal). Press `Ctrl+C` to stop the server. On first visit, use **One-Click Team Presets** from the welcome prompt or `•••` menu to spin up a 2–3 agent team immediately, or open the **30s Case Replay** to step through a complete read-only delivery flow without modifying local data.
+
+### Private delivery and task history
+
+- In a local office, send a direct message to **Harness**. Approve plans involving external actions or MCP members from the reply. The same reply updates with a download link after review. The intake service keeps the result out of the shared channel.
+- **Trace and quota** shows work that needs confirmation first. Jump to its recorded steps, expand the queue or adjust the shared execution slots. A stale quota shows the time of the last successful reading.
+- Open **Tasks** to search and replay both live and archived tasks. The app backs up older offices and reconciles the migrated data. [Archive and search details in Chinese](docs/iteration-3/task-archive.md)
 
 ### Workspace & Office Data
 

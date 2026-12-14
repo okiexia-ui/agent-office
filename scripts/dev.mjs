@@ -328,6 +328,7 @@ export async function startOfficeServer({
   mcpHub,
   memory,
   legacyServices,
+  intakePause,
   readQuota,
   scheduler,
   quota,
@@ -352,7 +353,8 @@ export async function startOfficeServer({
     handoff,
     mcpHub,
     memory,
-    legacyServices
+    legacyServices,
+    intakePause
   );
   const server = http.createServer(
     createOfficeRequestHandler({
@@ -377,6 +379,7 @@ export async function startOfficeServer({
   const url = `http://127.0.0.1:${server.address().port}`;
   return {
     url,
+    saveGoalReply: (args, meta) => backend.saveGoalReply(args, meta, scheduler),
     setAgentEnabled: backend.setAgentEnabled,
     setMemberProfile: backend.setMemberProfile,
     setMemberSeat: backend.setMemberSeat,

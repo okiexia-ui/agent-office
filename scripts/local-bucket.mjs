@@ -41,6 +41,7 @@ export async function localBucket(dir) {
 
   return {
     head,
+    supportsLockedBody: true,
     async get(key) {
       const file = await fs.open(fileFor(key), 'r').catch(missingFile);
       if (!file) return null;
@@ -62,7 +63,9 @@ export async function localBucket(dir) {
           if (condition.etagDoesNotMatch === '*' && current) return null;
         }
         const file = fileFor(key);
-        await fs.writeFile(file + '.tmp', String(body));
+        // Run local archive writes after checking the etag, not during an optimistic read.
+        const content = typeof body === 'function' ? body() : body;
+        await fs.writeFile(file + '.tmp', String(content));
         await fs.rename(file + '.tmp', file);
         return head(key);
       });

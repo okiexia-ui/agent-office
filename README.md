@@ -15,10 +15,10 @@
 安装 [Node.js](https://nodejs.org) 22.19 或更新版本，再从 [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest) 下载 Mac App 或命令行安装包。
 
 - **在 Apple 芯片 Mac 上**，打开 `.dmg`，将 `Agent Office.app` 拖到「应用程序」，双击打开。在首次出现的选择器中，选择或新建「文稿」里的一个专用文件夹，点「使用这个工作区」。
-- **通过命令行启动**，下载 `okiexia-ui-agent-office-3.0.0.tgz`，在下载目录运行下面的命令。第一次启动会记住所选工作区，之后直接运行 `agent-office` 即可。
+- **通过命令行启动**，下载对应版本的 `.tgz` 文件，在下载目录运行下面的命令。示例使用 3.0.1，请按实际文件名替换。也可在这份源码目录运行 `npm ci` 和 `npm pack` 生成安装包。第一次启动会记住所选工作区，之后直接运行 `agent-office` 即可。
 
 ```sh
-npm install --global ./okiexia-ui-agent-office-3.0.0.tgz
+npm install --global ./okiexia-ui-agent-office-3.0.1.tgz
 agent-office --workspace "$HOME/Documents/Agent Office"
 ```
 
@@ -46,6 +46,12 @@ CLI 会打开浏览器。默认地址是 <http://127.0.0.1:3080/>，自定义端
 - **Coordinator 协作目标**：打开「目标与流程 → 协作目标」（或直接点击 3D 场景中的**看板墙**），选用 4 套工作流模板（自由目标、代码改造与自测、结构化调研简报、版本发布说明）或直接写一句话目标，设置总 token 预算及可选的工作区项目目录（`project_path`）。Coordinator 生成 JSON 任务图，支持 `text`、`project`（直接读写项目文件）和 `mcp`（派发给外部 MCP 成员）三种执行模式；批准后按依赖接力，并在 3D 办公室中实时绘制交接、审核与返工连线。程序会自动校验产物（含 `file_exists`、`file_contains` 和真实运行的 `auto_project_test` / `npm test`），再由不同模型的成员独立验收。全部通过后即可查看终稿、点「验收并交付」并下载 Markdown。[Coordinator 运行与接口](docs/WORKSPACE.md#coordinator-目标)
 - **每日晨报**：在「目标与流程 → 每日晨报」点「排一期晨报」，选择本期截止时间以及选题、编排、审核和投递成员。每次审核对应一个稿件版本，投递失败可单独重派，取得渠道回执后才计为送达。[晨报接入与重试](docs/WORKSPACE.md#晨报)
 - **派单队列**：点 3D 工位可查看成员正在执行、排队和待验收的任务，点「继续派单」即可安排新工作。
+
+### 私聊交付、链路与任务历史
+
+- 在本机办公室向 **Harness** 发私聊。包含对外操作或外部 MCP 步骤的计划需要人工批准。点「查看计划并批准」可以打开对应目标。任务通过验收后，从原会话的同一张回复卡下载成果。接单服务不会把回复转发到群聊。
+- 打开 **链路与额度**，先查看待确认或暂缓的任务。点「查看执行步骤」定位相关记录。展开「全部任务」检查队列，或在「执行位设置」调整并发数。额度提供方查询失败时会显示原因，沿用旧读数时会标出上次成功的时间。
+- 在 **任务 → 任务历史与检索** 查找已归档的任务。打开历史记录可回放执行步骤。升级前程序会备份旧办公室并核对迁移结果。[归档、分页与恢复说明](docs/iteration-3/task-archive.md)
 
 ### 从源码启动
 

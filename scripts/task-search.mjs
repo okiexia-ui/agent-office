@@ -24,8 +24,14 @@ export function parseDateBound(value, end = false) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!match) throw new SearchError('日期格式应为 YYYY-MM-DD。');
   const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  if (Number.isNaN(date.getTime())) throw new SearchError('日期格式应为 YYYY-MM-DD。');
-  return end ? date.getTime() + 86_400_000 - 1 : date.getTime();
+  if (
+    date.getFullYear() !== Number(match[1]) ||
+    date.getMonth() !== Number(match[2]) - 1 ||
+    date.getDate() !== Number(match[3])
+  )
+    throw new SearchError('日期格式应为 YYYY-MM-DD。');
+  if (end) date.setDate(date.getDate() + 1);
+  return date.getTime() - (end ? 1 : 0);
 }
 
 export function parseTaskFilters(params) {
@@ -43,15 +49,26 @@ export function parseTaskFilters(params) {
     if (!Number.isSafeInteger(n) || n < 0) throw new SearchError(name + ' 需要是非负整数。');
     return Math.min(n, max);
   };
+  const cursor = params.get('cursor');
+  let after = null;
+  if (cursor) {
+    const match = /^(-?\d{1,16}):([A-Za-z0-9_-]{1,128})$/.exec(cursor);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) throw new SearchError('分页位置无效。');
+    after = {updatedAt: Number(match[1]), id: match[2]};
+  }
+  const from = parseDateBound(params.get('from')),
+    to = parseDateBound(params.get('to'), true);
+  if (from !== null && to !== null && from > to) throw new SearchError('开始日期不能晚于结束日期。');
   return {
+    after,
     q: (params.get('q') || '').trim().slice(0, 200),
     status: pick('status', TASK_RECORD_STATUSES),
     source: pick('source', TASK_SOURCES),
     member,
-    from: parseDateBound(params.get('from')),
-    to: parseDateBound(params.get('to'), true),
+    from,
+    to,
     limit: Math.max(1, number('limit', 50, MAX_PAGE)),
-    offset: number('offset', 0, 1_000_000)
+    offset: after ? 0 : number('offset', 0, Number.MAX_SAFE_INTEGER)
   };
 }
 
@@ -70,7 +87,7 @@ function matches(view, {q, status, source, member, from, to}) {
   return [view.title, view.goal, view.outputs].join('\n').toLowerCase().includes(q.toLowerCase());
 }
 
-const newestFirst = (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || String(a.id).localeCompare(String(b.id));
+const newestFirst = (a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 export function createTaskSearch({stateDir, archive = null, readState} = {}) {
   const loadState = readState || (async () => JSON.parse(await readFile(path.join(stateDir, 'state.json'), 'utf8')));
@@ -88,15 +105,21 @@ export function createTaskSearch({stateDir, archive = null, readState} = {}) {
     const s = await state();
     const tasks = Array.isArray(s.tasks) ? s.tasks.filter(t => typeof t?.id === 'string') : [];
     const live = tasks.map(t => liveView(s, t)).filter(view => matches(view, filters));
-    const window = filters.offset + filters.limit;
+    // No more than live.length rows can precede an archive record on the merged board.
+    // Skip the guaranteed prefix in SQLite. Keep one extra record for the next cursor.
+    const {after, offset, limit} = filters;
+    const tail = after ? live.filter(t => newestFirst(t, after) > 0) : live;
+    const skip = Math.max(0, offset - tail.length),
+      start = offset - skip;
     const archived = archive
-      ? archive.search({...filters, exclude: tasks.map(t => t.id), limit: window})
+      ? archive.search({...filters, exclude: tasks.map(t => t.id), offset: skip, limit: start + limit + 1})
       : {items: [], total: 0};
-    const items = [...live, ...archived.items.map(({card, ...view}) => view)]
-      .sort(newestFirst)
-      .slice(filters.offset, window);
+    const merged = [...tail, ...archived.items.map(({card, ...view}) => view)].sort(newestFirst);
+    const items = merged.slice(start, start + limit),
+      last = items.at(-1);
     return {
       items,
+      nextCursor: last && merged.length > start + limit ? (last.updatedAt || 0) + ':' + last.id : null,
       total: live.length + archived.total,
       liveCount: tasks.length,
       archivedCount: archive ? archive.count() : 0

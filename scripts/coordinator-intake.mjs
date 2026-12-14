@@ -1,7 +1,7 @@
 // Private-chat orders to the Harness seat become Coordinator goals inside this app process,
 // replacing Harness 2.16's mac_bridge.py polling and launchd service (migration-gap.md, step 3).
 // Each user message maps to one goal through an idempotent request_id; the message gets a
-// single reply once there is something to say: waiting for approval, delivered or failed.
+// single private reply card that follows approval, execution and delivery.
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -36,7 +36,8 @@ function finalTasks(goal) {
 }
 function resultText(goal, link) {
   const parts = finalTasks(goal).map(t => '【' + t.title + '】\n' + (t.artifact || ''));
-  return clip('已完成，全部任务通过独立验收。\n\n' + parts.join('\n\n') + (link ? '\n\n完整交付：' + link : ''));
+  const suffix = link ? '\n\n完整交付：' + link : '';
+  return clip('已完成，全部任务通过独立验收。\n\n' + parts.join('\n\n'), 3899 - suffix.length) + suffix;
 }
 
 const run = (file, args) => new Promise(resolve => execFile(file, args, {timeout: 5000}, error => resolve(!error)));
@@ -65,6 +66,7 @@ export async function legacyHarnessRunning({
 
 export function createPrivateChatIntake({
   officeCall,
+  saveGoalReply,
   coordinator,
   scheduler,
   agentId = INTAKE_AGENT_ID,
@@ -82,17 +84,14 @@ export function createPrivateChatIntake({
     again = false,
     stopped = false,
     paused = '';
-  const announced = new Set(),
-    woken = new Set();
+  const woken = new Set();
   const delivering = new Map();
   const lifetime = new AbortController();
   async function recoverDelivery(row) {
     const lease = row.lease || row.lostLease;
-    const channel = row.id.startsWith('hf_done_');
-    const {messages = []} = await officeCall(channel ? 'office_get_channel_messages' : 'office_get_messages', {
-      agent_id: agentId,
-      ...(channel && {after_sequence: 0})
-    });
+    // Receipts created by the retired channel path are never redelivered.
+    if (row.id.startsWith('hf_done_')) return;
+    const {messages = []} = await officeCall('office_get_messages', {agent_id: agentId});
     const receipt = messages.find(m => m.requestId === row.id);
     if (receipt)
       await scheduler.recoverEvidence(row.key, lease.id, {complete: true, receipt: receipt.id, output: receipt.id});
@@ -104,8 +103,9 @@ export function createPrivateChatIntake({
   };
   const goalLink = goal => link('/?coordinator=' + encodeURIComponent(goal.id));
   const deliveryLink = goal => link('/api/coordinator/goals/' + encodeURIComponent(goal.id) + '/delivery');
-  function deliver(tool, args, authoritativeGoal) {
-    if (!scheduler) return officeCall(tool, args);
+  function deliver(args, meta) {
+    const send = () => (meta && saveGoalReply ? saveGoalReply(args, meta) : officeCall('office_reply_message', args));
+    if (!scheduler) return send();
     const key = 'delivery/' + args.request_id;
     if (delivering.has(key) || scheduler.get(key)?.status === 'done') return;
     const job = (async () => {
@@ -123,12 +123,13 @@ export function createPrivateChatIntake({
           source: 'private_chat',
           owner: agentId,
           title: '私聊结果投递',
-          goal: authoritativeGoal || args.content.slice(0, 80)
+          goal: '更新私聊任务状态',
+          traceId: meta && 'goal-' + meta.id
         },
         async ({recordEvidence}) => {
           let result;
           try {
-            result = await officeCall(tool, args);
+            result = await send();
           } catch (error) {
             throw Object.assign(error, {confirmation: true});
           }
@@ -145,50 +146,61 @@ export function createPrivateChatIntake({
       .finally(() => delivering.delete(key));
     delivering.set(key, job);
   }
-  const reply = (message, content) =>
-    deliver('office_reply_message', {
-      agent_id: agentId,
-      message_id: message.id,
-      request_id: replyId(message.id),
-      content: clip(content)
-    });
+  const reply = (message, content, goal) => {
+    const legacyId = replyId(message.id);
+    const meta = goal && {id: goal.id, revision: goal.revision, status: goal.status, legacyId};
+    return deliver(
+      {
+        agent_id: agentId,
+        message_id: message.id,
+        request_id: meta ? legacyId + '_' + meta.revision : legacyId,
+        content: clip(content)
+      },
+      meta
+    );
+  };
 
-  async function respond(message, goal) {
+  async function respond(message, goal, prior) {
+    if (prior?.privateGoal?.revision >= goal.revision) return;
+    if (prior && !prior.privateGoal && prior.requestId !== replyId(message.id)) return;
     const link = goalLink(goal);
     if (goal.status === 'awaiting_approval')
       return reply(
         message,
-        '计划已生成，等待批准。' + (goal.reason ? goal.reason : '') + (link ? '\n请在工作台批准：' + link : '')
+        '计划已生成，等待批准。' + (goal.reason || '') + (link ? '\n请在工作台批准：' + link : ''),
+        goal
       );
     if (goal.status === 'awaiting_acceptance' || goal.status === 'delivered')
-      return reply(message, resultText(goal, deliveryLink(goal)));
+      return reply(message, resultText(goal, deliveryLink(goal)), goal);
     if (goal.status === 'needs_attention')
-      return reply(message, '这项工作需要你处理：' + (goal.reason || '请到工作台查看。') + (link ? '\n' + link : ''));
-  }
-
-  // A goal that first waited for approval already used its one reply; its result goes to the channel.
-  async function announce(goal) {
-    if (announced.has(goal.id)) return;
-    if (!['awaiting_acceptance', 'delivered'].includes(goal.status)) return;
-    if (!goal.history?.some(h => h.event === 'awaiting_approval')) return;
-    await deliver('office_post_channel_message', {
-      agent_id: agentId,
-      request_id: 'hf_done_' + goal.id.replace(/-/g, '').slice(0, 32),
-      content: resultText(goal, deliveryLink(goal))
-    });
-    if (!scheduler || scheduler.get('delivery/hf_done_' + goal.id.replace(/-/g, '').slice(0, 32))?.status === 'done')
-      announced.add(goal.id);
+      return reply(
+        message,
+        '这项工作需要你处理：' + (goal.reason || '请到工作台查看。') + (link ? '\n' + link : ''),
+        goal
+      );
+    if (prior && goal.status === 'running' && prior.privateGoal?.status !== 'running')
+      return reply(message, '计划已批准，正在执行。完成后会在此处更新结果。', goal);
   }
 
   async function pass() {
-    let pending;
+    let messages;
     try {
-      ({messages: pending = []} = await officeCall('office_get_messages', {agent_id: agentId, pending_only: true}));
+      ({messages = []} = await officeCall('office_get_messages', {agent_id: agentId}));
     } catch {
-      return; // No Harness seat in this office: nothing to take.
+      return;
     }
-    for (const message of pending) {
-      if (message.role !== 'user' || message.agentId !== agentId || message.replyId) continue;
+    const orders = messages.filter(m => m.role === 'user' && m.agentId === agentId);
+    const byId = new Map(messages.map(m => [m.id, m]));
+    const ids = new Set(orders.map(m => intakeRequestId(m.id)));
+    const goals = ids.size && coordinator.privateOrders ? await coordinator.privateOrders(ids) : new Map();
+    for (const message of orders) {
+      if (message.replyId) {
+        const prior = byId.get(message.replyId);
+        const goal = goals.get(intakeRequestId(message.id));
+        if (prior && goal && prior.agentId === agentId && prior.replyTo === message.id)
+          await respond(message, goal, prior).catch(onError);
+        continue;
+      }
       const text = String(message.content || '').trim();
       try {
         if (HELP.has(text)) {
@@ -202,12 +214,14 @@ export function createPrivateChatIntake({
         // create() returns the existing goal for a request_id, so redelivery never duplicates work.
         let goal;
         try {
-          goal = await coordinator.create({
-            goal: text,
-            token_budget: tokenBudget,
-            request_id: intakeRequestId(message.id),
-            source: 'private_chat'
-          });
+          goal =
+            goals.get(intakeRequestId(message.id)) ??
+            (await coordinator.create({
+              goal: text,
+              token_budget: tokenBudget,
+              request_id: intakeRequestId(message.id),
+              source: 'private_chat'
+            }));
         } catch (error) {
           if (error.status >= 400 && error.status < 500) {
             await reply(message, '暂时无法接单：' + error.message);
@@ -225,10 +239,6 @@ export function createPrivateChatIntake({
         if (!stopped) onError(error);
       }
     }
-    for (const goal of (await coordinator.list()).filter(g => g.source === 'private_chat'))
-      await announce(goal).catch(error => {
-        if (!stopped) onError(error);
-      });
   }
 
   function poll() {

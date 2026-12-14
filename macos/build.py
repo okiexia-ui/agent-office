@@ -69,12 +69,19 @@ def write_runtime(resources):
 
 
 def write_icon(destination, temp):
-    source = ROOT / "public/icons/icon-512.png"
+    # Keep the full-resolution artwork and leave the standard 100-pixel margin for the Dock.
+    # Render directly from the vector so the large Mac icon is independent of the web PNG palette.
+    art = (ROOT / "public/icons/icon.svg").read_text()
+    svg = temp / "Dock.svg"
+    svg.write_text(art.replace('viewBox="0 0 128 128"', 'viewBox="-15.534 -15.534 159.068 159.068"'))
+    source = temp / "icon-1024.png"
+    subprocess.run(["sips", "-s", "format", "png", str(svg), "--out", str(source)],
+                   check=True, stdout=subprocess.DEVNULL)
     records = []
     for pixels, kind in [(16, b"icp4"), (32, b"icp5"), (64, b"icp6"), (128, b"ic07"),
-                         (256, b"ic08"), (512, b"ic09")]:
+                         (256, b"ic08"), (512, b"ic09"), (1024, b"ic10")]:
         image = source
-        if pixels != 512:
+        if pixels != 1024:
             image = temp / f"icon-{pixels}.png"
             subprocess.run(["sips", "-z", str(pixels), str(pixels), str(source), "--out", str(image)],
                            check=True, stdout=subprocess.DEVNULL)

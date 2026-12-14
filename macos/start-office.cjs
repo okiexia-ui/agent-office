@@ -154,6 +154,7 @@ async function launchOffice({
     .filter(Boolean)
     .join('\n');
   if (protectionNote) await fs.appendFile(path.join(support, 'office.log'), protectionNote + '\n', {mode: 0o600});
+  if (protection.status === 'newer' || protection.reconcile?.code === 1) throw new Error(protection.warning);
   const warning = protection.warning ? {warning: protection.warning} : {};
   if (env.OFFICE_MODEL_FILE) env.OFFICE_MODEL_FILE = path.resolve(configRoot, env.OFFICE_MODEL_FILE);
   for (const key of ['OFFICE_PI_BIN', 'OFFICE_LLAMA_BIN', 'CHROMIUM_EXECUTABLE_PATH']) {

@@ -1,4 +1,8 @@
 import test from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
+import {callTool, createWorker} from '../worker/index.js';
+import {MemoryBucket} from './memory-bucket.mjs';
+import {openOfficeScheduler} from '../scripts/office-scheduler.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -139,11 +143,17 @@ function fakeOffice(messages) {
     calls,
     async officeCall(name, args) {
       calls.push([name, args]);
-      if (name === 'office_get_messages') return {messages: messages.filter(m => !m.replyId).map(m => ({...m}))};
+      if (name === 'office_get_messages') return {messages: messages.map(m => ({...m}))};
       if (name === 'office_reply_message') {
         const parent = messages.find(m => m.id === args.message_id);
         parent.replyId = 'reply-' + parent.id;
-        return {message: {id: parent.replyId, content: args.content}};
+        let message = messages.find(m => m.id === parent.replyId);
+        if (!message) {
+          message = {id: parent.replyId, role: 'agent', agentId: parent.agentId, replyTo: parent.id};
+          messages.push(message);
+        }
+        Object.assign(message, {requestId: args.request_id, content: args.content, privateGoal: args.meta});
+        return {message};
       }
       if (name === 'office_post_channel_message') return {message: {id: 'c1'}};
       throw new Error('unexpected ' + name);
@@ -164,6 +174,7 @@ test('intake turns each private message into one goal and replies once it waits 
   const intake = createPrivateChatIntake({
     officeCall: office.officeCall,
     coordinator: engine,
+    saveGoalReply: (args, meta) => office.officeCall('office_reply_message', {...args, meta}),
     baseUrl: () => 'http://127.0.0.1:3080',
     wake: () => wakes++,
     legacyCheck: async () => ''
@@ -199,16 +210,19 @@ test('intake turns each private message into one goal and replies once it waits 
   assert.match(byMessage['m-safe'], /\/api\/coordinator\/goals\/[\w-]+\/delivery/);
   assert.equal(replies().length, 4);
 
-  // After manual approval the result goes to the channel, once.
+  // After approval the same private card advances to the result, without posting to the channel.
   const waiting = (await engine.list()).find(g => g.status === 'awaiting_approval');
   await engine.act(waiting.id, {action: 'approve', revision: waiting.revision, plan_version: waiting.plan_version});
   await engine.tick();
   await intake.poll();
   await intake.poll();
   const posts = office.calls.filter(([name]) => name === 'office_post_channel_message');
-  assert.equal(posts.length, 1);
-  assert.match(posts[0][1].content, /result n1/);
-  assert.equal(replies().length, 4);
+  assert.equal(posts.length, 0);
+  assert.equal(replies().length, 5);
+  const cards = messages.filter(m => m.replyTo === 'm-deploy');
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].privateGoal.id, waiting.id);
+  assert.match(cards[0].content, /result n1/);
 });
 
 test('intake reports a goal it cannot create and stays quiet without a Harness seat', async t => {
@@ -266,4 +280,100 @@ test('intake pauses while Harness 2.16 still takes orders', async t => {
     await legacyHarnessRunning({platform: 'darwin', uid: 501, harnessDir: dir, exec: async () => false}),
     ''
   );
+});
+
+test('manual approval across restarts advances one private card and never sends results to the channel', async t => {
+  const env = {BUCKET: new MemoryBucket(), OFFICE_LOCAL: true};
+  const officeCall = (name, args) => callTool(name, args, env);
+  const agent_id = 'harness';
+  await officeCall('office_register_agent', {agent_id, name: 'Harness'});
+  const worker = createWorker();
+  const submit = () =>
+    worker.fetch(
+      new Request('https://office.test/api/chat', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({agentId: agent_id, requestId: 'private-approval', content: '整理后部署到测试环境'})
+      }),
+      env
+    );
+  const result = await submit();
+  assert.equal(result.status, 201);
+  const parent = (await result.json()).message;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-private-delivery-'));
+  const errors = [],
+    updates = [];
+  const engine = await engineWith(t, async () => nodes(1));
+  let intake, scheduler;
+  async function restart() {
+    await intake?.stop();
+    scheduler?.close();
+    scheduler = openOfficeScheduler({dir, onError: e => errors.push(e.message)});
+    intake = createPrivateChatIntake({
+      coordinator: engine,
+      scheduler,
+      officeCall,
+      agentId: agent_id,
+      legacyCheck: async () => '',
+      saveGoalReply: (args, privateGoal) => {
+        updates.push({args, privateGoal});
+        return callTool('office_reply_message', args, env, {privateGoal});
+      },
+      onError: e => errors.push(e.message),
+      baseUrl: () => 'http://127.0.0.1:3080'
+    });
+    await intake.start();
+  }
+  t.after(async () => {
+    await intake?.stop();
+    scheduler?.close();
+    await fs.rm(dir, {recursive: true, force: true});
+  });
+  async function current(status) {
+    for (let i = 0; i < 150; i++) {
+      const {messages} = await officeCall('office_get_messages', {agent_id});
+      const card = messages.find(m => m.replyTo === parent.id);
+      if (card?.privateGoal?.status === status && scheduler.get('delivery/' + card.requestId)?.status === 'done') {
+        assert.equal(messages.length, 2);
+        assert.equal(messages[0].replyId, card.id);
+        return card;
+      }
+      assert.deepEqual(errors, []);
+      await delay(10);
+    }
+    assert.fail('No private receipt for ' + status);
+  }
+  await restart();
+  await engine.tick();
+  await intake.poll();
+  const waiting = await current('awaiting_approval');
+  assert.match(waiting.content, /等待批准/);
+  const [goal] = await engine.list();
+  await restart();
+  await engine.act(goal.id, {action: 'approve', revision: goal.revision, plan_version: goal.plan_version});
+  await intake.poll();
+  assert.equal((await current('running')).id, waiting.id);
+  await engine.tick();
+  await restart();
+  const final = await current('awaiting_acceptance');
+  assert.equal(final.id, waiting.id);
+  assert.match(final.content, /result n1/);
+  assert.ok(final.content.includes('/goals/' + goal.id + '/delivery'));
+  assert.equal((await (await submit()).json()).message.id, parent.id);
+  await Promise.all([intake.poll(), intake.poll()]);
+  const {args, privateGoal} = updates[0];
+  const stale = await callTool('office_reply_message', args, env, {privateGoal});
+  assert.equal(stale.message.content, final.content);
+  await assert.rejects(
+    officeCall('office_reply_message', {...args, request_id: 'public-overwrite', privateGoal}),
+    /Unknown argument/
+  );
+  await assert.rejects(
+    officeCall('office_reply_message', {...args, request_id: 'public-overwrite'}),
+    /already has a reply/
+  );
+  assert.equal(updates.length, 3);
+  assert.equal((await engine.list()).length, 1);
+  assert.deepEqual((await officeCall('office_get_channel_messages', {agent_id})).messages, []);
+  assert.deepEqual(errors, []);
 });
