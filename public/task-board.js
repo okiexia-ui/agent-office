@@ -6,7 +6,8 @@ const FILTERS = [['all', '全部'], ...Object.entries(TASK_STAGES)];
 export const TASK_ORDER = {active: 0, reviewing: 1, blocked: 2, queued: 3, paused: 4, failed: 5, done: 6};
 
 function queueOrder(a, b) {
-  return (b.priority === 'high') - (a.priority === 'high') || a.created - b.created;
+  const weight = {urgent: 2, high: 1, normal: 0};
+  return weight[b.priority] - weight[a.priority] || a.created - b.created;
 }
 
 export function boardOrder(a, b) {
@@ -41,14 +42,15 @@ export function assigneeOptions(state) {
   });
 }
 
-export function taskActions(status, busy = false) {
+export function taskActions(status, busy = false, confirmation = false) {
   if (status === 'failed' || status === 'done') return [];
   const actions = [];
   if (status === 'blocked' || status === 'paused' || status === 'reviewing') {
     const labels = {blocked: '解除阻塞', paused: '继续', reviewing: '退回执行'};
-    if (!busy) actions.push(['resume', labels[status]]);
+    if (!busy) actions.push(['resume', confirmation ? '确认继续执行' : labels[status]]);
   } else actions.push(['pause', '暂停']);
-  if (status !== 'blocked') actions.push(['complete', status === 'reviewing' ? '验收通过' : '标记完成']);
+  if (status !== 'blocked' || confirmation)
+    actions.push(['complete', status === 'reviewing' ? '验收通过' : '标记完成']);
   return actions;
 }
 
@@ -140,13 +142,13 @@ export function taskCards(state, {filter = 'all', avatar, esc}) {
           ? ''
           : a?.managedDisabled
             ? '<span class="task-note">成员已停用，在它的「设置」里启用后继续。</span>'
-            : taskActions(t.status, busy.has(t.agentId))
+            : taskActions(t.status, busy.has(t.agentId), t.status === 'blocked' && t.result?.includes('待确认'))
                 .map(
                   ([action, label]) =>
                     `<button type="button" data-task-action="${action}" data-task-id="${esc(t.id)}">${label}</button>`
                 )
                 .join('');
-      return `<article class="task-item is-${esc(t.status)}"><div class="task-item-top"><span class="task-stage">${TASK_STAGES[t.status] || esc(t.status)}</span>${t.priority === 'high' ? '<span class="task-priority">优先</span>' : ''}<time>${when(t)}</time></div><h3>${esc(t.title)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ''}${
+      return `<article class="task-item is-${esc(t.status)}"><div class="task-item-top"><span class="task-stage">${TASK_STAGES[t.status] || esc(t.status)}</span>${t.priority === 'urgent' ? '<span class="task-priority">紧急</span>' : t.priority === 'high' ? '<span class="task-priority">优先</span>' : ''}<time>${when(t)}</time></div><h3>${esc(t.title)}</h3>${t.description ? `<p>${esc(t.description)}</p>` : ''}${
         !taskFinished(t) && t.status !== 'queued'
           ? `<div class="task-progress" role="progressbar" aria-label="进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progress}"><i style="width:${progress}%"></i></div>`
           : ''

@@ -37,6 +37,8 @@
     "scripts/local.mjs",
     "scripts/local-cli.mjs",
     "scripts/office-quota.mjs",
+    "scripts/office-scheduler.mjs",
+    "scripts/office-lease.mjs",
     "scripts/office-trace.mjs",
     "scripts/local-events.mjs",
     "scripts/legacy-harness-services.mjs",

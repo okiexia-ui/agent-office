@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {validateCoordinatorCheck} from './coordinator-checks.mjs';
+import {dispatchOrder} from './office-scheduler.mjs';
 
 const MAX_BUDGET = 10_000_000;
 const MAX_PLAN_CALLS = 3;
@@ -292,6 +293,9 @@ function makePlan(raw, w, members) {
 }
 
 export async function openCoordinator({
+  scheduler,
+  onScheduleChange,
+  planningMember,
   dir,
   members,
   plan,
@@ -392,14 +396,16 @@ export async function openCoordinator({
     w.inflight.push(op);
     event(
       w,
-      kind + '_started',
-      kind === 'plan'
-        ? 'Coordinator 正在生成任务图。'
-        : kind === 'execute'
-          ? '成员开始执行任务。'
-          : kind === 'check'
-            ? '正在进行程序检查。'
-            : '独立模型开始验收。',
+      scheduler ? 'queued' : kind + '_started',
+      scheduler
+        ? '已加入共享执行队列。'
+        : kind === 'plan'
+          ? 'Coordinator 正在生成任务图。'
+          : kind === 'execute'
+            ? '成员开始执行任务。'
+            : kind === 'check'
+              ? '正在进行程序检查。'
+              : '独立模型开始验收。',
       {task_id: op.task_id, member: op.member_id, limit}
     );
     return op;
@@ -439,9 +445,10 @@ export async function openCoordinator({
     w.reason = '';
     event(w, 'approved', message);
   }
-  const create = async ({goal, token_budget, request_id, project_path, source = 'goal'} = {}) => {
+  const create = async ({goal, token_budget, request_id, project_path, source = 'goal', priority = 'normal'} = {}) => {
     goal = nonempty(goal, '目标', 8000);
     if (!SOURCES.has(source)) invalid('未知的目标来源。');
+    if (!['normal', 'high', 'urgent'].includes(priority)) invalid('优先级无效。');
     integer(token_budget, 'token_budget', MAX_BUDGET);
     if (request_id !== undefined) request_id = nonempty(request_id, 'request_id', 128);
     let rawProjectPath = null;
@@ -478,6 +485,7 @@ export async function openCoordinator({
       const w = {
         id: randomUUID(),
         request_id,
+        priority,
         source,
         max_tasks: source === 'private_chat' ? PRIVATE_CHAT_MAX_TASKS : GOAL_MAX_TASKS,
         goal,
@@ -542,6 +550,7 @@ export async function openCoordinator({
     return mutate(rows => {
       const w = lookup(rows, id);
       if (w.status === 'planning' || w.status === 'replanning') {
+        if (w.inflight.length) return;
         if (!coordinatorReadiness(roster).ready) {
           attention(w, '请配置使用不同模型的执行成员和独立验收成员。');
           return [];
@@ -554,7 +563,7 @@ export async function openCoordinator({
         }
         w.plan_calls++;
         const op = reserve(w, 'plan', limit);
-        return [
+        const batch = [
           {
             op,
             input: {
@@ -571,10 +580,13 @@ export async function openCoordinator({
             }
           }
         ];
+        if (scheduler) op.input = batch[0].input;
+        return batch;
       }
       if (w.status !== 'running') return;
       const failed = w.tasks.find(t => t.status === 'failed');
       if (failed) {
+        if (w.inflight.length) return;
         replan(w, failed.title + '：' + failed.feedback);
         return [];
       }
@@ -591,7 +603,7 @@ export async function openCoordinator({
           event(w, 'ready', '所有前置任务均已成功。', {task_id: t.id});
         }
       const batch = [],
-        busy = new Set();
+        busy = new Set(w.inflight.map(op => op.member_id));
       let projectBusy = w.inflight.some(op => {
         const inflightTask = w.tasks.find(x => x.id === op.task_id);
         if (!inflightTask) return false;
@@ -602,6 +614,7 @@ export async function openCoordinator({
       // Review work already produced before starting additional work. One job per member per wave.
       // At most one mode === 'project' execution (or project disk check) runs at a time per goal.
       for (const t of w.tasks.filter(t => t.status === 'reviewing').concat(w.tasks.filter(t => t.status === 'ready'))) {
+        if (w.inflight.some(op => op.task_id === t.id)) continue;
         const checking = t.status === 'reviewing' && !t.check_result;
         if (checking) {
           const projectCheck = t.checks?.some(c => PROJECT_CHECK_TYPES.has(c.type));
@@ -649,7 +662,7 @@ export async function openCoordinator({
         if (evaluating) {
           t.reviewer = member.id;
         } else {
-          t.status = 'running';
+          t.status = scheduler ? 'ready' : 'running';
           t.attempts++;
           t.artifact = null;
           t.check_result = null;
@@ -681,6 +694,7 @@ export async function openCoordinator({
       }
       if (!batch.length && !w.inflight.length && !w.tasks.some(t => t.status === 'failed'))
         attention(w, '当前计划无法调度，请检查依赖与成员。');
+      if (scheduler) for (const {op, input} of batch) op.input = input;
       return batch;
     });
   }
@@ -691,6 +705,14 @@ export async function openCoordinator({
       const usage = op.kind === 'check' ? 0 : error ? error.usage : result?.usage;
       if (!settle(w, op, usage, error?.usageEstimated)) return;
       const t = w.tasks.find(t => t.id === op.task_id);
+      if (error?.confirmation) {
+        if (t) {
+          t.status = 'blocked';
+          t.feedback = error.message;
+        }
+        attention(w, error.message);
+        return true;
+      }
       // Other calls already reserved in this wave may still return valid outputs after a provider overrun.
       if (Number.isSafeInteger(usage) && usage > op.limit) {
         if (t) {
@@ -776,12 +798,20 @@ export async function openCoordinator({
           event(w, 'interrupted', why, {task_id: op.task_id, reserved_tokens: op.limit});
           if (w.status === 'needs_attention') continue;
           if (op.kind === 'plan') planFailure(w, why);
-          else if (op.kind === 'execute')
-            failTask(
-              w,
-              w.tasks.find(t => t.id === op.task_id),
-              why
-            );
+          else if (op.kind === 'execute') {
+            const task = w.tasks.find(t => t.id === op.task_id);
+            const attempt = task.records.at(-1);
+            if (attempt?.artifact && attempt.attempt === task.attempts && attempt.execution_model) {
+              Object.assign(task, {
+                artifact: attempt.artifact,
+                execution_model: attempt.execution_model,
+                status: 'reviewing'
+              });
+            } else {
+              task.status = 'blocked';
+              attention(w, why + '请核对已有文件和回执，本次执行待确认。');
+            }
+          }
           // Non-mutating checks and independent reviews can resume against the same persisted artifact.
         }
       return recovered || undefined;
@@ -829,11 +859,148 @@ export async function openCoordinator({
       await unlock();
     }
   }
+  // Each goal can add ready nodes while another goal is queued or waiting for a provider.
+  // Persist the reservation and its exact input together. On restart the same operation
+  // rejoins its lease, including a result saved just before the domain commit.
+  const executing = new Map();
+  let scanPromise,
+    scanAgain = false;
+  function scheduledTick() {
+    if (signal.aborted) return Promise.resolve();
+    scanAgain = true;
+    if (scanPromise) return scanPromise;
+    scanPromise = (async () => {
+      do {
+        scanAgain = false;
+        for (const w of (await load()).workflows.sort(dispatchOrder)) {
+          if (!['planning', 'replanning', 'running'].includes(w.status)) continue;
+          const roster = await members();
+          const reserved = w.inflight.filter(op => !executing.has(op.id)).map(op => ({op, input: op.input}));
+          if (reserved.some(job => !job.input)) {
+            // Pre-lease versions did not record whether this process had already written.
+            await mutate(rows => {
+              const current = lookup(rows, w.id);
+              for (const {op} of reserved.filter(job => !job.input)) {
+                settle(current, op, undefined);
+                const node = current.tasks.find(t => t.id === op.task_id);
+                if (node) node.status = 'blocked';
+              }
+              attention(current, '上次运行中断，请核对已有成果和回执。待确认。');
+              return true;
+            });
+            continue;
+          }
+          const batch = await nextBatch(w.id, roster);
+          if (batch && !batch.length && !w.inflight.length) scanAgain = true;
+          for (const {op, input} of [...reserved, ...(batch || [])]) {
+            if (executing.has(op.id) || signal.aborted) continue;
+            const work = (async () => {
+              let result, error;
+              const fn = {plan, execute, check, review}[op.kind];
+              const delegated = op.kind === 'execute' && input.task?.mode === 'mcp';
+              const invoke = async ({signal}) => {
+                if (!delegated) {
+                  await mutate(rows => {
+                    const goal = lookup(rows, w.id);
+                    const active = goal.inflight.find(entry => entry.id === op.id);
+                    if (!active) throw Error('任务已结束。');
+                    if (active.startedAt) return;
+                    active.startedAt = now();
+                    if (op.kind === 'execute') {
+                      const node = goal.tasks.find(t => t.id === op.task_id);
+                      node.status = 'running';
+                      node.records.at(-1).at = active.startedAt;
+                    }
+                    event(goal, op.kind + '_started', '已领取执行位。', {
+                      task_id: op.task_id,
+                      member: op.member_id,
+                      limit: op.limit
+                    });
+                    return true;
+                  });
+                  onScheduleChange?.();
+                }
+                signal.throwIfAborted();
+                return fn({...input, operationId: op.id, signal});
+              };
+              try {
+                if (delegated) {
+                  scheduler.boardAssignment('task_' + op.id, {
+                    owner: input.member.id,
+                    source: w.source === 'private_chat' ? 'private_chat' : 'coordinator',
+                    title: input.task.title,
+                    goal: w.goal,
+                    priority: w.priority || 'normal'
+                  });
+                  // The external member claims the actual board card. Its waiting parent uses no slot.
+                  const card = scheduler.get('board/task_' + op.id);
+                  if (card?.confirmation) throw Object.assign(Error(card.reason), {confirmation: true});
+                  result =
+                    card?.status === 'done' && card.output
+                      ? {value: card.output, modelKey: op.modelKey, usage: 1}
+                      : await invoke({signal});
+                } else {
+                  const member = op.kind === 'plan' ? planningMember?.(roster) : input.member;
+                  result = await scheduler.run(
+                    {
+                      ...input.task,
+                      id: input.task?.id || w.id,
+                      key: op.id,
+                      owner: member?.id || input.task?.agent,
+                      title: input.task?.title || w.goal,
+                      goal: w.goal,
+                      priority: w.priority,
+                      source: w.source === 'private_chat' ? 'private_chat' : 'coordinator',
+                      createdAt: w.created_at,
+                      dependencies: [],
+                      provider: member?.kind === 'cli' ? member.id : member?.modelKey,
+                      heavy: input.task?.mode === 'project' && op.kind === 'execute'
+                    },
+                    invoke,
+                    {signal}
+                  );
+                }
+              } catch (e) {
+                if (signal.aborted) return;
+                const card = delegated && scheduler.get('board/task_' + op.id);
+                error = card?.confirmation ? Object.assign(Error(card.reason), {confirmation: true}) : e;
+              }
+              if (!signal.aborted) await complete(w.id, op, result, error, roster);
+            })().finally(() => {
+              executing.delete(op.id);
+              if (!signal.aborted) {
+                onScheduleChange?.();
+                scheduledTick().catch(console.error);
+              }
+            });
+            executing.set(op.id, work);
+            work.catch(console.error);
+          }
+        }
+      } while (scanAgain && !signal.aborted);
+    })().finally(() => {
+      scanPromise = null;
+    });
+    return scanPromise;
+  }
   return {
-    list: async () => (await load()).workflows.map(currentView),
+    list: async () =>
+      (await load()).workflows.map(w => {
+        const view = currentView(w);
+        if (scheduler)
+          for (const op of w.inflight) {
+            const node = view.tasks.find(t => t.id === op.task_id);
+            if (!node) continue;
+            const key = node.mode === 'mcp' && op.kind === 'execute' ? 'board/task_' + op.id : op.id;
+            node.dispatchStatus = scheduler.get(key)?.status || 'queued';
+            if (op.kind === 'execute') node.status = node.dispatchStatus === 'active' ? 'running' : 'ready';
+          }
+        return view;
+      }),
     create,
     act,
     tick() {
+      if (scheduler) return scheduledTick();
       if (signal.aborted) return Promise.resolve();
       return (ticking ??= dispatch().finally(() => {
         ticking = undefined;
@@ -842,6 +1009,8 @@ export async function openCoordinator({
     async close() {
       controller.abort();
       await ticking;
+      await scanPromise;
+      await Promise.allSettled(executing.values());
     }
   };
 }
