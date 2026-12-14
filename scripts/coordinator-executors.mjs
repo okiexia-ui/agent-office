@@ -340,7 +340,9 @@ export function createMcpTaskExecutor({officeCall, subscribeWake, pollMs = 1500,
           priority: 'high'
         }));
       } catch (error) {
-        const list = await officeCall('office_list_tasks', {agent_id: member.id}).catch(() => null);
+        const list = await officeCall('office_list_tasks', {agent_id: member.id, task_id: 'task_' + requestId}).catch(
+          () => null
+        );
         createdTask = list?.tasks?.find(row => row.requestId === requestId);
         if (!createdTask)
           throw errorWithUsage(new Error('无法向外部成员派发任务：' + (error?.message || '未知错误')), 0);

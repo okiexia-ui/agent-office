@@ -137,9 +137,12 @@ export function mountTraceView() {
       data.settings.codingSlots +
       '）';
     byId('trace-slot-count').replaceChildren(
-      ...[running, '排队 ' + data.queued, '暂缓 ' + data.held, '待确认 ' + data.confirmation].map(label =>
-        el('span', label)
-      )
+      ...[
+        running,
+        '排队 ' + data.queued,
+        ...(data.held ? ['暂缓 ' + data.held] : []),
+        '待确认 ' + data.confirmation
+      ].map(label => el('span', label))
     );
     const jobs = [...data.tasks].sort((a, b) => priority[a.state] - priority[b.state]);
     const first = jobs.find(t => t.state === 'confirmation' || t.state === 'held');

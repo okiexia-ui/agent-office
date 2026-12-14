@@ -312,3 +312,29 @@ test('应用退出后队列里的编程轮次重新领取且只执行一次', as
   assert.equal(retried.session.turns[0].status, 'done');
   assert.equal(writes, 1);
 });
+
+test('a delegated private task links to its trace without disclosing its title and survives replay after claim', async t => {
+  const {s} = await fixture(t);
+  const env = {BUCKET: new MemoryBucket(), OFFICE_SCHEDULER: s};
+  const call = (name, args) => callTool(name, args, env);
+  const agent_id = 'hermes',
+    request_id = 'coord_private',
+    task_id = 'task_' + request_id;
+  const title = 'private request details';
+  s.boardAssignment(task_id, {owner: agent_id, title, source: 'private_chat', goal: 'private goal'});
+  const create = () => call('office_create_task', {agent_id, request_id, title});
+  await create();
+  const item = s.summary().tasks.find(r => r.id === task_id);
+  assert.equal(item.traceId, 'task-' + task_id);
+  assert.equal(item.title, '私聊任务');
+  assert.doesNotMatch(JSON.stringify(s.summary()), /private (request|goal)/);
+  const {lease} = await call('office_claim_task', {agent_id, task_id});
+  assert.ok(lease?.id);
+  const replay = await create();
+  assert.equal(replay.task.status, 'active');
+  assert.equal(replay.task.source, 'private_chat');
+  assert.equal(s.summary().running, 1);
+  assert.equal(s.summary().queued, 0);
+  await call('office_update_task', {agent_id, task_id, lease_id: lease.id, status: 'done', result: 'ok'});
+  assert.equal((await create()).task.result, 'ok');
+});

@@ -632,7 +632,7 @@ export async function openProjectSessions({
         }));
       } catch (error) {
         // Recover a lost acknowledgement before declaring a rejected dispatch.
-        const {tasks} = await officeCall('office_list_tasks', owner);
+        const {tasks} = await officeCall('office_list_tasks', {...owner, task_id: 'task_' + turn.id});
         task = tasks.find(row => row.requestId === turn.id);
         if (!task) {
           const failed = {...turn, status: 'failed', error: '任务未分配：' + error.message, finishedAt: now()};

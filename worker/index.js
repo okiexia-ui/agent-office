@@ -6,7 +6,7 @@ import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 import {SCHEMA_VERSION} from './schema-version.js';
-import {archiveOverflow} from '../scripts/task-archive.mjs';
+import {archivableTasks, archiveOverflow} from '../scripts/task-archive.mjs';
 import {TASK_SOURCES} from '../scripts/task-record.mjs';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
@@ -77,7 +77,8 @@ export const TOOLS = [
   },
   {
     name: 'office_list_tasks',
-    description: 'Read assigned tasks. Queued tasks need to be claimed before execution.',
+    description:
+      'Read assigned tasks. Pass task_id to include an exact archived match. Claim queued tasks before execution.',
     inputSchema: schema({agent_id: agentId, task_id: idField, status: {type: 'string', enum: TASK_STATUSES}}),
     annotations: {readOnlyHint: true}
   },
@@ -282,20 +283,26 @@ async function snapshot(env) {
   }
   return previous;
 }
-// A full board moves its oldest finished cards to the local task archive (env.TASK_ARCHIVE, the
-// office.sqlite store) before the write, so new orders always find a free slot. If the archive
-// cannot be written, the cards stay and the 200-card cap stays hard.
-function archiveFinishedOverflow(env, state) {
-  try {
-    archiveOverflow(state, env.TASK_ARCHIVE, MAX_TASKS);
-  } catch {}
-}
+// Archive only once the local bucket has verified the state revision under its write lock.
+// Otherwise two simultaneous completions can store a losing writer's result in SQLite.
 async function commit(env, previous, state, operator = false) {
   await env.OFFICE_SCHEDULER?.admitBoard(previous.state, state, operator);
-  archiveFinishedOverflow(env, state);
   state.revision = previous.state.revision + 1;
   state.updatedAt = Date.now();
-  const result = await env.BUCKET.put(STATE_KEY, JSON.stringify(state), {
+  function serialize() {
+    if (state.tasks.length >= MAX_TASKS && env.TASK_ARCHIVE) {
+      try {
+        archiveOverflow(state, env.TASK_ARCHIVE, MAX_TASKS);
+      } catch {
+        // A finished card still fits on a full board. Never drop it when storage is unavailable.
+        if (state.tasks.length > MAX_TASKS) throw new Problem('任务归档暂时不可写，请检查本机存储后再试。', 503);
+      }
+    }
+    if (state.tasks.length > MAX_TASKS) throw new Problem('Task capacity reached.', 409);
+    return JSON.stringify(state);
+  }
+  const locked = env.TASK_ARCHIVE && env.BUCKET.supportsLockedBody && state.tasks.length >= MAX_TASKS;
+  const result = await env.BUCKET.put(STATE_KEY, locked ? serialize : serialize(), {
     onlyIf: previous.etag ? {etagMatches: previous.etag} : {etagDoesNotMatch: '*'},
     httpMetadata: {contentType: 'application/json'}
   });
@@ -303,12 +310,14 @@ async function commit(env, previous, state, operator = false) {
   return !!result;
 }
 const NO_CHANGE = Symbol('no state change');
+const replayResult = result => ({[NO_CHANGE]: result});
 async function mutate(env, fn) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const previous = await snapshot(env);
     const s = structuredClone(previous.state);
     const result = fn(s);
     if (result === NO_CHANGE) return {result: null, state: previous.state};
+    if (result?.[NO_CHANGE] !== undefined) return {result: result[NO_CHANGE], state: previous.state};
     if (await commit(env, previous, s)) return {result, state: s};
   }
   throw new Problem('The office changed concurrently. Read the latest state and retry.', 409);
@@ -657,7 +666,7 @@ async function sendMessage(env, input) {
     if (previous) {
       if (previous.agentId !== agentId || previous.role !== 'user' || previous.content !== content)
         throw new Problem('requestId already belongs to another message.', 409);
-      return previous;
+      return replayResult(previous);
     }
     if (inbox(s, agentId).pending_messages >= 10)
       throw new Problem('已有 10 条消息等待回复，请等 Agent 处理后再发送。', 429);
@@ -798,7 +807,7 @@ export async function callTool(name, args, env, {officeOperator = false, private
           previous.content !== content
         )
           throw new Problem('request_id already belongs to another message.', 409);
-        return {message: previous};
+        return replayResult({message: previous});
       }
       // Only the in-process intake can advance an existing order card. The public MCP tool
       // still allows exactly one reply, and cannot set privateGoal or replace a message.
@@ -811,7 +820,7 @@ export async function callTool(name, args, env, {officeOperator = false, private
           (card.privateGoal ? card.privateGoal.id !== privateGoal.id : card.requestId !== privateGoal.legacyId)
         )
           throw new Problem('该私聊回复与本次任务不匹配。', 409);
-        if (card.privateGoal && card.privateGoal.revision >= privateGoal.revision) return {message: card};
+        if (card.privateGoal && card.privateGoal.revision >= privateGoal.revision) return replayResult({message: card});
         Object.assign(card, {content, requestId, privateGoal, updatedAt: Date.now()});
         return {message: card};
       }
@@ -837,6 +846,11 @@ export async function callTool(name, args, env, {officeOperator = false, private
       const title = str(a.title, 'title', 80);
       const agent = member(s, a.agent_id);
       const taskId = 'task_' + requestId.slice(0, 59);
+      // A delegated board card inherits its source on claim. Replaying the same dispatch after
+      // that point must match the source recorded by the scheduler, including after archival.
+      const assignment = env.OFFICE_SCHEDULER?.get('board/' + taskId)?.assignment;
+      const inherited = assignment?.owner === agent.id ? assignment.source : undefined;
+      const source = a.source !== undefined ? pick(a.source, TASK_SOURCES, 'source') : inherited;
       const description = str(a.description ?? '', 'description', 400, false);
       const priority = pick(a.priority ?? 'normal', ['normal', 'high', 'urgent'], 'priority');
       const previous =
@@ -847,16 +861,15 @@ export async function callTool(name, args, env, {officeOperator = false, private
           previous.title !== title ||
           (previous.description ?? '') !== description ||
           (previous.priority ?? 'normal') !== priority ||
-          (previous.source ?? null) !== (a.source ?? null)
+          (previous.source ?? inherited ?? null) !== (source ?? null)
         )
           throw new Problem('request_id already belongs to another task.', 409);
-        return {task: previous};
+        return replayResult({task: previous});
       }
       if (s.tasks.some(x => x.id === taskId) || env.TASK_ARCHIVE?.get(taskId))
         throw new Problem('Task ID already exists.', 409);
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
-      archiveFinishedOverflow(env, s);
-      if (s.tasks.length >= MAX_TASKS)
+      if (s.tasks.length >= MAX_TASKS && (!env.TASK_ARCHIVE || !archivableTasks(s).length))
         throw new Problem(
           `Task capacity is ${MAX_TASKS}: every task on the board is still unfinished. Finish some of them first.`,
           409
@@ -871,7 +884,7 @@ export async function callTool(name, args, env, {officeOperator = false, private
         priority,
         status: 'queued',
         created: Date.now(),
-        ...(a.source !== undefined && {source: pick(a.source, TASK_SOURCES, 'source')})
+        ...(source && {source})
       };
       s.tasks.push(t);
       activity(s, agent.name, `收到新任务「${t.title}」`);

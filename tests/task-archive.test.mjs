@@ -363,7 +363,7 @@ test('reconcile still reports an archived task that really disappeared as lost',
 });
 
 test('replaying a full request id after archival preserves the original result and rejects collisions', async t => {
-  const {call, memory, state} = await office(t);
+  const {call, memory, state, env, dir} = await office(t);
   await call('office_register_agent', {agent_id: 'a', name: '甲'});
   const prefix = 'a'.repeat(59),
     request_id = prefix + 'x';
@@ -375,8 +375,17 @@ test('replaying a full request id after archival preserves the original result a
   const original = memory.taskArchive.get(first.id);
   assert.equal(original.priority, 'urgent');
   assert.equal(original.card.result, 'first result');
-  assert.deepEqual(await create(), original.card);
+  const rev = (await state()).revision;
+  memory.close();
+  const reopened = openOfficeMemory({dir});
+  t.after(() => reopened.close());
+  env.TASK_ARCHIVE = reopened.taskArchive;
+  const results = await Promise.all(Array.from({length: 8}, () => create()));
+  for (const task of results) assert.deepEqual(task, original.card);
+  assert.equal((await state()).revision, rev, 'replays do not touch the live state');
+  assert.deepEqual(reopened.taskArchive.get(first.id), original);
   await assert.rejects(create({title: 'changed'}), /request_id already belongs/);
+  await assert.rejects(create({source: 'coding'}), /request_id already belongs/);
   await assert.rejects(create({request_id: prefix + 'y'}), /Task ID already exists/);
   assert.equal(
     (await state()).tasks.some(v => v.id === first.id),
@@ -384,7 +393,7 @@ test('replaying a full request id after archival preserves the original result a
   );
   const {tasks} = await call('office_list_tasks', {agent_id: 'a', task_id: first.id});
   assert.deepEqual(tasks, [original.card]);
-  assert.equal(memory.taskArchive.count(), 1);
+  assert.equal(reopened.taskArchive.count(), 1);
 });
 
 test('5,003 rows: deep offset and cursor pagination merge live cards and tied archive dates without omissions', async t => {
@@ -417,4 +426,24 @@ test('5,003 rows: deep offset and cursor pagination merge live cards and tied ar
   assert.equal(cursor.total, 5004);
   for (const params of ['cursor=invalid', 'from=2026-02-29', 'from=2026-10-03&to=2026-10-01'])
     assert.throws(() => parseTaskFilters(new URLSearchParams(params)));
+});
+
+test('concurrent terminal writes archive only the result committed by the successful state writer', async t => {
+  const {call, memory, state, dir} = await office(t);
+  await call('office_register_agent', {agent_id: 'writer', name: '写手'});
+  const first = await order(call, 'writer', 1);
+  const board = await state();
+  board.tasks = [
+    first,
+    ...Array.from({length: MAX_TASKS - 1}, (_, i) => ({...first, id: 'row_' + i, requestId: 'row_' + i}))
+  ];
+  await fs.writeFile(path.join(dir, 'state.json'), JSON.stringify(board));
+  await call('office_claim_task', {agent_id: 'writer', task_id: first.id});
+  const update = result => call('office_update_task', {agent_id: 'writer', task_id: first.id, status: 'done', result});
+  const results = await Promise.allSettled([update('one'), update('two'), update('three')]);
+  const committed = results.filter(r => r.status === 'fulfilled');
+  assert.equal(committed.length, 1);
+  assert.equal(memory.taskArchive.get(first.id).card.result, committed[0].value.task.result);
+  assert.equal(memory.taskArchive.count(), 1);
+  assert.equal((await state()).tasks.length, MAX_TASKS - 1);
 });

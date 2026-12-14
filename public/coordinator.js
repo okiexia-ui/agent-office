@@ -386,9 +386,8 @@ export function createCoordinatorPanel(api, initialId = '') {
     return out;
   }
   function render() {
-    const selectedGoal = goals.find(g => g.id === selected) || goals[0];
+    const selectedGoal = selected ? goals.find(g => g.id === selected) : goals[0];
     if (!selectedGoal) {
-      selected = '';
       rendered = '';
       view.replaceChildren();
     }
@@ -398,9 +397,15 @@ export function createCoordinatorPanel(api, initialId = '') {
       picker.dataset.signature = sig;
     }
     get('select').hidden = !goals.length;
-    empty.hidden = !!goals.length;
-    empty.textContent = '还没有协作目标。提交后，Coordinator 会先生成计划供你批准。';
-    if (!selectedGoal) return;
+    empty.hidden = !!selectedGoal;
+    empty.textContent =
+      selected && !selectedGoal
+        ? '没有找到指定目标，请从目标记录中重新选择。'
+        : '还没有协作目标。提交后，Coordinator 会先生成计划供你批准。';
+    if (!selectedGoal) {
+      picker.selectedIndex = -1;
+      return;
+    }
     const same = selected === selectedGoal.id;
     selected = selectedGoal.id;
     picker.value = selected;
