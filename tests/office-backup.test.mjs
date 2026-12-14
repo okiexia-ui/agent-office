@@ -42,7 +42,7 @@ async function fixture(t) {
 test('schemaVersion: missing means 2.16 data, the 3.0 seed writes the current version', () => {
   assert.equal(schemaVersionOf({version: 1}), 1);
   assert.equal(schemaVersionOf({schemaVersion: 2}), 2);
-  assert.equal(SCHEMA_VERSION, 2);
+  assert.equal(SCHEMA_VERSION, 3);
   assert.equal(seedState().schemaVersion, SCHEMA_VERSION);
   assert.equal(seedState().version, 1);
 });

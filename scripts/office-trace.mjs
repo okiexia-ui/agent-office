@@ -53,6 +53,43 @@ function boardRows(state, legacy) {
   return [...rows.values()];
 }
 
+// Archived board tasks (scripts/task-archive.mjs) replay from the links saved when they left the board.
+function archivedRow(t) {
+  const links = t.links || {};
+  const title = t.requestId?.startsWith('hf_msg_') ? '私聊派单' : label(t.title, '看板任务');
+  const steps = [
+    ...list(links.steps).map(s => step(s.title, [], s.agentName || s.agentId, s.status, s.createdAt)),
+    ...list(links.handoffs).flatMap(m =>
+      (Array.isArray(m.to) ? m.to : []).map(to => step('群聊交接', m.from, to, 'completed', m.createdAt))
+    )
+  ];
+  if (!steps.length) steps.push(step(title, [], t.owner, t.status, t.updatedAt));
+  steps.sort((a, b) => a.at - b.at);
+  const visual = list(links.visuals).at(-1);
+  return {
+    id: 'task-' + t.id,
+    kind: 'task',
+    title,
+    status: t.status,
+    archived: true,
+    updatedAt: Math.max(time(t.updatedAt), steps.at(-1)?.at || 0),
+    steps,
+    ...(visual && {visualId: visual.id})
+  };
+}
+
+const ARCHIVED_TRACE_ROWS = 300;
+function archivedRows(archive, state, taskId) {
+  if (!archive) return [];
+  const live = new Set(list(state.tasks).map(t => t.id));
+  const tasks = archive.search({exclude: [...live], limit: ARCHIVED_TRACE_ROWS}).items;
+  if (taskId && !live.has(taskId) && !tasks.some(t => t.id === taskId)) {
+    const wanted = archive.get(taskId);
+    if (wanted) tasks.push(wanted);
+  }
+  return tasks.map(archivedRow);
+}
+
 // A completed agent-to-agent reply is durable evidence of a handoff, including threads without board cards.
 function channelRows(state, active) {
   const roots = new Map(),
@@ -226,12 +263,13 @@ async function jsonFile(file, empty) {
   }
 }
 
-export function createOfficeTrace({stateDir, projects, handoff, env = process.env}) {
+// `archive` is the office.sqlite task archive; `taskId` makes sure that archived task is listed.
+export function createOfficeTrace({stateDir, projects, handoff, archive = null, env = process.env}) {
   const legacyDir =
     env.OFFICE_HARNESS_DIR ||
     path.join(env.HOME || homedir(), 'Documents', 'ChatGPT', '奇怪链路可视化', 'office-harness');
   const readLegacy = legacyReader(path.join(legacyDir, 'log.jsonl'));
-  return async () => {
+  return async ({taskId = ''} = {}) => {
     const notes = [];
     const source = (promise, fallback, name) =>
       promise.catch(() => {
@@ -245,6 +283,14 @@ export function createOfficeTrace({stateDir, projects, handoff, env = process.en
     ]);
     const rows = [
       ...boardRows(state, legacy),
+      ...(() => {
+        try {
+          return archivedRows(archive, state, taskId);
+        } catch {
+          notes.push('归档任务读取失败。');
+          return [];
+        }
+      })(),
       ...channelRows(state, handoff?.getState?.().active),
       ...list(goals.workflows).map(goalRow),
       ...projectRows(projects?.traceSessions?.() || [])

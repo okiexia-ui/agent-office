@@ -29,15 +29,20 @@ if (localMode === 'local') {
   const trigger = $('#open-trace');
   trigger.hidden = false;
   let open;
-  trigger.onclick = async () => {
+  const openTrace = async rowId => {
     try {
       open ??= import('./trace-view.js').then(m => m.mountTraceView());
-      (await open)();
+      (await open)(rowId);
     } catch {
       open = null;
       toast('无法打开链路与额度，请刷新后重试。');
     }
   };
+  trigger.onclick = () => openTrace();
+  // Live and archived tasks, searched through /api/local/tasks under the task list.
+  import('./task-history.js')
+    .then(m => m.mountTaskHistory($('#task-history'), {openTrace, members: () => state.agents}))
+    .catch(() => {});
 }
 const draftKey = 'agent-office-workspace-drafts-live';
 let state = {agents: [], tasks: [], activities: []},

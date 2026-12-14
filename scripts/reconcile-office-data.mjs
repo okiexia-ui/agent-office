@@ -229,7 +229,7 @@ export async function detectOfficeLayout(inputDir, options) {
  */
 async function readSqliteReadOnly(officeDir, errors, warnings) {
   const dbPath = path.join(officeDir, 'office.sqlite');
-  if (!(await isFile(dbPath))) return {memories: [], archive: []};
+  if (!(await isFile(dbPath))) return {memories: [], archive: [], taskArchive: []};
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-office-reconcile-db-'));
   let db = null;
@@ -253,13 +253,17 @@ async function readSqliteReadOnly(officeDir, errors, warnings) {
     const archive = tables.has('archive')
       ? db.prepare('SELECT id, kind, scope, author_name, title, content, created_at FROM archive ORDER BY id').all()
       : [];
+    // Finished board cards moved off the board (schemaVersion 3, scripts/task-archive.mjs).
+    const taskArchive = tables.has('task_archive')
+      ? db.prepare('SELECT id, card FROM task_archive ORDER BY id').all()
+      : [];
     if (!tables.has('memories') || !tables.has('archive')) {
       warnings.push(`office.sqlite 缺少部分标准表（已有：${[...tables].join(', ') || '无'}）`);
     }
-    return {memories, archive};
+    return {memories, archive, taskArchive};
   } catch (error) {
     errors.push(`office.sqlite 读取失败：${error.message}`);
-    return {memories: [], archive: []};
+    return {memories: [], archive: [], taskArchive: []};
   } finally {
     try {
       db?.close();
@@ -277,6 +281,30 @@ function parseTags(raw) {
   } catch {
     return [];
   }
+}
+
+// Board task fields compared between snapshots. `archived` tells a card on the board apart
+// from one kept in the office.sqlite task archive (or a briefing attempt).
+function boardTaskRecord(task, archived) {
+  return {
+    id: task.id,
+    agentId: task.agentId ?? null,
+    title: task.title ?? '',
+    description: task.description ?? '',
+    status: task.status ?? null,
+    priority: task.priority ?? 'normal',
+    progress: Number.isFinite(task.progress) ? task.progress : 0,
+    result: task.result ?? '',
+    requestId: task.requestId ?? null,
+    briefingDate: task.briefingDate ?? null,
+    briefingStage: task.briefingStage ?? null,
+    briefingVersion: task.briefingVersion ?? null,
+    project: task.project ? canonicalize(task.project) : null,
+    created: task.created ?? task.createdAt ?? null,
+    completedAt: task.completedAt ?? null,
+    failedAt: task.failedAt ?? null,
+    archived
+  };
 }
 
 function normalizeAppearance(value) {
@@ -387,25 +415,7 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
       for (const task of Array.isArray(state.tasks) ? state.tasks : []) {
         if (!task || typeof task.id !== 'string') continue;
         seenTaskIds.add(task.id);
-        categories.tasks.set(`task:${task.id}`, {
-          id: task.id,
-          agentId: task.agentId ?? null,
-          title: task.title ?? '',
-          description: task.description ?? '',
-          status: task.status ?? null,
-          priority: task.priority ?? 'normal',
-          progress: Number.isFinite(task.progress) ? task.progress : 0,
-          result: task.result ?? '',
-          requestId: task.requestId ?? null,
-          briefingDate: task.briefingDate ?? null,
-          briefingStage: task.briefingStage ?? null,
-          briefingVersion: task.briefingVersion ?? null,
-          project: task.project ? canonicalize(task.project) : null,
-          created: task.created ?? task.createdAt ?? null,
-          completedAt: task.completedAt ?? null,
-          failedAt: task.failedAt ?? null,
-          archived: false
-        });
+        categories.tasks.set(`task:${task.id}`, boardTaskRecord(task, false));
       }
 
       // 1c. state.json#briefings -> tasks (plus archived briefing stage tasks)
@@ -842,7 +852,20 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
     }
 
     // 7. office.sqlite (v3.0 team memories + archive)
-    const {memories, archive} = await readSqliteReadOnly(dir, errors, warnings);
+    const {memories, archive, taskArchive} = await readSqliteReadOnly(dir, errors, warnings);
+    // An archived board task is present, not lost: it keeps its original card in task_archive.
+    // A card still on the board wins over an archive row left by an interrupted migration.
+    for (const row of taskArchive) {
+      if (!row || typeof row.id !== 'string' || categories.tasks.has(`task:${row.id}`)) continue;
+      let card;
+      try {
+        card = JSON.parse(row.card);
+      } catch {
+        errors.push(`office.sqlite 任务归档 ${row.id} 无法解析`);
+        continue;
+      }
+      categories.tasks.set(`task:${row.id}`, boardTaskRecord({...card, id: row.id}, true));
+    }
     for (const mem of memories) {
       if (!mem || typeof mem.id !== 'string') continue;
       categories.sessions.set(`memory:${mem.id}`, {
@@ -986,10 +1009,11 @@ export async function loadOfficeSnapshot(inputDir, {harnessDir = null, includeVo
   };
 }
 
-function diffRecords(beforeRec, afterRec) {
+function diffRecords(beforeRec, afterRec, ignored = []) {
   const keys = new Set([...Object.keys(beforeRec), ...Object.keys(afterRec)]);
   const fields = [];
   for (const field of [...keys].sort()) {
+    if (ignored.includes(field)) continue;
     const a = beforeRec[field];
     const b = afterRec[field];
     if (!isDeepStrictEqual(a, b)) {
@@ -1073,10 +1097,14 @@ export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = fals
     const changed = [];
     const losses = missingInAfter.map(id => ({kind: 'missing_id', id, detail: '变更后缺失该记录'}));
 
+    // Moving a finished card from the board into the task archive is neither a loss nor a change.
+    let archivedNow = 0;
     for (const id of commonIds) {
       const beforeRec = beforeMap.get(id);
       const afterRec = afterMap.get(id);
-      const fields = diffRecords(beforeRec, afterRec);
+      const moved = category === 'tasks' && id.startsWith('task:') && afterRec.archived && !beforeRec.archived;
+      if (moved) archivedNow++;
+      const fields = diffRecords(beforeRec, afterRec, moved ? ['archived'] : []);
       if (fields.length) changed.push({id, fields});
       losses.push(...detectPayloadLosses(category, id, beforeRec, afterRec));
     }
@@ -1093,7 +1121,11 @@ export function reconcileSnapshots(beforeSnapshot, afterSnapshot, {strict = fals
         missingInAfter: missingInAfter.length,
         missingInBefore: missingInBefore.length,
         changed: changed.length,
-        intact: commonIds.length - changed.length
+        intact: commonIds.length - changed.length,
+        ...(category === 'tasks' && {
+          archived: afterIds.filter(id => id.startsWith('task:') && afterMap.get(id).archived).length,
+          archivedNow
+        })
       },
       missingInAfter,
       missingInBefore,
@@ -1196,6 +1228,12 @@ export function formatReport(report) {
       `  ${category.padEnd(11)} | ${String(c.before).padStart(6)} | ${String(c.after).padStart(6)} | ${String(c.missingInAfter).padStart(16)} | ${String(c.missingInBefore).padStart(18)} | ${String(c.changed).padStart(8)} | ${String(lossN).padStart(6)}`
     );
   }
+
+  const taskCounts = report.categories.tasks?.counts;
+  if (taskCounts?.archived)
+    lines.push(
+      `  其中任务归档 ${taskCounts.archived} 项（本次移入 ${taskCounts.archivedNow} 项），已计入变更后，不算丢失。`
+    );
 
   for (const category of CATEGORIES) {
     const section = report.categories[category];
