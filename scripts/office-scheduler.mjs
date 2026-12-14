@@ -337,10 +337,22 @@ export function openOfficeScheduler({
     if (!valid(key, token)) throw confirmed();
     save({...rows.get(key), expectedVisual: {leaseId: token, requestId}});
   }
-  function observeBoard(state, previous) {
+  function observeBoard(state, previous, archive) {
     if (state.revision <= boardRevision) return;
+    const tasks = new Map(state.tasks.map(t => [t.id, t]));
+    if (archive) {
+      // A finished prerequisite may already be archived at startup or leave on this very write.
+      const ids = new Set(state.tasks.flatMap(t => t.deps || []));
+      const prior = previous?.tasks ?? [...rows.values()].filter(r => r.key === boardKey(r.id) && r.status !== 'done');
+      for (const t of prior) if (!tasks.has(t.id)) ids.add(t.id);
+      for (const id of ids) {
+        if (tasks.has(id) || rows.get(boardKey(id))?.status === 'done') continue;
+        const card = archive.get(id)?.card;
+        if (card) tasks.set(id, card);
+      }
+    }
     boardRevision = state.revision;
-    for (const t of state.tasks) {
+    for (const t of tasks.values()) {
       const key = boardKey(t.id);
       const row = rows.get(key);
       if (t.status === 'queued') {
@@ -403,8 +415,7 @@ export function openOfficeScheduler({
     if (previous)
       for (const t of previous.tasks) {
         const row = rows.get(boardKey(t.id));
-        if (row && !state.tasks.some(other => other.id === t.id) && ['queued', 'active'].includes(row.status))
-          finish(row, 'cancelled');
+        if (row && !tasks.has(t.id) && ['queued', 'active'].includes(row.status)) finish(row, 'cancelled');
       }
   }
   function reconcileBoard(state) {

@@ -273,7 +273,7 @@ async function snapshot(env) {
   const previous = {state, etag: object.etag};
   const scheduler = env.OFFICE_SCHEDULER;
   if (scheduler) {
-    scheduler.observeBoard(state);
+    scheduler.observeBoard(state, undefined, env.TASK_ARCHIVE);
     await scheduler.sweep();
     if (scheduler.reconcileBoard(state)) {
       await commit(env, previous, state);
@@ -299,7 +299,7 @@ async function commit(env, previous, state, operator = false) {
     onlyIf: previous.etag ? {etagMatches: previous.etag} : {etagDoesNotMatch: '*'},
     httpMetadata: {contentType: 'application/json'}
   });
-  if (result) env.OFFICE_SCHEDULER?.observeBoard(state, previous.state);
+  if (result) env.OFFICE_SCHEDULER?.observeBoard(state, previous.state, env.TASK_ARCHIVE);
   return !!result;
 }
 const NO_CHANGE = Symbol('no state change');
