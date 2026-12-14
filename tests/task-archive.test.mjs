@@ -7,6 +7,7 @@ import {callTool} from '../worker/index.js';
 import {MAX_TASKS} from '../public/limits.js';
 import {localBucket} from '../scripts/local-bucket.mjs';
 import {openOfficeMemory} from '../scripts/office-memory.mjs';
+import {openOfficeScheduler} from '../scripts/office-scheduler.mjs';
 import {protectOfficeData} from '../scripts/office-backup.mjs';
 import {createOfficeTrace} from '../scripts/office-trace.mjs';
 import {reconcileOfficeDirs} from '../scripts/reconcile-office-data.mjs';
@@ -41,8 +42,9 @@ async function order(call, agent, n, extra = {}) {
 }
 
 async function finish(call, agent, taskId, result = '已完成') {
-  await call('office_claim_task', {agent_id: agent, task_id: taskId});
-  await call('office_update_task', {agent_id: agent, task_id: taskId, status: 'done', result});
+  const {task, lease} = await call('office_claim_task', {agent_id: agent, task_id: taskId});
+  assert.equal(task?.id, taskId);
+  await call('office_update_task', {agent_id: agent, task_id: taskId, lease_id: lease?.id, status: 'done', result});
 }
 
 test('the shared task record normalizes board cards and Coordinator nodes into one shape', () => {
@@ -93,6 +95,44 @@ test('the shared task record normalizes board cards and Coordinator nodes into o
   assert.equal(taskSourceOf({}), 'board');
   assert.equal(normalizeTaskRecord({status: 'canceled'}).status, 'cancelled');
   assert.equal(normalizeTaskRecord({status: 'weird'}).status, 'queued');
+});
+
+test('a leased task archived on completion still releases its dependents, including on a fresh scheduler', async t => {
+  const {dir, env, call, state, search} = await office(t);
+  await call('office_register_agent', {agent_id: 'writer', name: '写手'});
+  const first = await order(call, 'writer', 1, {priority: 'urgent'});
+  const board = await state();
+  board.tasks = [
+    first,
+    ...Array.from({length: MAX_TASKS - 1}, (_, i) => ({
+      ...first,
+      id: 'next_' + i,
+      requestId: 'next_' + i,
+      priority: 'normal',
+      deps: [first.id]
+    }))
+  ];
+  await fs.writeFile(path.join(dir, 'state.json'), JSON.stringify(board));
+  const startScheduler = name => {
+    const scheduler = openOfficeScheduler({dir: path.join(dir, name)});
+    env.OFFICE_SCHEDULER = scheduler;
+    t.after(() => scheduler.close());
+    return scheduler;
+  };
+  const scheduler = startScheduler('scheduler');
+  await finish(call, 'writer', first.id);
+  const archived = await search.lookup(first.id);
+  assert.equal(archived.archived, true);
+  assert.equal(scheduler.get('board/' + first.id).status, 'done');
+  assert.equal(archived.priority, 'urgent');
+  assert.equal(archived.artifactVersion, 1);
+  assert.equal(archived.attempts, 1);
+  await finish(call, 'writer', 'next_0');
+  scheduler.close();
+  // A migrated office can have an archived prerequisite before its first scheduler starts.
+  startScheduler('fresh-scheduler');
+  const {task} = await call('office_claim_task', {agent_id: 'writer', task_id: 'next_1'});
+  assert.equal(task?.id, 'next_1');
 });
 
 test('201+ cumulative orders stay retrievable while the board never holds more than 200 cards', async t => {

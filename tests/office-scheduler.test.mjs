@@ -115,9 +115,13 @@ test('重启保留队列和设置，过期租约核对本次文件、版本和�
     if (proof) s.evidence(id, row.lease.id, {...proof, complete: true, output: id});
     assert.equal(s.renew(id, row.lease.id), true);
   }
-  s.enqueue({id: 'queued', source: 'private_chat'});
+  s.enqueue({id: 'queued', source: 'private_chat', priority: 'urgent', heavy: true, deps: ['file']});
   s.close();
   const again = open();
+  const retained = again.enqueue({id: 'queued'});
+  assert.equal(retained.heavy, true);
+  assert.equal(retained.priority, 'urgent');
+  assert.deepEqual(retained.dependencies, ['file']);
   assert.deepEqual(again.summary().settings, {slots: 5, codingSlots: 1});
   assert.equal(again.summary().running, 5);
   const old = again.get('partial').lease.id;

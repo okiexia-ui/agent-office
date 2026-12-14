@@ -22,8 +22,9 @@ const request = (api, route, method = 'GET', value, headers = {}) =>
       ...(value !== undefined && {body: JSON.stringify(value)})
     })
   );
-async function idle(api, id) {
-  for (let i = 0; i < 150; i++) {
+async function idle(api, id, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     const {session} = await (await request(api, '/' + id)).json();
     if (session.status === 'idle') return session;
     await delay(20);
@@ -80,7 +81,8 @@ test('an opted-in coding turn stops after two unsuccessful repairs and records e
   const route = '/' + session.id + '/messages';
   const message = {content: '修复检查', requestId: 'fix'};
   await request(api, route, 'POST', message);
-  const turn = (await idle(api, session.id)).turns[0];
+  // This case spawns three real npm test processes and can take longer under a parallel suite.
+  const turn = (await idle(api, session.id, 30000)).turns[0];
   assert.equal(turn.status, 'failed');
   assert.match(turn.error, /两次修复/);
   assert.deepEqual(
