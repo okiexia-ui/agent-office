@@ -2,6 +2,8 @@
 
 [中文](README.md) | English
 
+![30-second collaboration replay with English captions, from setting a goal and approving the plan to coding, testing, independent review, and delivery](docs/images/collaboration-replay.gif)
+
 Open Agent Office to see your AI team working inside a live 3D office. Click any seated agent to stream messages, edit settings, or inspect files; click the Kanban wall, Printer corner, or an empty desk to jump straight to workflows, deliverables, or member creation. Bind a workspace folder to edit code together, watch live 3D handoff and review arcs between desks, and collect generated documents, tables, charts, and interactive HTML deliverables right below the scene.
 
 All office data stays on your machine, backed by zero-dependency `node:sqlite` team memory and archive plus a built-in MCP client for external tools. Local Pi runtimes, Model API agents, and external MCP agents collaborate in the same office. Licensed under [MIT](LICENSE).
@@ -15,11 +17,10 @@ All office data stays on your machine, backed by zero-dependency `node:sqlite` t
 Install [Node.js](https://nodejs.org) 22.19 or newer, then download the Mac App or CLI package from [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest).
 
 - **Apple Silicon Mac App**: Open the `.dmg`, drag `Agent Office.app` into Applications, and launch it. On first launch, pick or create a dedicated folder inside `Documents` and confirm it as your workspace.
-- **CLI** — Use the filename of the downloaded package in the example below. To build 3.0.1 from this checkout, run `npm ci` and `npm pack` first. The chosen workspace is remembered after the first run, so subsequent launches only need `agent-office`.
+- **To use the CLI**, download the `.tgz` file from the [latest release](https://github.com/okiexia-ui/agent-office/releases/latest). In your download directory, run the `npm install --global` command from those release notes. Run `agent-office` and choose a workspace when prompted. The CLI remembers your choice. To build the package from source, run `npm ci` and then `npm pack` in the repository.
 
 ```sh
-npm install --global ./okiexia-ui-agent-office-3.0.1.tgz
-agent-office --workspace "$HOME/Documents/Agent Office"
+agent-office
 ```
 
 The CLI opens your browser at <http://127.0.0.1:3080/> (or the port printed in your terminal). Press `Ctrl+C` to stop the server. On first visit, use **One-Click Team Presets** from the welcome prompt or `•••` menu to spin up a 2–3 agent team immediately, or open the **30s Case Replay** to step through a complete read-only delivery flow without modifying local data.
@@ -76,6 +77,10 @@ Clone the repository and run `npm ci && npm start` (on macOS, keep the checkout 
 - **macOS Seatbelt workspace sandbox**: On macOS, the local office process and its child processes are confined to the chosen subfolder inside `Documents`, while Apple Events and Launch Services cross-app delegation are blocked.
 - **Secret isolation**: Model API keys and external MCP server definitions (`mcp-servers.json`) are written atomically with `0600` permissions. HTTP responses never expose raw API keys, auth headers, or environment secrets. External MCP tools are denied unless explicitly authorized on the calling agent.
 - **Explicit data flow**: API-backed agents send conversation messages, matched team memories, and project/external tool outputs only to the provider you configure for that agent. Local Pi runs inference on-device.
+
+## How I built this
+
+I had the idea for a workspace where I could see the agents working on a task. I used AI coding tools to implement it and tried the resulting app myself before sharing it.
 
 ## Development
 

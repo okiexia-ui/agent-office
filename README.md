@@ -2,6 +2,8 @@
 
 中文 | [English](README.en.md)
 
+![30 秒协作回放：从设定目标、审批计划，到修改代码、自动测试、独立审校和交付](docs/images/collaboration-replay.gif)
+
 打开 Agent Office 就能看到团队的 3D 办公室。点工位上的成员，右侧就能流式聊天、改设置或看文件；点看板墙、打印角或空工位，就能直接进入目标流程、成果区或在该工位创建新成员。要一起改代码，可以直接在成员对话或 Coordinator 目标中绑定项目目录，办公室会展示成员之间的实时 3D 协作连线，交付的文档、表格、图表和网页集中在场景下方。
 
 办公室数据保存在本机，支持零依赖 SQLite 团队记忆与历史归档，以及内置 MCP 客户端接入外部工具。本机 Pi、配置模型 API 的成员和通过 MCP 登记的外部成员可以在同一个办公室协作。项目采用 [MIT 许可](LICENSE)。
@@ -15,11 +17,10 @@
 安装 [Node.js](https://nodejs.org) 22.19 或更新版本，再从 [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest) 下载 Mac App 或命令行安装包。
 
 - **在 Apple 芯片 Mac 上**，打开 `.dmg`，将 `Agent Office.app` 拖到「应用程序」，双击打开。在首次出现的选择器中，选择或新建「文稿」里的一个专用文件夹，点「使用这个工作区」。
-- **通过命令行启动**，下载对应版本的 `.tgz` 文件，在下载目录运行下面的命令。示例使用 3.0.1，请按实际文件名替换。也可在这份源码目录运行 `npm ci` 和 `npm pack` 生成安装包。第一次启动会记住所选工作区，之后直接运行 `agent-office` 即可。
+- **使用命令行**，从[最新发布页](https://github.com/okiexia-ui/agent-office/releases/latest)下载 `.tgz` 安装包，在下载目录执行该版本说明中的 `npm install --global` 命令。首次运行 `agent-office` 时按提示选择工作区，之后会记住选择。从源码打包时，在仓库目录依次运行 `npm ci` 和 `npm pack`。
 
 ```sh
-npm install --global ./okiexia-ui-agent-office-3.0.1.tgz
-agent-office --workspace "$HOME/Documents/Agent Office"
+agent-office
 ```
 
 CLI 会打开浏览器。默认地址是 <http://127.0.0.1:3080/>，自定义端口以终端输出为准。按 Ctrl+C 停止服务。第一次使用时，可以从空办公室引导或右上角菜单使用**「一键建队」**快速创建 2–3 人协作团队，或点**「观看协作回放」**浏览 30 秒只读真实协作流程（不写入任何本机数据）。
@@ -89,6 +90,10 @@ CLI 会打开浏览器。默认地址是 <http://127.0.0.1:3080/>，自定义端
 - macOS 下本机办公室进程运行在工作区 Seatbelt 沙箱中，限制对「文稿」其他目录的读写，并阻止通过 Apple Events / Launch Services 驱动其他应用访问文件。
 - API 成员的模型服务会收到当前任务所需的消息、注入的相关团队记忆以及项目/外部工具返回值。本机 Pi 在电脑上推理。外部 MCP 成员认领项目时会收到完整目录路径、当前要求和相关会话历史，它自己的客户端需要有权访问该目录。
 - `.office-local/` 已加入 `.gitignore`，不会被提交。
+
+## 我是怎么做的
+
+我想有个地方能看到 AI 成员在做什么，于是用 AI 编程工具把这个想法做成了应用。分享之前，我先自己用了一遍。
 
 ## 开发
 
