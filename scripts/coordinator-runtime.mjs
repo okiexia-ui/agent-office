@@ -75,6 +75,15 @@ function info(entry) {
   };
 }
 
+export function planningMember(roster) {
+  const candidates = roster.filter(m => m.kind !== 'external');
+  return (
+    candidates.find(m => !m.local && modelKey(m.modelKey).startsWith('gpt-')) ||
+    candidates.find(m => !m.local) ||
+    candidates[0]
+  );
+}
+
 function errorWithUsage(error, usage = 0, estimated = false) {
   const wrapped = new Error(error.message || '模型调用失败。');
   wrapped.usage = usage;
@@ -166,10 +175,8 @@ export function createCoordinatorRuntime({
     let person;
     if (kind === 'plan') {
       const available = roster.filter(e => args.members.some(m => m.id === e.profile.id && m.modelKey === e.key));
-      person =
-        available.find(e => !e.local && modelKey(e.connection.model).startsWith('gpt-')) ||
-        available.find(e => !e.local) ||
-        available[0];
+      const selected = planningMember(available.map(info));
+      person = available.find(e => e.profile.id === selected?.id);
     } else {
       person = roster.find(e => e.profile.id === args.member.id && e.key === args.member.modelKey);
     }

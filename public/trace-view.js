@@ -63,7 +63,55 @@ export function mountTraceView() {
   const detail = byId('trace-detail'),
     note = byId('trace-note'),
     quotas = byId('trace-quota');
+  const slotSettings = byId('trace-slot-settings');
+  let edited = false;
+  function renderSlots(data) {
+    byId('trace-slots').hidden = false;
+    byId('trace-slot-count').textContent =
+      '执行中 ' +
+      data.running +
+      ' / ' +
+      data.settings.slots +
+      '（重型编程 ' +
+      data.coding +
+      ' / ' +
+      data.settings.codingSlots +
+      '） · 排队 ' +
+      data.queued +
+      ' · 暂缓 ' +
+      data.held +
+      ' · 待确认 ' +
+      data.confirmation;
+    const labels = {running: '执行中', queued: '排队', held: '暂缓', confirmation: '待确认'};
+    byId('trace-slot-holds').replaceChildren(
+      ...data.tasks.map(t => el('li', t.title + ' · ' + labels[t.state] + ' · 额度' + t.quota))
+    );
+    if (!edited) for (const [key, value] of Object.entries(data.settings)) slotSettings.elements[key].value = value;
+  }
+  slotSettings.oninput = () => {
+    edited = true;
+  };
+  slotSettings.onsubmit = async event => {
+    event.preventDefault();
+    const note = byId('trace-slot-note');
+    const {slots, codingSlots} = slotSettings.elements;
+    try {
+      const res = await fetch('/api/local/scheduler', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({slots: slots.valueAsNumber, codingSlots: codingSlots.valueAsNumber})
+      });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.error);
+      edited = false;
+      renderSlots(data);
+      note.textContent = '已保存';
+    } catch (error) {
+      note.textContent = error.message || '无法保存执行位设置。';
+    }
+  };
   let rows = [],
+    wanted = '',
     selected = '',
     frame = 0,
     playback,
@@ -164,6 +212,11 @@ export function mountTraceView() {
     note.textContent = [...(data.notes || []), ...(!rows.length ? ['暂无执行链路。'] : [])].join(' ');
     byId('trace-select-label').hidden = !rows.length;
     if (!changed && picker.options.length === rows.length) return;
+    if (wanted && rows.some(r => r.id === wanted)) {
+      selected = wanted;
+      wanted = '';
+      frame = 0;
+    }
     if (!rows.some(r => r.id === selected)) {
       selected = rows[0]?.id || '';
       frame = 0;
@@ -207,7 +260,10 @@ export function mountTraceView() {
     function poll() {
       if (!dialog.open || document.hidden || controller.signal.aborted) return;
       void Promise.all([
-        load('trace', renderTrace, () => {
+        load('scheduler', renderSlots, () => {
+          byId('trace-slots').hidden = true;
+        }),
+        load('trace' + (wanted ? '?task=' + encodeURIComponent(wanted.slice('task-'.length)) : ''), renderTrace, () => {
           note.textContent = '暂时无法读取执行链路。';
         }),
         load(
@@ -231,8 +287,17 @@ export function mountTraceView() {
       void refresh();
     }
   });
-  return () => {
-    if (dialog.open) return;
+  // `rowId` (for example task-<id> from the task history) opens with that row selected.
+  return rowId => {
+    if (typeof rowId === 'string' && rowId) {
+      wanted = rowId;
+      if (rows.some(r => r.id === rowId)) {
+        selected = rowId;
+        wanted = '';
+        frame = 0;
+      }
+    }
+    if (dialog.open) return renderSteps();
     dialog.showModal();
     if (!quotas.children.length) quotas.append(el('p', '正在查询本机额度…'));
     if (!rows.length) note.textContent = '正在读取执行链路…';

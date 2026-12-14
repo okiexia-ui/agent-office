@@ -182,6 +182,26 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     );
     CREATE INDEX IF NOT EXISTS idx_archive_created ON archive (created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_archive_kind_created ON archive (kind, created_at DESC);
+    CREATE TABLE IF NOT EXISTS task_archive (
+      id TEXT PRIMARY KEY,
+      request_id TEXT,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL,
+      source TEXT NOT NULL,
+      owner TEXT,
+      created_at INTEGER,
+      updated_at INTEGER,
+      archived_at INTEGER NOT NULL,
+      record TEXT NOT NULL,
+      card TEXT NOT NULL,
+      links TEXT NOT NULL,
+      outputs TEXT NOT NULL,
+      owner_name TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_task_archive_updated ON task_archive (updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_task_archive_status ON task_archive (status, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_task_archive_owner ON task_archive (owner, updated_at DESC);
+    CREATE VIRTUAL TABLE IF NOT EXISTS task_archive_fts USING fts5(id UNINDEXED, body, tokenize = 'trigram');
   `);
   try {
     chmodSync(dbPath, 0o600);
@@ -228,6 +248,17 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     INSERT OR IGNORE INTO archive (id, kind, scope, author_name, title, content, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
+
+  const stmtTaskDeleteFts = db.prepare(`DELETE FROM task_archive_fts WHERE id = ?`);
+  const stmtTaskInsertFts = db.prepare(`INSERT INTO task_archive_fts (id, body) VALUES (?, ?)`);
+  const stmtTaskUpsert = db.prepare(`
+    INSERT OR REPLACE INTO task_archive
+      (id, request_id, title, status, source, owner, created_at, updated_at, archived_at, record, card, links, outputs, owner_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const stmtTaskGet = db.prepare(`SELECT * FROM task_archive WHERE id = ?`);
+  const stmtTaskCount = db.prepare(`SELECT COUNT(*) AS count FROM task_archive`);
+  const stmtTaskIds = db.prepare(`SELECT id FROM task_archive ORDER BY id`);
 
   function ensureOpen() {
     if (closed) throw new MemoryError('团队记忆库已关闭。', 503);
@@ -365,6 +396,133 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     return stmt.all(...params, maxRows).map(rowToArchive);
   }
 
+  // Finished board tasks moved off the 200-card board (scripts/task-archive.mjs). Writes are
+  // synchronous so the Worker can archive inside a state mutation, before the state is saved.
+  function putTasks(entries) {
+    ensureOpen();
+    const rows = (Array.isArray(entries) ? entries : []).filter(e => typeof e?.id === 'string' && e.id && e.record);
+    if (!rows.length) return 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const e of rows) {
+        const r = e.record;
+        const outputs = typeof e.outputs === 'string' ? e.outputs : '';
+        stmtTaskUpsert.run(
+          e.id,
+          r.requestId ?? null,
+          r.title || '',
+          r.status,
+          r.source,
+          r.owner ?? null,
+          r.createdAt ?? null,
+          r.updatedAt ?? null,
+          Number.isFinite(e.archivedAt) ? Math.floor(e.archivedAt) : Date.now(),
+          JSON.stringify(r),
+          JSON.stringify(e.card ?? {}),
+          JSON.stringify(e.links ?? {}),
+          outputs,
+          typeof e.ownerName === 'string' ? e.ownerName : ''
+        );
+        stmtTaskDeleteFts.run(e.id);
+        stmtTaskInsertFts.run(e.id, [r.title, r.goal, outputs].filter(Boolean).join('\n'));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    notifyChange();
+    return rows.length;
+  }
+
+  function rowToTask(row) {
+    const parse = (raw, fallback) => {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return fallback;
+      }
+    };
+    return {
+      ...parse(row.record, {id: row.id}),
+      archived: true,
+      archivedAt: row.archived_at,
+      ownerName: row.owner_name,
+      outputs: row.outputs,
+      links: parse(row.links, {}),
+      card: parse(row.card, {})
+    };
+  }
+
+  function getTask(id) {
+    ensureOpen();
+    if (typeof id !== 'string' || !id) return null;
+    const row = stmtTaskGet.get(id);
+    return row ? rowToTask(row) : null;
+  }
+
+  // Filters: q (title, goal, outputs; trigram full-text index, shorter words fall back to a scan),
+  // status, source, member (owner id), from/to (ms, on the last update), exclude (live ids).
+  function searchTasks({
+    q = '',
+    status = '',
+    source = '',
+    member = '',
+    from = null,
+    to = null,
+    exclude = [],
+    limit = 50
+  } = {}) {
+    ensureOpen();
+    const clauses = [];
+    const params = [];
+    for (const [column, value] of [
+      ['status', status],
+      ['source', source],
+      ['owner', member]
+    ])
+      if (typeof value === 'string' && value) {
+        clauses.push(`t.${column} = ?`);
+        params.push(value);
+      }
+    if (Number.isFinite(from)) {
+      clauses.push('t.updated_at >= ?');
+      params.push(from);
+    }
+    if (Number.isFinite(to)) {
+      clauses.push('t.updated_at <= ?');
+      params.push(to);
+    }
+    const skip = [...exclude].filter(id => typeof id === 'string');
+    if (skip.length) {
+      clauses.push(`t.id NOT IN (${skip.map(() => '?').join(',')})`);
+      params.push(...skip);
+    }
+    const query = typeof q === 'string' ? q.trim() : '';
+    let join = '';
+    if (query) {
+      join = 'JOIN task_archive_fts f ON f.id = t.id';
+      clauses.push("f.body LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLike(query)}%`);
+    }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    const total = Number(
+      db.prepare(`SELECT COUNT(*) AS count FROM task_archive t ${join} ${where}`).get(...params)?.count || 0
+    );
+    const rows = db
+      .prepare(`SELECT t.* FROM task_archive t ${join} ${where} ORDER BY t.updated_at DESC, t.id LIMIT ?`)
+      .all(...params, clampLimit(limit, 50, 5000));
+    return {items: rows.map(rowToTask), total};
+  }
+
+  const taskArchive = {
+    put: putTasks,
+    get: getTask,
+    search: searchTasks,
+    count: () => (ensureOpen(), Number(stmtTaskCount.get()?.count || 0)),
+    ids: () => (ensureOpen(), stmtTaskIds.all().map(row => row.id))
+  };
+
   function relevantForPrompt(text = '', {limit = 5} = {}) {
     ensureOpen();
     const maxItems = clampLimit(limit, 5, 20);
@@ -457,6 +615,7 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     archiveCount,
     recordArchive,
     searchArchive,
+    taskArchive,
     relevantForPrompt,
     fetch: handleFetch,
     close

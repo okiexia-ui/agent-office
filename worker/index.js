@@ -6,6 +6,8 @@ import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 import {SCHEMA_VERSION} from './schema-version.js';
+import {archiveOverflow} from '../scripts/task-archive.mjs';
+import {TASK_SOURCES} from '../scripts/task-record.mjs';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '3.0.0';
@@ -66,6 +68,7 @@ export const TOOLS = [
       {
         agent_id: agentId,
         status: {type: 'string', enum: STATUSES},
+        lease_id: textField('续期当前任务的租约标识', 80),
         message: textField('Optional activity summary', 180)
       },
       ['agent_id']
@@ -87,7 +90,12 @@ export const TOOLS = [
         agent_id: agentId,
         title: textField('Task title', 80),
         description: textField('Task details', 400),
-        priority: {type: 'string', enum: ['normal', 'high']}
+        priority: {type: 'string', enum: ['normal', 'high', 'urgent']},
+        source: {
+          type: 'string',
+          enum: TASK_SOURCES,
+          description: 'Where the order came from (shared task record, scripts/task-record.mjs). Default: inferred.'
+        }
       },
       ['request_id', 'agent_id', 'title']
     ),
@@ -97,7 +105,10 @@ export const TOOLS = [
     name: 'office_claim_task',
     description:
       'Claim the next queued task, or resume a specified paused or unblocked task by ID. A project assignment includes project.directory, project.request and project.conversation for the assigned runtime.',
-    inputSchema: schema({agent_id: agentId, task_id: idField}, ['agent_id']),
+    inputSchema: schema(
+      {agent_id: agentId, task_id: idField, lease_id: textField('恢复已领取任务时提交其租约标识', 80)},
+      ['agent_id']
+    ),
     annotations: {readOnlyHint: false, idempotentHint: true}
   },
   {
@@ -113,6 +124,7 @@ export const TOOLS = [
           enum: TASK_STATUSES,
           description: 'Apply only while the task has this status.'
         },
+        lease_id: textField('领取时返回的租约标识', 80),
         status: {type: 'string', enum: TASK_UPDATES},
         progress: {type: 'number', minimum: 0, maximum: 100},
         result: textField('Result summary; do not include secrets', 2000)
@@ -257,15 +269,37 @@ async function snapshot(env) {
     if (env.PI_OFFICE) state.agents = [];
     return {state: normalizeState(state), etag: null};
   }
-  return {state: normalizeState(await object.json()), etag: object.etag};
+  const state = normalizeState(await object.json());
+  const previous = {state, etag: object.etag};
+  const scheduler = env.OFFICE_SCHEDULER;
+  if (scheduler) {
+    scheduler.observeBoard(state, undefined, env.TASK_ARCHIVE);
+    await scheduler.sweep();
+    if (scheduler.reconcileBoard(state)) {
+      await commit(env, previous, state);
+      return snapshot(env);
+    }
+  }
+  return previous;
 }
-async function commit(env, previous, state) {
+// A full board moves its oldest finished cards to the local task archive (env.TASK_ARCHIVE, the
+// office.sqlite store) before the write, so new orders always find a free slot. If the archive
+// cannot be written, the cards stay and the 200-card cap stays hard.
+function archiveFinishedOverflow(env, state) {
+  try {
+    archiveOverflow(state, env.TASK_ARCHIVE, MAX_TASKS);
+  } catch {}
+}
+async function commit(env, previous, state, operator = false) {
+  await env.OFFICE_SCHEDULER?.admitBoard(previous.state, state, operator);
+  archiveFinishedOverflow(env, state);
   state.revision = previous.state.revision + 1;
   state.updatedAt = Date.now();
   const result = await env.BUCKET.put(STATE_KEY, JSON.stringify(state), {
     onlyIf: previous.etag ? {etagMatches: previous.etag} : {etagDoesNotMatch: '*'},
     httpMetadata: {contentType: 'application/json'}
   });
+  if (result) env.OFFICE_SCHEDULER?.observeBoard(state, previous.state, env.TASK_ARCHIVE);
   return !!result;
 }
 const NO_CHANGE = Symbol('no state change');
@@ -690,6 +724,23 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
   }
   if (a.agent_id) id(a.agent_id, 'agent_id');
   if (a.task_id) id(a.task_id, 'task_id');
+  if (name === 'office_claim_task' && env.OFFICE_SCHEDULER) {
+    const {state} = await snapshot(env);
+    const agent = member(state, a.agent_id);
+    present(agent);
+    if (a.lease_id) env.OFFICE_SCHEDULER.boardHeartbeat(agent.id, a.lease_id);
+    const chosen = await env.OFFICE_SCHEDULER.claimBoard(state, agent.id, a.task_id);
+    if (!chosen) return {task: null, revision: state.revision};
+    const granted = env.OFFICE_SCHEDULER.get('board/' + chosen);
+    if (granted.presented && granted.lease.id !== a.lease_id) return {task: null, revision: state.revision};
+    a.task_id = chosen;
+  }
+  if (
+    name === 'office_update_task' &&
+    env.OFFICE_SCHEDULER &&
+    !env.OFFICE_SCHEDULER.boardCanUpdate(a.task_id, a.lease_id)
+  )
+    throw new Problem('此任务待确认，请先在任务看板核对本次成果。', 409);
   const result = await mutate(env, s => {
     if (name === 'office_register_agent') {
       const existing = s.agents.find(x => x.id === a.agent_id);
@@ -767,7 +818,12 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         return {task: previous};
       }
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
-      if (s.tasks.length >= MAX_TASKS) throw new Problem(`Task capacity is ${MAX_TASKS}.`, 409);
+      archiveFinishedOverflow(env, s);
+      if (s.tasks.length >= MAX_TASKS)
+        throw new Problem(
+          `Task capacity is ${MAX_TASKS}: every task on the board is still unfinished. Finish some of them first.`,
+          409
+        );
       const t = {
         id: 'task_' + requestId.slice(0, 59),
         requestId,
@@ -775,9 +831,10 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         description: str(a.description ?? '', 'description', 400, false),
         agentId: agent.id,
         progress: 0,
-        priority: pick(a.priority ?? 'normal', ['normal', 'high'], 'priority'),
+        priority: pick(a.priority ?? 'normal', ['normal', 'high', 'urgent'], 'priority'),
         status: 'queued',
-        created: Date.now()
+        created: Date.now(),
+        ...(a.source !== undefined && {source: pick(a.source, TASK_SOURCES, 'source')})
       };
       if (s.tasks.some(x => x.id === t.id)) throw new Problem('Task ID already exists.', 409);
       s.tasks.push(t);
@@ -808,6 +865,8 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     if (name === 'office_update_task') {
       const agent = member(s, a.agent_id);
       const t = task(s, a.task_id);
+      if (env.OFFICE_SCHEDULER && !env.OFFICE_SCHEDULER.boardCanUpdate(t.id, a.lease_id))
+        throw new Problem('任务租约已变更，请在看板核对当前状态。', 409);
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
       const result = a.result === undefined ? t.result : str(a.result, 'result', 2000, false);
       const status = reportedTaskStatus(
@@ -854,8 +913,11 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     }
   });
   const claimed = name === 'office_claim_task' && result.result.task;
+  if (name === 'office_heartbeat') env.OFFICE_SCHEDULER?.boardHeartbeat(a.agent_id, a.lease_id);
+  const lease = claimed && env.OFFICE_SCHEDULER?.presentBoard(claimed.id, a.lease_id);
+  if (claimed && env.OFFICE_SCHEDULER && !lease) return {task: null, revision: result.state.revision};
   const project = claimed && (await env.OFFICE_PROJECT_BRIEF?.(claimed.id, claimed.agentId));
-  return {...result.result, ...(project && {project}), revision: result.state.revision};
+  return {...result.result, ...(project && {project}), ...(lease && {lease}), revision: result.state.revision};
 }
 export function validateReplacement(input, current) {
   if (
@@ -924,7 +986,7 @@ export function validateReplacement(input, current) {
       description: str(t.description ?? '', 'description', 400, false),
       agentId: id(t.agentId),
       progress: status === 'done' ? 100 : previous ? t.progress : 0,
-      priority: pick(t.priority, ['normal', 'high'], 'priority'),
+      priority: pick(t.priority, ['normal', 'high', 'urgent'], 'priority'),
       status,
       ...(result !== undefined && {result}),
       ...(status === 'done' && previous.status !== status && {completedAt: Date.now()}),
@@ -1049,9 +1111,10 @@ function assetBody(asset) {
   asset.bytes ??= Uint8Array.from(atob(asset.base64), char => char.charCodeAt(0));
   return asset.bytes;
 }
-export function createWorker(assets = {}) {
+export function createWorker(assets = {}, scheduler) {
   return {
     async fetch(request, env) {
+      if (scheduler) env = {...env, OFFICE_SCHEDULER: scheduler};
       try {
         const url = new URL(request.url);
         const origin = request.headers.get('origin');
@@ -1183,7 +1246,7 @@ export function createWorker(assets = {}) {
             if (!Number.isInteger(input.revision) || input.revision !== previous.state.revision)
               throw new Problem('The office has changed. Reload and retry your change.', 409);
             const s = validateReplacement(input, previous.state);
-            if (!(await commit(env, previous, s)))
+            if (!(await commit(env, previous, s, true)))
               throw new Problem('Another Agent updated the office. Reload and retry.', 409);
             return json(outputState(s));
           }
