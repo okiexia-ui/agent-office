@@ -65,7 +65,7 @@ export function openOfficeScheduler({
     rows.set(row.key, row);
     return row;
   }
-  function enqueue(spec) {
+  function enqueue(spec, updateBoard = false) {
     const key = spec.key || spec.id;
     if (!key) throw Error('缺少任务编号。');
     const record = normalizeTaskRecord(spec);
@@ -80,6 +80,7 @@ export function openOfficeScheduler({
     };
     if (row) {
       if (
+        updateBoard &&
         pending(row) &&
         (row.resource !== dispatch.resource ||
           row.heavy !== dispatch.heavy ||
@@ -350,7 +351,7 @@ export function openOfficeScheduler({
           previous?.tasks.some(p => p.id === t.id && p.status !== 'queued')
         )
           save({...row, status: 'queued', reason: '', confirmation: false});
-        enqueue(boardSpec(t, state));
+        enqueue(boardSpec(t, state), true);
       } else if (t.status === 'active') {
         const lease = row?.lease || row?.lostLease;
         const visual =
@@ -453,7 +454,7 @@ export function openOfficeScheduler({
     if (id && !candidates.length) throw conflict('此任务无法领取，请核对任务和负责人。');
     const timeout = AbortSignal.timeout(1500);
     for (const t of candidates) {
-      let row = enqueue(boardSpec(t, state));
+      let row = enqueue(boardSpec(t, state), true);
       if (row.confirmation && !operator) continue;
       if (!pending(row) && row.status !== 'active') {
         if (t.status === 'queued' || !id) continue;
