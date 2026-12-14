@@ -64,6 +64,7 @@ export function mountTraceView() {
     note = byId('trace-note'),
     quotas = byId('trace-quota');
   let rows = [],
+    wanted = '',
     selected = '',
     frame = 0,
     playback,
@@ -164,6 +165,11 @@ export function mountTraceView() {
     note.textContent = [...(data.notes || []), ...(!rows.length ? ['暂无执行链路。'] : [])].join(' ');
     byId('trace-select-label').hidden = !rows.length;
     if (!changed && picker.options.length === rows.length) return;
+    if (wanted && rows.some(r => r.id === wanted)) {
+      selected = wanted;
+      wanted = '';
+      frame = 0;
+    }
     if (!rows.some(r => r.id === selected)) {
       selected = rows[0]?.id || '';
       frame = 0;
@@ -207,7 +213,7 @@ export function mountTraceView() {
     function poll() {
       if (!dialog.open || document.hidden || controller.signal.aborted) return;
       void Promise.all([
-        load('trace', renderTrace, () => {
+        load('trace' + (wanted ? '?task=' + encodeURIComponent(wanted.slice('task-'.length)) : ''), renderTrace, () => {
           note.textContent = '暂时无法读取执行链路。';
         }),
         load(
@@ -231,8 +237,17 @@ export function mountTraceView() {
       void refresh();
     }
   });
-  return () => {
-    if (dialog.open) return;
+  // `rowId` (for example task-<id> from the task history) opens with that row selected.
+  return rowId => {
+    if (typeof rowId === 'string' && rowId) {
+      wanted = rowId;
+      if (rows.some(r => r.id === rowId)) {
+        selected = rowId;
+        wanted = '';
+        frame = 0;
+      }
+    }
+    if (dialog.open) return renderSteps();
     dialog.showModal();
     if (!quotas.children.length) quotas.append(el('p', '正在查询本机额度…'));
     if (!rows.length) note.textContent = '正在读取执行链路…';

@@ -7,6 +7,7 @@ import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 import {SCHEMA_VERSION} from './schema-version.js';
 import {archiveOverflow} from '../scripts/task-archive.mjs';
+import {TASK_SOURCES} from '../scripts/task-record.mjs';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '3.0.0';
@@ -88,7 +89,12 @@ export const TOOLS = [
         agent_id: agentId,
         title: textField('Task title', 80),
         description: textField('Task details', 400),
-        priority: {type: 'string', enum: ['normal', 'high']}
+        priority: {type: 'string', enum: ['normal', 'high']},
+        source: {
+          type: 'string',
+          enum: TASK_SOURCES,
+          description: 'Where the order came from (shared task record, scripts/task-record.mjs). Default: inferred.'
+        }
       },
       ['request_id', 'agent_id', 'title']
     ),
@@ -792,7 +798,8 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         progress: 0,
         priority: pick(a.priority ?? 'normal', ['normal', 'high'], 'priority'),
         status: 'queued',
-        created: Date.now()
+        created: Date.now(),
+        ...(a.source !== undefined && {source: pick(a.source, TASK_SOURCES, 'source')})
       };
       if (s.tasks.some(x => x.id === t.id)) throw new Problem('Task ID already exists.', 409);
       s.tasks.push(t);

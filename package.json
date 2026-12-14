@@ -59,6 +59,7 @@
     "scripts/textedit.jxa",
     "scripts/visual-delivery.mjs",
     "scripts/reconcile-office-data.mjs",
+    "scripts/task-*.mjs",
     "worker/*.js"
   ],
   "scripts": {
