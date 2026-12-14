@@ -66,6 +66,7 @@ export async function legacyHarnessRunning({
 export function createPrivateChatIntake({
   officeCall,
   coordinator,
+  scheduler,
   agentId = INTAKE_AGENT_ID,
   tokenBudget = DEFAULT_BUDGET,
   baseUrl = () => '',
@@ -83,6 +84,19 @@ export function createPrivateChatIntake({
     paused = '';
   const announced = new Set(),
     woken = new Set();
+  const delivering = new Map();
+  const lifetime = new AbortController();
+  async function recoverDelivery(row) {
+    const lease = row.lease || row.lostLease;
+    const channel = row.id.startsWith('hf_done_');
+    const {messages = []} = await officeCall(channel ? 'office_get_channel_messages' : 'office_get_messages', {
+      agent_id: agentId,
+      ...(channel && {after_sequence: 0})
+    });
+    const receipt = messages.find(m => m.requestId === row.id);
+    if (receipt)
+      await scheduler.recoverEvidence(row.key, lease.id, {complete: true, receipt: receipt.id, output: receipt.id});
+  }
 
   const link = suffix => {
     const base = baseUrl();
@@ -90,8 +104,49 @@ export function createPrivateChatIntake({
   };
   const goalLink = goal => link('/?coordinator=' + encodeURIComponent(goal.id));
   const deliveryLink = goal => link('/api/coordinator/goals/' + encodeURIComponent(goal.id) + '/delivery');
+  function deliver(tool, args, authoritativeGoal) {
+    if (!scheduler) return officeCall(tool, args);
+    const key = 'delivery/' + args.request_id;
+    if (delivering.has(key) || scheduler.get(key)?.status === 'done') return;
+    const job = (async () => {
+      const row = scheduler.get(key);
+      const lease = row?.lease || row?.lostLease;
+      if (lease) {
+        // A crash may have separated the office's committed message from this receipt.
+        await recoverDelivery(row);
+        if (scheduler.get(key)?.confirmation) return;
+      }
+      await scheduler.run(
+        {
+          key,
+          id: args.request_id,
+          source: 'private_chat',
+          owner: agentId,
+          title: '私聊结果投递',
+          goal: authoritativeGoal || args.content.slice(0, 80)
+        },
+        async ({recordEvidence}) => {
+          let result;
+          try {
+            result = await officeCall(tool, args);
+          } catch (error) {
+            throw Object.assign(error, {confirmation: true});
+          }
+          if (!result?.message?.id) throw Object.assign(Error('办公室未返回投递回执，待确认。'), {confirmation: true});
+          recordEvidence({complete: true, receipt: result.message.id, output: result.message.id});
+          return result.message.id;
+        },
+        {signal: lifetime.signal}
+      );
+    })()
+      .catch(error => {
+        if (!stopped) onError(error);
+      })
+      .finally(() => delivering.delete(key));
+    delivering.set(key, job);
+  }
   const reply = (message, content) =>
-    officeCall('office_reply_message', {
+    deliver('office_reply_message', {
       agent_id: agentId,
       message_id: message.id,
       request_id: replyId(message.id),
@@ -116,12 +171,13 @@ export function createPrivateChatIntake({
     if (announced.has(goal.id)) return;
     if (!['awaiting_acceptance', 'delivered'].includes(goal.status)) return;
     if (!goal.history?.some(h => h.event === 'awaiting_approval')) return;
-    await officeCall('office_post_channel_message', {
+    await deliver('office_post_channel_message', {
       agent_id: agentId,
       request_id: 'hf_done_' + goal.id.replace(/-/g, '').slice(0, 32),
       content: resultText(goal, deliveryLink(goal))
     });
-    announced.add(goal.id);
+    if (!scheduler || scheduler.get('delivery/hf_done_' + goal.id.replace(/-/g, '').slice(0, 32))?.status === 'done')
+      announced.add(goal.id);
   }
 
   async function pass() {
@@ -207,15 +263,18 @@ export function createPrivateChatIntake({
       timer = setInterval(poll, intervalMs);
       timer.unref?.();
       unsubscribe = subscribe?.(poll);
+      for (const row of scheduler?.interruptedDeliveries() || []) await recoverDelivery(row).catch(onError);
       await poll();
     },
     status: () => ({running: Boolean(timer) && !stopped, paused}),
     poll,
     async stop() {
       stopped = true;
+      lifetime.abort();
       clearInterval(timer);
       unsubscribe?.();
       await current;
+      await Promise.allSettled(delivering.values());
     }
   };
 }

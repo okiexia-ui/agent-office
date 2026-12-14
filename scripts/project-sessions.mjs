@@ -103,6 +103,7 @@ const STOPPED_WITH_CHANGES = '已停止本轮。已写入的文件改动可在�
 export async function openProjectSessions({
   dir,
   workspaceRoot,
+  scheduler,
   localAvailable,
   localStatus,
   codexAvailable = false,
@@ -223,8 +224,13 @@ export async function openProjectSessions({
     s.agentId ??= 'pi-local';
     s.engine ??= 'member';
     s.autoTest ??= false;
-    if (s.status === 'running' && s.turns.at(-1)?.kind !== 'external')
-      await finish(s, s.turns.at(-1), {status: 'stopped', error: '上次运行因本地服务退出而中断，可以继续当前会话。'});
+    if (s.status === 'running' && s.turns.at(-1)?.kind !== 'external' && !(scheduler && s.turns.at(-1)?.dispatchStatus))
+      await finish(s, s.turns.at(-1), {
+        status: 'stopped',
+        error: scheduler
+          ? '上次运行中断，请核对已写入的文件。本轮待确认。'
+          : '上次运行因本地服务退出而中断，可以继续当前会话。'
+      });
     else sessions.set(s.id, s);
   }
 
@@ -438,13 +444,58 @@ export async function openProjectSessions({
   async function execute(s, turn, controller, member) {
     let result;
     try {
-      await runTurn(s, turn, controller.signal, member);
-      controller.signal.throwIfAborted();
-      result = {status: 'done'};
+      const work = async ({signal, leaseId, recordEvidence}) => {
+        const folder = await folderFor(s.projectPath);
+        if (folder.identity !== s.identity || folder.projectPath !== s.projectPath)
+          throw new Error('项目文件夹已更换，请重新选择。');
+        if (scheduler) {
+          turn.dispatchStatus = 'active';
+          await enqueue(() => save(s));
+        }
+        await runTurn(s, turn, signal, member);
+        signal.throwIfAborted();
+        if (recordEvidence) {
+          // The saved reply and passing test/review are the durable receipt for this turn.
+          turn.artifactVersion = (turn.artifactVersion || 0) + 1;
+          turn.completionLease = leaseId;
+          await enqueue(() => save(s));
+          recordEvidence({complete: true, artifactVersion: turn.artifactVersion, output: {status: 'done'}});
+        }
+        return {status: 'done'};
+      };
+      result = scheduler
+        ? await scheduler.run(
+            {
+              id: 'coding-' + turn.id,
+              key: turn.id,
+              owner: s.agentId,
+              goal: turn.prompt,
+              title: s.title,
+              source: 'coding',
+              heavy: true,
+              createdAt: turn.startedAt,
+              directory: s.projectPath,
+              resource: 'coding-owner/' + s.agentId,
+              priority: turn.priority,
+              providers:
+                s.engine === 'harness'
+                  ? ['claude', 'codex', s.reviewer]
+                  : [member.kind === 'codex' ? 'codex' : member.connection?.model]
+            },
+            work,
+            {signal: controller.signal}
+          )
+        : await work({signal: controller.signal});
     } catch (error) {
+      if (closed && scheduler) {
+        running.delete(s.id);
+        return;
+      }
       result = controller.signal.aborted
         ? {status: 'stopped', error: STOPPED_WITH_CHANGES}
-        : {status: 'failed', error: error.message || '成员运行失败。'};
+        : {status: error.confirmation ? 'stopped' : 'failed', error: error.message || '成员运行失败。'};
+      const row = scheduler?.get(turn.id);
+      if (controller.signal.aborted && row && !row.confirmation) scheduler.finish(row, 'paused');
     }
     try {
       await enqueue(async () => {
@@ -495,9 +546,21 @@ export async function openProjectSessions({
       member = {...member, kind: 'codex', name, available: true};
     }
     if (!member.available) throw new StudioError('成员的模型尚未就绪，请检查模型设置。', 503);
-    if ([...sessions.values()].some(other => other.agentId === s.agentId && other.status === 'running'))
+    if (
+      s.status === 'running' ||
+      (!scheduler && [...sessions.values()].some(other => other.agentId === s.agentId && other.status === 'running'))
+    )
       throw new StudioError('此成员正在执行另一项项目任务。', 409);
-    if (busy(s.projectPath) || checks.isRunning(s.projectPath))
+    if (
+      (!scheduler && busy(s.projectPath)) ||
+      checks.isRunning(s.projectPath) ||
+      [...sessions.values()].some(
+        other =>
+          other.status === 'running' &&
+          overlaps(other.projectPath, s.projectPath) &&
+          (externalTask(other) || member.kind === 'external')
+      )
+    )
       throw new StudioError('这个项目正在运行任务。请等待完成或先停止。', 409);
     const folder = await folderFor(s.projectPath);
     if (folder.identity !== s.identity || folder.projectPath !== s.projectPath)
@@ -509,6 +572,10 @@ export async function openProjectSessions({
       agentName: member.name,
       prompt,
       status: 'running',
+      ...(scheduler && {
+        priority: ['urgent', 'high'].includes(form.priority) ? form.priority : 'normal',
+        ...(member.kind !== 'external' && {dispatchStatus: 'queued'})
+      }),
       startedAt: now(),
       finishedAt: null,
       reply: '',
@@ -544,6 +611,15 @@ export async function openProjectSessions({
     if (!turn.taskId && !stop) {
       const folder = await folderFor(s.projectPath);
       if (folder.identity !== s.identity) throw new StudioError('原项目文件夹已被替换。', 409);
+      scheduler?.boardAssignment('task_' + turn.id, {
+        owner: s.agentId,
+        source: 'coding',
+        title: s.title,
+        goal: turn.prompt,
+        directory: s.projectPath,
+        priority: turn.priority,
+        heavy: true
+      });
       try {
         ({task} = await officeCall('office_create_task', {
           ...owner,
@@ -634,12 +710,14 @@ export async function openProjectSessions({
       ...(turn.authWait && {authWait: turn.authWait.provider}),
       progress: {
         step: events.length,
-        ...(['reviewing', 'blocked'].includes(turn.dispatchStatus)
-          ? {operation: turn.dispatchStatus, path: ''}
-          : (events.at(-1) ?? {
-              operation: externalTask(s) ? (turn.dispatchStatus === 'active' ? 'claimed' : 'queued') : 'thinking',
-              path: ''
-            }))
+        ...(turn.dispatchStatus === 'queued'
+          ? {operation: 'queued', path: ''}
+          : ['reviewing', 'blocked'].includes(turn.dispatchStatus)
+            ? {operation: turn.dispatchStatus, path: ''}
+            : (events.at(-1) ?? {
+                operation: externalTask(s) ? (turn.dispatchStatus === 'active' ? 'claimed' : 'queued') : 'thinking',
+                path: ''
+              }))
       }
     };
   }
@@ -654,6 +732,26 @@ export async function openProjectSessions({
     await job?.promise;
   }
   return {
+    async restoreQueued() {
+      if (!scheduler) return;
+      for (const s of sessions.values()) {
+        const turn = s.turns.at(-1);
+        if (s.status !== 'running' || !turn?.dispatchStatus || externalTask(s) || running.has(s.id)) continue;
+        if (turn.completionLease && turn.artifactVersion && turn.reply)
+          await scheduler.recoverEvidence(turn.id, turn.completionLease, {
+            complete: true,
+            artifactVersion: turn.artifactVersion,
+            output: {status: 'done'}
+          });
+        let member = await resolveMember(s.agentId);
+        if (s.engine !== 'member') member = {...member, kind: 'codex', name: turn.agentName, id: s.agentId};
+        if (!member) continue;
+        const controller = new AbortController();
+        const promise = execute(s, turn, controller, member);
+        running.set(s.id, {controller, promise});
+        promise.catch(error => console.error('无法恢复项目任务：' + error.message));
+      }
+    },
     traceSessions() {
       return sessions.values();
     },

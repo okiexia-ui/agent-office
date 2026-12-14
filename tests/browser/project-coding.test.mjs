@@ -115,6 +115,7 @@ async function startOffice(t, team = false) {
       OFFICE_WORKSPACE_ROOT: project,
       OFFICE_PORT: '0',
       OFFICE_PI_BIN: path.join(fixture, 'absent-pi'),
+      OFFICE_CODEXBAR_BIN: path.join(fixture, 'absent-quota-reader'),
       OFFICE_CLAUDE_BIN: claude,
       OFFICE_CODEX_BIN: cli
     },

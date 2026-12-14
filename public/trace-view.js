@@ -63,6 +63,53 @@ export function mountTraceView() {
   const detail = byId('trace-detail'),
     note = byId('trace-note'),
     quotas = byId('trace-quota');
+  const slotSettings = byId('trace-slot-settings');
+  let edited = false;
+  function renderSlots(data) {
+    byId('trace-slots').hidden = false;
+    byId('trace-slot-count').textContent =
+      '执行中 ' +
+      data.running +
+      ' / ' +
+      data.settings.slots +
+      '（重型编程 ' +
+      data.coding +
+      ' / ' +
+      data.settings.codingSlots +
+      '） · 排队 ' +
+      data.queued +
+      ' · 暂缓 ' +
+      data.held +
+      ' · 待确认 ' +
+      data.confirmation;
+    const labels = {running: '执行中', queued: '排队', held: '暂缓', confirmation: '待确认'};
+    byId('trace-slot-holds').replaceChildren(
+      ...data.tasks.map(t => el('li', t.title + ' · ' + labels[t.state] + ' · 额度' + t.quota))
+    );
+    if (!edited) for (const [key, value] of Object.entries(data.settings)) slotSettings.elements[key].value = value;
+  }
+  slotSettings.oninput = () => {
+    edited = true;
+  };
+  slotSettings.onsubmit = async event => {
+    event.preventDefault();
+    const note = byId('trace-slot-note');
+    const {slots, codingSlots} = slotSettings.elements;
+    try {
+      const res = await fetch('/api/local/scheduler', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({slots: slots.valueAsNumber, codingSlots: codingSlots.valueAsNumber})
+      });
+      const data = await res.json();
+      if (!res.ok) throw Error(data.error);
+      edited = false;
+      renderSlots(data);
+      note.textContent = '已保存';
+    } catch (error) {
+      note.textContent = error.message || '无法保存执行位设置。';
+    }
+  };
   let rows = [],
     selected = '',
     frame = 0,
@@ -207,6 +254,9 @@ export function mountTraceView() {
     function poll() {
       if (!dialog.open || document.hidden || controller.signal.aborted) return;
       void Promise.all([
+        load('scheduler', renderSlots, () => {
+          byId('trace-slots').hidden = true;
+        }),
         load('trace', renderTrace, () => {
           note.textContent = '暂时无法读取执行链路。';
         }),

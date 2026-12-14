@@ -9,6 +9,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
+import {createOfficeQuota} from './office-quota.mjs';
+import {openOfficeScheduler} from './office-scheduler.mjs';
 import {createLocalEventBus} from './local-events.mjs';
 import {detectLegacyHarnessServices} from './legacy-harness-services.mjs';
 import {createChannelHandoff} from './channel-handoff.mjs';
@@ -29,7 +31,7 @@ import {createHarnessLead} from './project-harness.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
 import {createCliTaskExecutor, createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
-import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
+import {createCoordinatorRuntime, planningMember} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
 import {createPrivateChatIntake} from './coordinator-intake.mjs';
 import {createPiFiles} from './pi-files.mjs';
@@ -201,6 +203,8 @@ function mcpClient(url) {
 }
 
 let office,
+  scheduler,
+  quota,
   dataProtection,
   model,
   studio,
@@ -495,8 +499,27 @@ async function startAgent(profile, connection, onStopped = () => {}) {
   const avatar = connection ? 'API' : 'Pi';
   const workspace = !connection && files ? await files.rootFor(profile.id) : undefined;
   const ready = Promise.withResolvers();
+  let boardLease;
   const run = runOfficePi({
-    call,
+    call: scheduler
+      ? async (name, args) => {
+          if (name === 'office_publish_visual' && args.require_active_task && args.task_id)
+            scheduler.expectBoardVisual(args.task_id, boardLease?.id, args.request_id);
+          const useLease =
+            name === 'office_claim_task' ||
+            name === 'office_heartbeat' ||
+            (name === 'office_update_task' && boardLease?.taskId === args.task_id);
+          const result = await call(name, useLease && boardLease ? {...args, lease_id: boardLease.id} : args);
+          if (result.lease) boardLease = {taskId: result.task.id, id: result.lease.id};
+          if (
+            name === 'office_update_task' &&
+            result.task?.id === boardLease?.taskId &&
+            result.task.status !== 'active'
+          )
+            boardLease = null;
+          return result;
+        }
+      : call,
     agentId: profile.id,
     name: profile.name,
     role: profile.role,
@@ -630,6 +653,8 @@ try {
     const note = describeProtection(dataProtection);
     if (note) console.log(note);
     if (dataProtection.warning) console.error('警告：' + dataProtection.warning);
+    quota = createOfficeQuota({env, signal});
+    scheduler = openOfficeScheduler({dir: path.join(stateDir, 'scheduler'), allowance: quota.allowance});
   }
   if (!shared)
     studio = await openAgentStudio({
@@ -649,6 +674,7 @@ try {
   if (studio) files = createPiFiles(stateDir, id => id === 'pi-local' || studio.isLocalPi(id));
   if (!shared)
     projects = await openProjectSessions({
+      scheduler,
       dir: path.join(stateDir, 'projects'),
       workspaceRoot,
       codexAvailable: Boolean(codex),
@@ -776,6 +802,9 @@ try {
       signal
     });
     const rawEngine = await openCoordinator({
+      scheduler,
+      planningMember,
+      onScheduleChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()}),
       dir: path.join(stateDir, 'coordinator'),
       ...callbacks,
       validateProjectPath: rawPath => projects.validateFolder(rawPath),
@@ -814,6 +843,8 @@ try {
     });
   }
   office = await startOfficeServer({
+    scheduler,
+    quota,
     legacyServices: shared ? [] : await detectLegacyHarnessServices(),
     coordinator,
     stateDir,
@@ -863,11 +894,13 @@ try {
   await studio?.restore({deferLocal: true});
   if (piConfigured()) await bootPi();
   await studio?.restore();
+  await projects?.restoreQueued?.();
   coordinator?.start();
   // Private chats to the Harness seat become Coordinator goals while this process runs.
   if (coordinator && !shared) {
     const budget = Number(env.OFFICE_PRIVATE_CHAT_BUDGET);
     intake = createPrivateChatIntake({
+      scheduler,
       officeCall: (name, args) => call(name, args),
       coordinator: coordinatorEngine,
       ...(Number.isSafeInteger(budget) && budget > 0 && {tokenBudget: budget}),
@@ -892,11 +925,14 @@ try {
   }
 } finally {
   controller.abort();
+  const closingProjects = projects?.close();
+  const closingIntake = intake?.stop();
+  scheduler?.close();
   handoff?.stop();
   try {
-    await intake?.stop();
+    await closingIntake;
     await coordinator?.close();
-    await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.(), mcpHub?.close()]);
+    await Promise.allSettled([closingProjects, studio?.close(), stopPi?.(), mcpHub?.close()]);
     await model?.close();
   } finally {
     try {

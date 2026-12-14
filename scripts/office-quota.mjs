@@ -150,7 +150,7 @@ export function createOfficeQuota({
     cache.set(key, {pending});
     return pending;
   }
-  return async () => ({
+  const snapshot = async () => ({
     providers: await Promise.all(
       Object.entries(names).map(async ([id, name]) => {
         const [allowance, tokens] = await Promise.all([get(id, 'quota'), get(id, 'today')]);
@@ -158,4 +158,6 @@ export function createOfficeQuota({
       })
     )
   });
+  snapshot.allowance = provider => get(provider, 'quota');
+  return snapshot;
 }

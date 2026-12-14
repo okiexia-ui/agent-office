@@ -5,6 +5,8 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createOfficeTrace} from './office-trace.mjs';
 import {createOfficeQuota} from './office-quota.mjs';
+import {openOfficeScheduler} from './office-scheduler.mjs';
+import {readForm} from './agent-studio.mjs';
 import {createWorker} from '../worker/index.js';
 import {localBackend, localRequest} from './office-upstream.mjs';
 
@@ -124,6 +126,7 @@ export function createOfficeRequestHandler({
   mcpHub,
   memory,
   control,
+  scheduler,
   trace,
   quota,
   getPort
@@ -179,7 +182,24 @@ export function createOfficeRequestHandler({
       }
       const beforeWrites = backend.writeCount?.() ?? -1;
       let response;
-      if (url.pathname === '/api/local/trace' || url.pathname === '/api/local/quota') {
+      if (url.pathname === '/api/local/scheduler') {
+        const headers = {'Cache-Control': 'no-store'};
+        if (!scheduler || backend.remoteOrigin)
+          response = Response.json({error: '此办公室没有本机调度器。'}, {status: 404, headers});
+        else if (![null, 'none', 'same-origin'].includes(request.headers.get('sec-fetch-site')))
+          response = Response.json({error: '仅接受本机同源请求。'}, {status: 403, headers});
+        else if (request.method === 'GET') response = Response.json(scheduler.summary(), {headers});
+        else if (
+          request.method === 'POST' &&
+          request.headers.get('content-type')?.split(';')[0] === 'application/json'
+        ) {
+          try {
+            response = Response.json(scheduler.configure(await readForm(request, 1024)), {headers});
+          } catch (error) {
+            response = Response.json({error: error.message}, {status: error.status || 400, headers});
+          }
+        } else response = Response.json({error: '请使用 GET 读取或 POST 保存执行位设置。'}, {status: 405, headers});
+      } else if (url.pathname === '/api/local/trace' || url.pathname === '/api/local/quota') {
         const headers = {
           'Cache-Control': 'no-store',
           'X-Content-Type-Options': 'nosniff',
@@ -295,12 +315,19 @@ export async function startOfficeServer({
   memory,
   legacyServices,
   readQuota,
+  scheduler,
+  quota,
   // Optional handler for /api/local/* (activity and shutdown for the desktop app).
   control
 } = {}) {
   const port = Number(env.OFFICE_PORT || 3080);
+  const lifetime = new AbortController();
+  quota ??= createOfficeQuota({env, read: readQuota, signal: lifetime.signal});
+  const ownScheduler = !scheduler && !env.OFFICE_REMOTE_ORIGIN;
+  if (ownScheduler)
+    scheduler = openOfficeScheduler({dir: path.join(stateDir, 'scheduler'), allowance: quota.allowance});
   const backend = await localBackend(
-    createWorker(),
+    createWorker({}, scheduler),
     path.resolve(stateDir),
     env,
     studioFetch,
@@ -313,7 +340,6 @@ export async function startOfficeServer({
     memory,
     legacyServices
   );
-  const lifetime = new AbortController();
   const server = http.createServer(
     createOfficeRequestHandler({
       backend,
@@ -324,7 +350,8 @@ export async function startOfficeServer({
       memory,
       control,
       trace: createOfficeTrace({stateDir, projects, handoff, env}),
-      quota: createOfficeQuota({env, read: readQuota, signal: lifetime.signal}),
+      quota,
+      scheduler,
       getPort: () => server.address().port
     })
   );
@@ -340,6 +367,7 @@ export async function startOfficeServer({
     setMemberSeat: backend.setMemberSeat,
     setMemberAppearance: backend.setMemberAppearance,
     close: () => {
+      if (ownScheduler) scheduler.close();
       lifetime.abort();
       events?.close();
       return new Promise(resolve => server.close(resolve));

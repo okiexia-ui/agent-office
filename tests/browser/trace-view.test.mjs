@@ -67,6 +67,12 @@ test('顶部打开链路额度，回放交接、打开轮次和成果，切换�
   await page.goto(server.url);
   await page.getByRole('button', {name: '链路与额度', exact: true}).click();
   const view = page.getByRole('dialog', {name: '链路与额度'});
+  await view.getByText(/执行中 0 \/ 3/).waitFor();
+  await view.getByText('执行位设置', {exact: true}).click();
+  await view.getByLabel('执行位总数').fill('4');
+  await view.getByLabel('重型编程上限').fill('1');
+  await view.getByRole('button', {name: '保存设置'}).click();
+  await view.getByText(/执行中 0 \/ 4（重型编程 0 \/ 1）/).waitFor();
   await view.getByText('上次成功', {exact: false}).waitFor();
   assert.match(await view.innerText(), /今日 Token · 1,200/);
   await view.getByText('未安装 agy。').waitFor();
