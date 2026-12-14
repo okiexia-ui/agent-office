@@ -191,6 +191,7 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
         let recent: String
     }
     private struct LaunchResult: Decodable {
+        let warning: String?
         var url: String?
         var borrowed: Bool?
         var offices: [OfficeChoice]?
@@ -275,6 +276,9 @@ final class OfficeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSO
                 self.base = url
                 self.presentStatus("正在打开工作台…", failed: false)
                 self.browser.load(URLRequest(url: url))
+                if let warning = result?.warning, !warning.isEmpty {
+                    self.notice("请核对办公室数据", warning)
+                }
             }
         }
         do { try process.run() }

@@ -10,7 +10,7 @@ import {openOfficeMemory} from '../scripts/office-memory.mjs';
 import {protectOfficeData} from '../scripts/office-backup.mjs';
 import {createOfficeTrace} from '../scripts/office-trace.mjs';
 import {reconcileOfficeDirs} from '../scripts/reconcile-office-data.mjs';
-import {archiveOverflow} from '../scripts/task-archive.mjs';
+import {archiveEntryFor, archiveOverflow} from '../scripts/task-archive.mjs';
 import {FINISHED_TASK_STATUSES, TASK_SOURCES, normalizeTaskRecord, taskSourceOf} from '../scripts/task-record.mjs';
 import {createTaskSearch, parseTaskFilters} from '../scripts/task-search.mjs';
 import {SCHEMA_VERSION} from '../worker/schema-version.js';
@@ -320,4 +320,61 @@ test('reconcile still reports an archived task that really disappeared as lost',
   const kept = await reconcileOfficeDirs(before, after);
   assert.equal(kept.hasLoss, false);
   assert.equal(kept.categories.tasks.counts.archivedNow, 1);
+});
+
+test('replaying a full request id after archival preserves the original result and rejects collisions', async t => {
+  const {call, memory, state} = await office(t);
+  await call('office_register_agent', {agent_id: 'a', name: '甲'});
+  const prefix = 'a'.repeat(59),
+    request_id = prefix + 'x';
+  const create = extra => order(call, 'a', 1, {request_id, priority: 'urgent', ...extra});
+  const first = await create();
+  await finish(call, 'a', first.id, 'first result');
+  await assert.rejects(create({request_id: prefix + 'y'}), /Task ID already exists/);
+  for (let i = 2; i <= MAX_TASKS + 1; i++) await order(call, 'a', i);
+  const original = memory.taskArchive.get(first.id);
+  assert.equal(original.priority, 'urgent');
+  assert.equal(original.card.result, 'first result');
+  assert.deepEqual(await create(), original.card);
+  await assert.rejects(create({title: 'changed'}), /request_id already belongs/);
+  await assert.rejects(create({request_id: prefix + 'y'}), /Task ID already exists/);
+  assert.equal(
+    (await state()).tasks.some(v => v.id === first.id),
+    false
+  );
+  const {tasks} = await call('office_list_tasks', {agent_id: 'a', task_id: first.id});
+  assert.deepEqual(tasks, [original.card]);
+  assert.equal(memory.taskArchive.count(), 1);
+});
+
+test('5,003 rows: deep offset and cursor pagination merge live cards and tied archive dates without omissions', async t => {
+  const {memory} = await office(t);
+  const cards = Array.from({length: 5003}, (_, i) => ({
+    id: 'task_' + String(i).padStart(5, '0'),
+    requestId: 'r' + i,
+    title: '归档查询',
+    created: 1720000000000 - Math.floor(i / 5),
+    agentId: 'a',
+    status: 'done',
+    priority: 'normal',
+    progress: 100
+  }));
+  const live = cards.filter((_, i) => [0, 129, 4998, 5002].includes(i));
+  memory.taskArchive.put(cards.filter(t => !live.includes(t)).map(card => archiveEntryFor({}, card)));
+  const search = createTaskSearch({readState: async () => ({tasks: live}), archive: memory.taskArchive});
+  const page = p => search.search(parseTaskFilters(new URLSearchParams(p)));
+  const ids = items => items.map(t => t.id);
+  const first = await page({offset: 4998, limit: 2});
+  assert.equal(first.total, 5003);
+  assert.deepEqual(ids(first.items), ids(cards.slice(4998, 5000)));
+  const last = await page({offset: 5000, limit: 10});
+  assert.deepEqual(ids(last.items), ids(cards.slice(5000)));
+  assert.equal(last.nextCursor, null);
+  live.push({...cards[0], id: 'task_new', created: Date.now()});
+  const cursor = await page({cursor: first.nextCursor, limit: 10});
+  assert.deepEqual(ids(cursor.items), ids(last.items));
+  assert.equal(cursor.nextCursor, null);
+  assert.equal(cursor.total, 5004);
+  for (const params of ['cursor=invalid', 'from=2026-02-29', 'from=2026-10-03&to=2026-10-01'])
+    assert.throws(() => parseTaskFilters(new URLSearchParams(params)));
 });

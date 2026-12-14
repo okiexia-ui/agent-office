@@ -467,6 +467,7 @@ export async function openProjectSessions({
         ? await scheduler.run(
             {
               id: 'coding-' + turn.id,
+              traceId: 'coding-' + turn.id,
               key: turn.id,
               owner: s.agentId,
               goal: turn.prompt,
@@ -640,7 +641,7 @@ export async function openProjectSessions({
         }
       }
     } else {
-      const list = await officeCall('office_list_tasks', owner);
+      const list = await officeCall('office_list_tasks', {...owner, ...(turn.taskId && {task_id: turn.taskId})});
       task = list.tasks.find(t => (turn.taskId ? t.id === turn.taskId : t.requestId === turn.id));
     }
     const taskId = task?.id || turn.taskId;

@@ -33,7 +33,7 @@ import {openCoordinator} from './coordinator-engine.mjs';
 import {createCliTaskExecutor, createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
 import {createCoordinatorRuntime, planningMember} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
-import {createPrivateChatIntake} from './coordinator-intake.mjs';
+import {createPrivateChatIntake, legacyHarnessRunning} from './coordinator-intake.mjs';
 import {createPiFiles} from './pi-files.mjs';
 import {
   PiSetupError,
@@ -652,6 +652,8 @@ try {
     });
     const note = describeProtection(dataProtection);
     if (note) console.log(note);
+    if (dataProtection.status === 'newer' || dataProtection.reconcile?.code === 1)
+      throw new Error(dataProtection.warning);
     if (dataProtection.warning) console.error('警告：' + dataProtection.warning);
     quota = createOfficeQuota({env, signal});
     scheduler = openOfficeScheduler({dir: path.join(stateDir, 'scheduler'), allowance: quota.allowance});
@@ -842,7 +844,10 @@ try {
       onChange: () => eventBus?.publish('office.changed', {path: '/api/local/memory', at: Date.now()})
     });
   }
+  const intakePause =
+    coordinator && !shared ? await legacyHarnessRunning().catch(() => '无法核对旧版接单服务状态') : '';
   office = await startOfficeServer({
+    intakePause,
     scheduler,
     quota,
     legacyServices: shared ? [] : await detectLegacyHarnessServices(),
@@ -903,6 +908,8 @@ try {
       scheduler,
       officeCall: (name, args) => call(name, args),
       coordinator: coordinatorEngine,
+      saveGoalReply: office.saveGoalReply,
+      legacyCheck: async () => intakePause,
       ...(Number.isSafeInteger(budget) && budget > 0 && {tokenBudget: budget}),
       baseUrl: () => office.url,
       wake: () => coordinator.wake(),

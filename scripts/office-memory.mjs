@@ -198,6 +198,8 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
       outputs TEXT NOT NULL,
       owner_name TEXT NOT NULL DEFAULT ''
     );
+    CREATE INDEX IF NOT EXISTS idx_task_archive_request ON task_archive (request_id);
+    CREATE INDEX IF NOT EXISTS idx_task_archive_page ON task_archive (COALESCE(updated_at,0) DESC, id);
     CREATE INDEX IF NOT EXISTS idx_task_archive_updated ON task_archive (updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_task_archive_status ON task_archive (status, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_task_archive_owner ON task_archive (owner, updated_at DESC);
@@ -257,6 +259,7 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const stmtTaskGet = db.prepare(`SELECT * FROM task_archive WHERE id = ?`);
+  const stmtTaskByRequest = db.prepare('SELECT * FROM task_archive WHERE request_id = ? LIMIT 1');
   const stmtTaskCount = db.prepare(`SELECT COUNT(*) AS count FROM task_archive`);
   const stmtTaskIds = db.prepare(`SELECT id FROM task_archive ORDER BY id`);
 
@@ -406,6 +409,10 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     try {
       for (const e of rows) {
         const r = e.record;
+        // A stale writer must never replace the receipt of another request with a colliding short id.
+        const prior = stmtTaskGet.get(e.id);
+        if (prior && prior.request_id !== (r.requestId ?? null)) throw new MemoryError('任务编号与已有归档冲突。', 409);
+        if (r.requestId && !prior && stmtTaskByRequest.get(r.requestId)) throw new MemoryError('该请求已经归档。', 409);
         const outputs = typeof e.outputs === 'string' ? e.outputs : '';
         stmtTaskUpsert.run(
           e.id,
@@ -471,6 +478,8 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     from = null,
     to = null,
     exclude = [],
+    after = null,
+    offset = 0,
     limit = 50
   } = {}) {
     ensureOpen();
@@ -509,15 +518,27 @@ export function openOfficeMemory({dir, onChange = null} = {}) {
     const total = Number(
       db.prepare(`SELECT COUNT(*) AS count FROM task_archive t ${join} ${where}`).get(...params)?.count || 0
     );
+    if (after) {
+      clauses.push('(COALESCE(t.updated_at,0) < ? OR (COALESCE(t.updated_at,0) = ? AND t.id > ?))');
+      params.push(after.updatedAt, after.updatedAt, after.id);
+    }
+    const page = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
     const rows = db
-      .prepare(`SELECT t.* FROM task_archive t ${join} ${where} ORDER BY t.updated_at DESC, t.id LIMIT ?`)
-      .all(...params, clampLimit(limit, 50, 5000));
+      .prepare(
+        `SELECT t.* FROM task_archive t ${join} ${page} ORDER BY COALESCE(t.updated_at,0) DESC, t.id LIMIT ? OFFSET ?`
+      )
+      .all(...params, clampLimit(limit, 50, 5000), offset);
     return {items: rows.map(rowToTask), total};
   }
 
   const taskArchive = {
     put: putTasks,
     get: getTask,
+    getByRequest(requestId) {
+      ensureOpen();
+      const row = stmtTaskByRequest.get(requestId);
+      return row ? rowToTask(row) : null;
+    },
     search: searchTasks,
     count: () => (ensureOpen(), Number(stmtTaskCount.get()?.count || 0)),
     ids: () => (ensureOpen(), stmtTaskIds.all().map(row => row.id))

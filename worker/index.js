@@ -78,7 +78,7 @@ export const TOOLS = [
   {
     name: 'office_list_tasks',
     description: 'Read assigned tasks. Queued tasks need to be claimed before execution.',
-    inputSchema: schema({agent_id: agentId, status: {type: 'string', enum: TASK_STATUSES}}),
+    inputSchema: schema({agent_id: agentId, task_id: idField, status: {type: 'string', enum: TASK_STATUSES}}),
     annotations: {readOnlyHint: true}
   },
   {
@@ -628,7 +628,11 @@ async function postChannel(env, authorId, input) {
 function trimConversation(s, agentId) {
   let conversation = s.messages.filter(m => m.agentId === agentId);
   while (conversation.length > 100) {
-    const oldest = conversation.find(m => m.role === 'user' && m.replyId);
+    // Keep an order paired with its approval card until the operator can see the outcome.
+    const waiting = new Set(
+      conversation.filter(m => ['awaiting_approval', 'running'].includes(m.privateGoal?.status)).map(m => m.id)
+    );
+    const oldest = conversation.find(m => m.role === 'user' && m.replyId && !waiting.has(m.replyId));
     if (!oldest) break;
     const removed = new Set([oldest.id, oldest.replyId]);
     s.messages = s.messages.filter(m => !removed.has(m.id));
@@ -672,7 +676,7 @@ async function sendMessage(env, input) {
   });
   return {message: result.result, revision: result.state.revision};
 }
-export async function callTool(name, args, env, {officeOperator = false} = {}) {
+export async function callTool(name, args, env, {officeOperator = false, privateGoal} = {}) {
   const a = checkedArgs(name, args || {}, officeOperator);
   if (WORKSPACE_TOOLS.some(tool => tool.name === name))
     return callWorkspaceTool(name, a, {env, snapshot, mutate, Problem, id, str, member, task, present});
@@ -717,8 +721,13 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     const s = (await snapshot(env)).state;
     if (a.agent_id) id(a.agent_id, 'agent_id');
     if (a.status) pick(a.status, TASK_STATUSES, 'status');
+    // A card may leave a full board between completion and the executor's next poll.
+    if (a.task_id !== undefined) id(a.task_id, 'task_id');
+    const candidates = a.task_id
+      ? [s.tasks.find(t => t.id === a.task_id) ?? env.TASK_ARCHIVE?.get(a.task_id)?.card].filter(Boolean)
+      : s.tasks;
     return {
-      tasks: s.tasks.filter(t => (!a.agent_id || t.agentId === a.agent_id) && (!a.status || t.status === a.status)),
+      tasks: candidates.filter(t => (!a.agent_id || t.agentId === a.agent_id) && (!a.status || t.status === a.status)),
       revision: s.revision
     };
   }
@@ -791,6 +800,21 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
           throw new Problem('request_id already belongs to another message.', 409);
         return {message: previous};
       }
+      // Only the in-process intake can advance an existing order card. The public MCP tool
+      // still allows exactly one reply, and cannot set privateGoal or replace a message.
+      if (parent.replyId && privateGoal && env.OFFICE_LOCAL) {
+        const card = s.messages.find(
+          m => m.id === parent.replyId && m.role === 'agent' && m.replyTo === parent.id && m.agentId === agent.id
+        );
+        if (
+          !card ||
+          (card.privateGoal ? card.privateGoal.id !== privateGoal.id : card.requestId !== privateGoal.legacyId)
+        )
+          throw new Problem('该私聊回复与本次任务不匹配。', 409);
+        if (card.privateGoal && card.privateGoal.revision >= privateGoal.revision) return {message: card};
+        Object.assign(card, {content, requestId, privateGoal, updatedAt: Date.now()});
+        return {message: card};
+      }
       if (parent.replyId) throw new Problem('This message already has a reply.', 409);
       const message = {
         id: crypto.randomUUID(),
@@ -799,7 +823,8 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         role: 'agent',
         content,
         createdAt: Date.now(),
-        replyTo: parent.id
+        replyTo: parent.id,
+        ...(privateGoal && env.OFFICE_LOCAL && {privateGoal})
       };
       parent.replyId = message.id;
       s.messages.push(message);
@@ -811,12 +836,24 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
       const requestId = id(a.request_id, 'request_id');
       const title = str(a.title, 'title', 80);
       const agent = member(s, a.agent_id);
-      const previous = s.tasks.find(t => t.requestId === requestId);
+      const taskId = 'task_' + requestId.slice(0, 59);
+      const description = str(a.description ?? '', 'description', 400, false);
+      const priority = pick(a.priority ?? 'normal', ['normal', 'high', 'urgent'], 'priority');
+      const previous =
+        s.tasks.find(t => t.requestId === requestId) ?? env.TASK_ARCHIVE?.getByRequest?.(requestId)?.card;
       if (previous) {
-        if (previous.agentId !== a.agent_id || previous.title !== title)
+        if (
+          previous.agentId !== a.agent_id ||
+          previous.title !== title ||
+          (previous.description ?? '') !== description ||
+          (previous.priority ?? 'normal') !== priority ||
+          (previous.source ?? null) !== (a.source ?? null)
+        )
           throw new Problem('request_id already belongs to another task.', 409);
         return {task: previous};
       }
+      if (s.tasks.some(x => x.id === taskId) || env.TASK_ARCHIVE?.get(taskId))
+        throw new Problem('Task ID already exists.', 409);
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
       archiveFinishedOverflow(env, s);
       if (s.tasks.length >= MAX_TASKS)
@@ -825,18 +862,17 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
           409
         );
       const t = {
-        id: 'task_' + requestId.slice(0, 59),
+        id: taskId,
         requestId,
         title,
-        description: str(a.description ?? '', 'description', 400, false),
+        description,
         agentId: agent.id,
         progress: 0,
-        priority: pick(a.priority ?? 'normal', ['normal', 'high', 'urgent'], 'priority'),
+        priority,
         status: 'queued',
         created: Date.now(),
         ...(a.source !== undefined && {source: pick(a.source, TASK_SOURCES, 'source')})
       };
-      if (s.tasks.some(x => x.id === t.id)) throw new Problem('Task ID already exists.', 409);
       s.tasks.push(t);
       activity(s, agent.name, `收到新任务「${t.title}」`);
       return {task: t};
@@ -851,7 +887,11 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         ? task(s, a.task_id)
         : s.tasks
             .filter(t => t.agentId === agent.id && t.status === 'queued')
-            .sort((x, y) => (y.priority === 'high') - (x.priority === 'high') || x.created - y.created)[0];
+            .sort(
+              (x, y) =>
+                ['normal', 'high', 'urgent'].indexOf(y.priority) - ['normal', 'high', 'urgent'].indexOf(x.priority) ||
+                x.created - y.created
+            )[0];
       if (!t) return {task: null};
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
       if (!['queued', 'paused', 'blocked'].includes(t.status))
@@ -1246,6 +1286,11 @@ export function createWorker(assets = {}, scheduler) {
             if (!Number.isInteger(input.revision) || input.revision !== previous.state.revision)
               throw new Problem('The office has changed. Reload and retry your change.', 409);
             const s = validateReplacement(input, previous.state);
+            if (
+              env.TASK_ARCHIVE &&
+              s.tasks.some(t => !previous.state.tasks.some(p => p.id === t.id) && env.TASK_ARCHIVE.get(t.id))
+            )
+              throw new Problem('任务编号已归档，请刷新看板。', 409);
             if (!(await commit(env, previous, s, true)))
               throw new Problem('Another Agent updated the office. Reload and retry.', 409);
             return json(outputState(s));

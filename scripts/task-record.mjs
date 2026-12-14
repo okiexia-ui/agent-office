@@ -124,7 +124,7 @@ export function normalizeTaskRecord(task = {}) {
     requestId: text(t.requestId, 128) || null,
     parentId: text(t.parentId, 128) || null,
     childIds: strings(t.childIds, 128, 200),
-    priority: t.priority === 'high' ? 'high' : 'normal',
+    priority: ['high', 'urgent'].includes(t.priority) ? t.priority : 'normal',
     progress: status === 'done' ? 100 : Number.isFinite(t.progress) ? Math.max(0, Math.min(100, t.progress)) : 0,
     result: text(t.result, 2000),
     createdAt,

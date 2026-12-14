@@ -185,7 +185,7 @@ function graph(tasks, memberName) {
   section.append(list, json);
   return section;
 }
-export function createCoordinatorPanel(api) {
+export function createCoordinatorPanel(api, initialId = '') {
   const get = suffix => document.getElementById('coordinator-' + suffix);
   const form = get('form'),
     picker = get('picker'),
@@ -246,7 +246,7 @@ export function createCoordinatorPanel(api) {
     members = [],
     readiness = null,
     workspaceRoot = '',
-    selected = '',
+    selected = initialId || '',
     readSequence = 0,
     loading = false,
     busy = false,

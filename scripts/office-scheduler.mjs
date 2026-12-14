@@ -71,6 +71,7 @@ export function openOfficeScheduler({
     const record = normalizeTaskRecord(spec);
     const row = rows.get(key);
     const dispatch = {
+      traceId: spec.traceId || (key.startsWith('board/') ? 'task-' + record.id : null),
       priority: Object.hasOwn(rank, spec.priority) ? spec.priority : 'normal',
       providers: [...new Set((spec.providers || [spec.provider]).map(quotaProvider).filter(Boolean))],
       heavy: Boolean(spec.heavy),
@@ -81,7 +82,8 @@ export function openOfficeScheduler({
     if (row) {
       if (
         pending(row) &&
-        (row.resource !== dispatch.resource ||
+        (row.traceId !== dispatch.traceId ||
+          row.resource !== dispatch.resource ||
           row.heavy !== dispatch.heavy ||
           JSON.stringify([row.owner, row.priority, row.providers, row.dependencies]) !==
             JSON.stringify([record.owner, dispatch.priority, dispatch.providers, dispatch.dependencies]))
@@ -272,20 +274,37 @@ export function openOfficeScheduler({
   function summary() {
     const tasks = [...rows.values()]
       .filter(r => pending(r) || r.status === 'active' || r.confirmation)
-      .map(r => ({
-        id: r.id,
-        title: r.title,
-        source: r.source,
-        quota: quota(r),
-        heavy: r.heavy,
-        state: r.confirmation
+      .map(r => {
+        const allowance = quota(r);
+        const blocked = !r.dependencies.every(k => rows.get(k)?.status === 'done');
+        const state = r.confirmation
           ? 'confirmation'
           : r.status === 'active'
             ? 'running'
-            : quota(r) === '额度用尽' || !r.dependencies.every(k => rows.get(k)?.status === 'done')
+            : blocked || allowance === '额度用尽'
               ? 'held'
-              : 'queued'
-      }));
+              : 'queued';
+        const reason =
+          state === 'confirmation'
+            ? r.key.startsWith('delivery/')
+              ? '未找到交付回执，请先核对原会话。'
+              : '完成状态未确认，请核对成果和执行记录。'
+            : state === 'held'
+              ? blocked
+                ? '正在等待前置任务完成。'
+                : '当前额度已用尽，等待恢复。'
+              : '';
+        return {
+          id: r.id,
+          title: r.source === 'private_chat' ? '私聊任务' : r.title,
+          traceId: r.traceId || (r.key.startsWith('board/') ? 'task-' + r.id : null),
+          source: r.source,
+          quota: allowance,
+          heavy: r.heavy,
+          state,
+          reason
+        };
+      });
     const count = state => tasks.filter(t => t.state === state).length;
     return {
       settings,

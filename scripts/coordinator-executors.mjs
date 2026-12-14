@@ -365,7 +365,7 @@ export function createMcpTaskExecutor({officeCall, subscribeWake, pollMs = 1500,
 
       async function pauseTask() {
         try {
-          const {tasks = []} = await officeCall('office_list_tasks', {agent_id: member.id});
+          const {tasks = []} = await officeCall('office_list_tasks', {agent_id: member.id, task_id: taskId});
           const latest = tasks.find(t => t.id === taskId || t.requestId === requestId);
           if (latest && ['queued', 'active', 'reviewing', 'blocked'].includes(latest.status)) {
             await officeCall('office_update_task', {
@@ -413,7 +413,7 @@ export function createMcpTaskExecutor({officeCall, subscribeWake, pollMs = 1500,
           }
 
           pendingWake = false;
-          const {tasks = []} = await officeCall('office_list_tasks', {agent_id: member.id});
+          const {tasks = []} = await officeCall('office_list_tasks', {agent_id: member.id, task_id: taskId});
           const current = tasks.find(t => t.id === taskId || t.requestId === requestId);
           if (!current) throw errorWithUsage(new Error('外部成员的任务已被移除。'), usageCost);
 
