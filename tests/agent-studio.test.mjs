@@ -31,6 +31,37 @@ async function fixture(t, options = {}) {
   return {dir, studio};
 }
 
+test('Harness is a transient coding role only when both CLIs are available', async t => {
+  const {studio, dir} = await fixture(t, {localAvailable: () => false, harnessAvailable: true});
+  const catalog = await (await send(studio, 'GET')).json();
+  const team = studio.unmanagedProjectMember('harness', []);
+  assert.equal(team.kind, 'coding');
+  assert.equal(team.enabled, true);
+  assert.equal(team.available, false); // No default model or MCP runner.
+  assert.deepEqual(catalog.codingMembers, [team]);
+  assert.deepEqual(catalog.agents, []);
+  assert.deepEqual(studio.coordinatorProfiles(), []);
+  assert.equal(studio.unmanagedProjectMember('other', []), null);
+  await studio.close();
+  const reopened = await openAgentStudio({dir, localAvailable: () => false});
+  t.after(() => reopened.close());
+  assert.deepEqual((await (await send(reopened, 'GET')).json()).codingMembers, []);
+  assert.equal(reopened.unmanagedProjectMember('harness', []), null);
+});
+
+test('an existing Harness MCP member takes precedence even when disabled', async t => {
+  const {studio} = await fixture(t, {harnessAvailable: true});
+  const external = {id: 'harness', name: '团队负责人'};
+  for (const managedDisabled of [false, true]) {
+    assert.deepEqual(studio.unmanagedProjectMember('harness', [{...external, managedDisabled}]), {
+      ...external,
+      kind: 'external',
+      enabled: !managedDisabled,
+      available: !managedDisabled
+    });
+  }
+});
+
 test('connection credentials persist privately, are redacted, and need reentry when origin changes', async t => {
   let tested;
   const {studio, dir} = await fixture(t, {
@@ -151,12 +182,13 @@ test('validation rejects cross-origin writes, non-JSON and oversized bodies; pro
 test('office profile capacity is enforced across simultaneous creates while editing stays available', async t => {
   const {studio} = await fixture(t);
   const replies = await Promise.all(
-    Array.from({length: 17}, (_, i) => send(studio, 'POST', '/agents', {...agent, name: '编辑 ' + i}))
+    Array.from({length: 33}, (_, i) => send(studio, 'POST', '/agents', {...agent, name: '编辑 ' + i}))
   );
-  assert.equal(replies.filter(r => r.status === 201).length, 16);
+  assert.equal(replies.filter(r => r.status === 201).length, 32);
   assert.equal(replies.filter(r => r.status === 409).length, 1);
+  assert.match((await replies.find(r => r.status === 409).json()).error, /最多容纳 32 位成员/);
   const saved = await (await send(studio, 'GET')).json();
-  assert.equal(saved.agents.length, 16);
+  assert.equal(saved.agents.length, 32);
   assert.equal((await send(studio, 'PUT', '/agents/' + saved.agents[0].id, {...agent, name: '更新'})).status, 200);
 });
 

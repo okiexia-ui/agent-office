@@ -4,7 +4,7 @@ export {validateCoordinatorCheck} from './coordinator-checks.mjs';
 
 const planning = [
   'You are the in-house Coordinator. Respond with one JSON object {"tasks":[...]}. Use existing member IDs as agent values.',
-  'Each task requires id, title, agent, depends_on (IDs), acceptance_criteria (strings), max_attempts (1-3), token_budget (integer), checks (array). Optional field: mode ("text", "project", or "mcp"; default "text"). Use short ASCII task IDs. No additional fields.',
+  'Each task requires id, title, agent, depends_on (IDs), acceptance_criteria (strings), max_attempts (1-3), token_budget (integer), checks (array), outward (boolean: true when the node would push code, send a message or email, delete data, deploy, or make a payment; otherwise false). Optional field: mode ("text", "project", or "mcp"; default "text"). Use short ASCII task IDs. No additional fields. Never plan more nodes than max_tasks in the payload.',
   'Construct the smallest useful DAG of concrete deliverables. Specify what the assignee must produce in the title and criteria. Each node must be independently reviewable.',
   'Default mode is "text" (text, Markdown or JSON deliverables with no side effects). Only when project_path is present in the payload may you set "mode":"project" for members with "project" capability and add project checks: {"type":"file_exists","path":"relative/path"}, {"type":"file_contains","path":"relative/path","value":"literal"}, or {"type":"auto_project_test"}. When external members with "mcp" capability are present, you may assign "mode":"mcp" nodes to them.',
   'Allocate meaningful tokens to each node including execution, independent review and retries; sum of node budgets must stay within budget. Prefer one node for simple work. Avoid tiny budgets.',
@@ -70,9 +70,18 @@ function info(entry) {
     modelKey: entry.key,
     local: entry.local,
     kind: entry.kind,
-    capabilities: ['text', 'project'],
+    capabilities: entry.capabilities || ['text', 'project'],
     reviewable: true
   };
+}
+
+export function planningMember(roster) {
+  const candidates = roster.filter(m => m.kind !== 'external');
+  return (
+    candidates.find(m => !m.local && modelKey(m.modelKey).startsWith('gpt-')) ||
+    candidates.find(m => !m.local) ||
+    candidates[0]
+  );
 }
 
 function errorWithUsage(error, usage = 0, estimated = false) {
@@ -88,6 +97,7 @@ export function createCoordinatorRuntime({
   recordUsage,
   projectTest,
   externalMembers,
+  cliExecutor,
   executeProject,
   executeMcp,
   runProjectTest,
@@ -119,6 +129,16 @@ export function createCoordinatorRuntime({
         loopback,
         localSource
       });
+    }
+    for (const member of (await cliExecutor?.members()) || []) {
+      if (!result.some(e => e.profile.id === member.id))
+        result.push({
+          profile: member,
+          key: member.modelKey,
+          kind: 'cli',
+          local: true,
+          capabilities: member.capabilities
+        });
     }
     return result;
   }
@@ -155,13 +175,13 @@ export function createCoordinatorRuntime({
     let person;
     if (kind === 'plan') {
       const available = roster.filter(e => args.members.some(m => m.id === e.profile.id && m.modelKey === e.key));
-      person =
-        available.find(e => !e.local && modelKey(e.connection.model).startsWith('gpt-')) ||
-        available.find(e => !e.local) ||
-        available[0];
+      const selected = planningMember(available.map(info));
+      person = available.find(e => e.profile.id === selected?.id);
     } else {
       person = roster.find(e => e.profile.id === args.member.id && e.key === args.member.modelKey);
     }
+    if (!person && args.member?.kind === 'cli')
+      throw errorWithUsage(new Error('未检测到 ' + args.member.name + ' CLI，请安装并登录后重试。'));
     if (!person) throw errorWithUsage(new Error('计划所用的成员或模型已变更或不可用。'));
     if (kind === 'review' && person.key === args.task.execution_model)
       throw errorWithUsage(new Error('执行和验收需要不同模型。'));
@@ -172,6 +192,7 @@ export function createCoordinatorRuntime({
       payload = {
         goal: args.goal,
         budget: args.budget,
+        max_tasks: args.max_tasks ?? 32,
         ...(args.project_path ? {project_path: args.project_path} : {}),
         members: liveMembers.filter(m => args.members.some(req => req.id === m.id && req.modelKey === m.modelKey)),
         previous: args.previous?.map(({records, ...node}) => ({
@@ -208,6 +229,27 @@ export function createCoordinatorRuntime({
       {role: 'system', content: system},
       {role: 'user', content: JSON.stringify(payload)}
     ];
+    if (person.kind === 'cli') {
+      const signals = [lifetime, args.signal].filter(Boolean);
+      const result = await cliExecutor.execute({
+        member: person.profile,
+        messages,
+        limit: args.limit,
+        signal: AbortSignal.any(signals),
+        recordUsage
+      });
+      try {
+        if (kind === 'review' && modelKey(result.modelKey) === modelKey(args.task.execution_model))
+          throw Error('验收与执行使用了同一模型。');
+        if (kind !== 'execute') result.value = parsedJSON(result.value);
+        return result;
+      } catch (error) {
+        throw errorWithUsage(
+          Error(error instanceof SyntaxError ? '本机 CLI 未返回有效 JSON。' : error.message),
+          result.usage
+        );
+      }
+    }
     // Byte-fallback tokenizers produce at most one ordinary token per UTF-8 byte.
     // Include a conservative allowance for two role wrappers and the chat template.
     const inputReserve = Buffer.byteLength(JSON.stringify(messages)) + 128;

@@ -1,6 +1,7 @@
 // Local servers serve their own UI. In shared mode the Sites credential belongs to
 // the Node process, and only office data requests can use it.
 import {
+  callTool,
   normalizeState,
   setManagedAgentEnabled,
   setOfficeMemberAppearance,
@@ -184,7 +185,9 @@ export async function localBackend(
   events = null,
   handoff = null,
   mcpHub = null,
-  memory = null
+  memory = null,
+  legacyServices = [],
+  intakePause = ''
 ) {
   const remote = createOfficeUpstream(env);
   let writes = 0;
@@ -208,11 +211,24 @@ export async function localBackend(
         BUCKET: bucket,
         OFFICE_LOCAL: true,
         PI_OFFICE: env.OFFICE_PI_LOCAL === '1',
-        OFFICE_PROJECT_BRIEF: projects?.briefForTask
+        OFFICE_PROJECT_BRIEF: projects?.briefForTask,
+        // Finished cards leave the 200-card board for office.sqlite (scripts/task-archive.mjs).
+        ...(memory?.taskArchive && {TASK_ARCHIVE: memory.taskArchive})
       };
   return {
     remoteOrigin: remote?.origin,
     writeCount: () => writes,
+    async saveGoalReply(args, privateGoal, scheduler) {
+      if (remote) throw Error('共享办公室不接收本机私聊任务。');
+      const result = await callTool(
+        'office_reply_message',
+        args,
+        {...bindings, OFFICE_SCHEDULER: scheduler},
+        {privateGoal}
+      );
+      events?.publish('office.changed', {path: '/api/chat', at: Date.now()});
+      return result;
+    },
     setAgentEnabled: (id, enabled, profile) => setManagedAgentEnabled(bindings, id, enabled, profile),
     setMemberProfile: (id, profile) => setOfficeMemberProfile(bindings, id, profile),
     setMemberSeat: (id, seatId) => setOfficeMemberSeat(bindings, id, seatId),
@@ -225,6 +241,8 @@ export async function localBackend(
           ? response({
               mode: remote ? 'remote' : 'local',
               remoteOrigin: remote?.origin || null,
+              ...(!remote && intakePause ? {intakePause} : {}),
+              ...(!remote && legacyServices.length ? {legacyServices} : {}),
               ...(studioFetch && !remote ? {studio: true} : {}),
               ...(projects && !remote ? {workbench: true} : {}),
               ...(env.OFFICE_WORKSPACE_ROOT && !remote ? {workspaceRoot: env.OFFICE_WORKSPACE_ROOT} : {}),

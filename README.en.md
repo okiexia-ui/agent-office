@@ -17,13 +17,19 @@ All office data stays on your machine, backed by zero-dependency `node:sqlite` t
 Install [Node.js](https://nodejs.org) 22.19 or newer, then download the Mac App or CLI package from [GitHub Releases](https://github.com/okiexia-ui/agent-office/releases/latest).
 
 - **Apple Silicon Mac App**: Open the `.dmg`, drag `Agent Office.app` into Applications, and launch it. On first launch, pick or create a dedicated folder inside `Documents` and confirm it as your workspace.
-- **CLI**. On the [latest release page](https://github.com/okiexia-ui/agent-office/releases/latest), download the `.tgz` asset. In the download directory, run the `npm install --global` command printed in that release’s notes. It uses the exact filename attached to that release. Then launch the app:
+- **To use the CLI**, download the `.tgz` file from the [latest release](https://github.com/okiexia-ui/agent-office/releases/latest). In your download directory, run the `npm install --global` command from those release notes. Run `agent-office` and choose a workspace when prompted. The CLI remembers your choice. To build the package from source, run `npm ci` and then `npm pack` in the repository.
 
 ```sh
 agent-office
 ```
 
 The CLI opens your browser at <http://127.0.0.1:3080/> (or the port printed in your terminal). Press `Ctrl+C` to stop the server. On first visit, use **One-Click Team Presets** from the welcome prompt or `•••` menu to spin up a 2–3 agent team immediately, or open the **30s Case Replay** to step through a complete read-only delivery flow without modifying local data.
+
+### Private delivery and task history
+
+- In a local office, send a direct message to **Harness**. Approve plans involving external actions or MCP members from the reply. The same reply updates with a download link after review. The intake service keeps the result out of the shared channel.
+- **Trace and quota** shows work that needs confirmation first. Jump to its recorded steps, expand the queue or adjust the shared execution slots. A stale quota shows the time of the last successful reading.
+- Open **Tasks** to search and replay both live and archived tasks. The app backs up older offices and reconciles the migrated data. [Archive and search details in Chinese](docs/iteration-3/task-archive.md)
 
 ### Workspace & Office Data
 

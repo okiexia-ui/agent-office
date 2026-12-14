@@ -13,6 +13,7 @@ import {
 import {MODELS, STATUS, TASK_STAGES, taskFinished, validState} from './data.js';
 import {onLoopback as LOCAL, readLocalConfig} from './local-mode.js';
 import {DESKS, assignSeats} from './layout.js';
+import {MAX_MEMBERS, MAX_TASKS, MEMBER_LIMIT_MESSAGE} from './limits.js';
 import {AgentChat} from './chat.js';
 import {ChannelChat} from './channel.js';
 import {OfficeLife} from './office-life.js';
@@ -374,7 +375,7 @@ function memberCard(a, index) {
 function renderMembers() {
   const query = $('#member-search').value.trim().toLowerCase();
   $('#member-summary').textContent =
-    `${state.agents.length} 位成员，${DESKS.length - state.agents.length} 个空工位。点一位成员打开对话。`;
+    `${state.agents.length} 位成员，${DESKS.length - state.agents.filter(a => a.seatId).length} 个空工位。点一位成员打开对话。`;
   setHTML($('#member-filters'), chips(memberFilter, 'member-filter'));
   const agents = state.agents.filter(
     a => matches(a, memberFilter) && `${a.name} ${a.role} ${a.model}`.toLowerCase().includes(query)
@@ -606,16 +607,15 @@ function openRecruit(seatId) {
     toast('请等待云端连接');
     return;
   }
-  if (state.agents.length >= 16) {
-    toast('办公室已满员，最多容纳 16 位伙伴');
-    return;
-  }
+  if (state.agents.length >= MAX_MEMBERS) return toast(MEMBER_LIMIT_MESSAGE);
   selectedModel = 'Hermes';
   renderModelOptions();
   $('#recruit-form').reset();
   $('#agent-name').value = suggestedName(selectedModel);
   const available = DESKS.filter(desk => !state.agents.some(a => a.seatId === desk.id));
-  $('#agent-seat').innerHTML = available.map(desk => `<option value="${desk.id}">${desk.label}</option>`).join('');
+  $('#agent-seat').innerHTML = available.length
+    ? available.map(desk => `<option value="${desk.id}">${desk.label}</option>`).join('')
+    : '<option value="">未入座（工位已满）</option>';
   if (available.some(desk => desk.id === seatId)) $('#agent-seat').value = seatId;
   openDialog('recruit-dialog');
 }
@@ -624,8 +624,8 @@ function openTask(agentId) {
     toast('请等待云端连接');
     return;
   }
-  if (state.tasks.length >= 200) {
-    toast('办公室已达到 200 项任务上限');
+  if (state.tasks.length >= MAX_TASKS) {
+    toast(`办公室已达到 ${MAX_TASKS} 项任务上限`);
     return;
   }
   const available = state.agents.filter(a => !a.managedDisabled);
@@ -747,13 +747,13 @@ $('#recruit-form').addEventListener('submit', event => {
     $('#agent-name').reportValidity();
     return;
   }
-  if (state.agents.length >= 16) return;
+  if (state.agents.length >= MAX_MEMBERS) return toast(MEMBER_LIMIT_MESSAGE);
   state.agents.push({
     id: crypto.randomUUID(),
     name,
     model: selectedModel,
     role: $('#agent-role').value,
-    seatId: $('#agent-seat').value,
+    seatId: $('#agent-seat').value || null,
     status: 'resting',
     completed: 0
   });

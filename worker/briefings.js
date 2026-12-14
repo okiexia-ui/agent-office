@@ -1,4 +1,5 @@
 import {Problem, id, str} from './validation.js';
+import {MAX_TASKS} from '../public/limits.js';
 
 const roleNames = ['researcher', 'writer', 'reviewer', 'dispatcher'];
 const stages = {
@@ -127,11 +128,11 @@ function archiveOldestStage(state, advancingEdition) {
     state.tasks.splice(state.tasks.indexOf(task), 1);
     return;
   }
-  throw new Problem('任务板已满（200 项），没有可以归档的已结束晨报环节。', 409);
+  throw new Problem(`任务板已满（${MAX_TASKS} 项），没有可以归档的已结束晨报环节。`, 409);
 }
 
 function queueStage(state, briefing, stage, now, activity) {
-  if (state.tasks.length >= 200) archiveOldestStage(state, briefing);
+  if (state.tasks.length >= MAX_TASKS) archiveOldestStage(state, briefing);
   const config = stages[stage];
   const agentId = briefing.roles[config.role];
   const taskId = 'brief_' + briefing.date + '_' + (briefing.attempts.length + 1);

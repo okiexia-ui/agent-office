@@ -391,8 +391,8 @@ body.expanded-mode .office-utilities {
 /* labels.js folds crowded labels; they open again on hover and focus. A resting member
    becomes their colour dot, a working member keeps one line without the current step. */
 .agent-label.quiet.collapsed:not(:hover):not(:focus-visible) {
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   gap: 0;
   justify-content: center;
@@ -654,14 +654,14 @@ body.expanded-mode .office-utilities {
     max-width: none;
   }
   .camera-caption {
-    font-size: 11px;
+    font-size: 0.6875rem;
   }
   .office-utilities {
     padding: 5px 10px;
     gap: 3px;
   }
   .office-utilities .scene-hint {
-    font-size: 10.5px;
+    font-size: 0.6875rem;
   }
   .office-utilities .rituals button {
     padding: 0 6px;
@@ -675,7 +675,7 @@ body.expanded-mode .office-utilities {
     padding: 0 7px 0 6px;
     gap: 5px;
     border-radius: 11px;
-    font-size: 11px;
+    font-size: 0.6875rem;
   }
   .label-name {
     max-width: 104px;
@@ -697,21 +697,21 @@ body.expanded-mode .office-utilities {
   }
   .segmented button {
     padding: 0 4px;
-    font-size: 12px;
+    font-size: 0.75rem;
   }
   .scene-tools .tool-button {
     padding: 0 5px;
     gap: 3px;
   }
   .scene-tools .tool-button b {
-    font-size: 10.5px;
+    font-size: 0.6875rem;
   }
   .camera-options .tool-button {
     padding: 0 5px;
     gap: 3px;
   }
   .camera-caption p {
-    font-size: 10px;
+    font-size: 0.6875rem;
   }
   .office-utilities .scene-hint {
     display: none;
@@ -771,7 +771,7 @@ body.embedded-office {
   justify-content: space-between;
 }
 .embedded-office .segmented button {
-  font-size: 10px;
+  font-size: 0.6875rem;
   padding: 0 8px;
 }
 
@@ -831,9 +831,9 @@ body.embedded-office {
   border-radius: 8px;
 }
 .embedded-office .segmented button {
-  height: 24px;
+  height: 26px;
   padding: 0 10px;
-  font-size: 10px;
+  font-size: 0.6875rem;
 }
 
 /* Short stages (phones, narrow columns): the view bar folds into the corner dock so the
@@ -852,7 +852,7 @@ body.embedded-office {
   padding: 0 7px;
   border: 0;
   background: transparent;
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 .embedded-office.compact-stage .view-cycle svg {
   width: 13px;
@@ -867,8 +867,8 @@ body.embedded-office {
 /* Tiny stages: names collapse to colour dots so a whole team still fits. The selected
    person keeps their name, and every label keeps its accessible name for screen readers. */
 .embedded-office.tiny-stage .agent-label:not(.hotspot-label):not(.selected):not(.has-activity) {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   gap: 0;
   justify-content: center;
@@ -885,14 +885,14 @@ body.embedded-office {
   border-radius: 50%;
 }
 .embedded-office.tiny-stage .hotspot-label {
-  width: 20px;
-  height: 20px;
+  width: 24px;
+  height: 24px;
 }
 
 .embedded-office .label-state {
-  font-size: 10px;
+  font-size: 0.6875rem;
   font-weight: 450;
-  opacity: 0.78;
+  opacity: 0.85;
 }
 .embedded-office .agent-label.has-activity {
   display: grid;
@@ -906,10 +906,57 @@ body.embedded-office {
 .label-progress {
   grid-column: 1 / -1;
   display: block;
-  font-size: 10px;
+  font-size: 0.6875rem;
   font-weight: 500;
   color: inherit;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --line: #9ba89a;
+    --muted: #3c483d;
+    --green: #2f5438;
+    --ink-3: #3c483d;
+  }
+  body.night {
+    --line: #6c7f6d;
+    --muted: #cdd8c9;
+    --green: #bce0a4;
+    --ink-3: #cdd8c9;
+  }
+  :focus-visible {
+    outline-width: 2.5px;
+  }
+  .float,
+  .agent-label,
+  .camera-dock {
+    border-color: var(--line);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .float,
+  .scene-top .float,
+  .camera-dock,
+  .agent-label.quiet:not(.selected) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--raised);
+  }
+  .scene-top {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+body.reduce-transparency :is(.float, .scene-top .float, .camera-dock, .agent-label.quiet:not(.selected)) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--raised);
+}
+body.reduce-transparency .scene-top {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }

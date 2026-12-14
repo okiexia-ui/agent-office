@@ -31,6 +31,61 @@ Mac App 和 CLI 共用工作区选择与办公室数据目录。办公室全新�
 
 5. 打开新版 App，在相同工作区内核对成员、任务和模型设置。旧项目文件仍在原位置，需要继续处理的项目可复制到授权工作区，再从成员对话选择新路径。保留原办公室副本，直至核对完毕。
 
+### 升级与回滚数据对账（在副本上运行）
+
+从 2.16 升级到 3.0，或在升级后执行回滚时，可以用仓库内置的 `scripts/reconcile-office-data.mjs` 核对两份办公室数据是否存在成员、任务、会话或成果丢失。**请始终先停止服务并复制两份数据目录，只在副本上运行对账，不要直接指向正在运行的原始数据目录。**
+
+```sh
+# 1. 停止办公室服务后，分别复制升级前与升级/回滚后的目录到临时位置
+mkdir -p /tmp/office-reconcile
+cp -R "$HOME/Library/Application Support/Agent Office/Office-backup-before" /tmp/office-reconcile/before
+cp -R "$HOME/.agent-office/pi/office" /tmp/office-reconcile/after
+
+# 2. 在副本上运行对账（只读，不修改两个目录；敏感 API Key 与 MCP 凭据仅输出摘要指纹）
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after
+
+# 需要机器可读结果或严格模式（任何新增与字段变更也返回非零退出码）：
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after --json
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after --strict
+
+# 若 2.16 环境单独保存了 Harness 目录（含 outputs/ 与 log.jsonl），一并在副本上传入：
+node scripts/reconcile-office-data.mjs /tmp/office-reconcile/before /tmp/office-reconcile/after \
+  --before-harness /tmp/office-reconcile/harness-before \
+  --after-harness /tmp/office-reconcile/harness-after
+```
+
+报告分别列出两份 `state.json` 的 `schemaVersion`。2.16 没有这个顶层字段，按 `1` 读取；3.0 的 32 人编制写入 `2`，原有的 `version: 1` 保留。只提供 Harness 输出、没有办公室状态时，报告显示「未知」。结构版本升级单独列为差异，不计入丢失项；只改版本时，普通模式通过，`--strict` 返回 `1`。变更后的版本低于变更前时，两种模式均返回 `1`，JSON 报告的 `schemaDowngrade` 为 `true`。
+
+脚本按四类实体汇总数量、双侧缺失 ID 与字段变更。变更后缺少原有 ID、成果正文文件缺失、项目会话轮次减少、凭据清空或存储文件损坏时，退出码为 `1`。核对通过时返回 `0`，参数、目录或结构版本格式错误时返回 `2`。默认忽略成员心跳时间 `lastSeen` 与瞬时状态 `status`，传入 `--include-volatile` 可一并比对。
+
+回滚到 2.16 时，先导出升级后要保留的成果并退出 3.0，再用升级前备份恢复办公室。对账时将升级前备份作为第一个参数，恢复后的副本作为第二个参数。
+
+#### 2.16（含 Harness）与 3.0 数据目录映射
+
+脚本会自动识别目录本身或常见上层目录（如 `Office/`、`office/`、`pi/office/`），并将 2.16 与 3.0 的存储结构统一映射到四类对账对象：
+
+| 对账类别 | 2.16（含可选 Harness）存储来源 | 3.0 新增或兼容存储来源 |
+| --- | --- | --- |
+| `members`（成员与配置） | `state.json#agents`（含 Harness `harness`/`harness-*` 工位）、`studio/profiles.json`（兼容旧版省略 `enabled` 默认为 `true`）、`studio/usage.json`、`studio/pi-model.json` | 兼容上述全部路径，并纳入 `studio/mcp-servers.json`（外部 MCP 服务）与成员 `mcpTools` 授权 |
+| `tasks`（任务与卡片） | `state.json#tasks`、`state.json#briefings`（含 `attempts[].archivedTask`）、`coordinator/coordinator.json`；Harness 侧 `log.jsonl` 任务运行记录 | 兼容上述全部路径，按 `task:`、`briefing:`、`goal:`、`goal-task:`、`harness-run:` 统一编号 |
+| `sessions`（会话与记忆） | `state.json#messages`（私聊）、`state.json#channelMessages`（群聊）、`projects/<uuid>.json`（兼容旧版省略 `agentId`/`engine`/`autoTest` 的默认值） | 兼容上述全部路径，并读取 `office.sqlite`（复制至临时目录只读打开，不写 `-wal`/`-shm`）中的 `memories` 团队记忆与 `archive` 历史归档；从 `state.json` 滚动裁剪但保留在 SQLite `archive` 中的消息不误报丢失 |
+| `artifacts`（成果与输出） | `state.json#visuals`（同时兼容旧版内联 `content` 与 `objects/office%2Fvisuals%2F<id>.json` 正文）、`state.json#steps`、`files/<成员 ID>/`、`projects/test-evidence/`、`coordinator/coordinator.json` 任务 `artifact`；Harness 侧 `outputs/<run_id>/` | 兼容上述全部路径，并纳入 `office.sqlite` 中已归档的 `visual` / `step`；内联成果迁移到 `objects/` 后按正文 SHA-256 校验，不产生误报 |
+
+核对完成并确认不再需要后，请清理 `/tmp/office-reconcile` 下的临时副本。
+
+### 停用 Harness 2.16 旧服务
+
+先等旧任务结束并退出 Harness.app。3.0 本机办公室服务启动时，会查看当前用户的 `~/Library/LaunchAgents/` 和 launchd 加载状态。若检测到以下服务，工作台会显示对应的停用方法。
+
+| 旧服务 | 在原 `office-harness` 目录中执行 |
+| --- | --- |
+| 自动接单 `local.agent-office.harness` | 双击「停用自动接单.command」 |
+| 3086 监控面板 `local.agent-office.harness.monitor` | 在终端运行 `python3 monitor_service.py disable` |
+
+如需确认，运行 `launchctl print gui/$(id -u)/local.agent-office.harness`，再检查 `launchctl print gui/$(id -u)/local.agent-office.harness.monitor`。停用后两条命令均应报告找不到服务。如果旧脚本因 plist 遗失而拒绝停用，可先用上述命令核对已加载程序的路径确属旧安装，再对对应的服务标识手动执行 `launchctl disable gui/$(id -u)/服务标识` 和 `launchctl bootout gui/$(id -u)/服务标识`。
+
+重新启动 3.0 办公室服务后，已停用且未加载的服务提示会消失，即使旧脚本留下了 plist。确认迁移完成后，可将 `~/Library/LaunchAgents/` 中上述两个同名 plist 移到备份目录，连同 Harness.app 和旧 `.command` 入口一起归档。这些操作均由用户执行。
+
 ### 从源码打包
 
 在装有 Xcode 命令行工具、Python 3 和 Node.js 22.19 或更新版本的 Mac 上，从项目根目录运行以下命令。
@@ -42,6 +97,8 @@ node macos/smoke.mjs "release/Agent Office.app"
 ```
 
 构建时选择尚不存在的输出路径。App 使用构建机的架构和本机签名，运行程序随 App 提供。配置和日志位于 `~/Library/Application Support/Agent Office`。将 App 放到「应用程序」、「下载」或将要授权的工作区，再打开。
+
+从源码运行 `npm run test:browser` 时，`pi-tools-integration.test.mjs` 需要调用真实 Pi 工具，`project-workbench.test.mjs` 需要 Pi 修改项目文件并恢复会话。工作树没有可选 Pi 运行库时，这两项会计入 `skipped`；可先运行 `npm run pi:install` 再验证。测试结果里的 `cancelled` 单独统计，超过用例总时限也会计入该项。
 
 如需在应用包内随附指定版本的 Node.js 运行时，可额外传入可选参数 `--bundle-node`（不传时构建结果与默认完全一致）：
 

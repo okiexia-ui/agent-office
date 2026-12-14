@@ -1,12 +1,16 @@
 import {Problem, str, id} from './validation.js';
 import {BRIEFING_TOOLS, callBriefingTool, failBriefingTask} from './briefings.js';
 import {DESKS, assignSeats} from '../public/layout.js';
+import {MAX_MEMBERS, MAX_TASKS, MEMBER_LIMIT_MESSAGE} from '../public/limits.js';
 import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
+import {SCHEMA_VERSION} from './schema-version.js';
+import {archivableTasks, archiveOverflow} from '../scripts/task-archive.mjs';
+import {TASK_SOURCES} from '../scripts/task-record.mjs';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
-export const VERSION = '3.0.0';
+export const VERSION = '3.0.1';
 const STATE_KEY = 'office/state-v2.json';
 const MODELS = ['Hermes', 'ChatGPT', 'Claude', 'Codex', 'Gemini', 'Kimi', 'Grok', '豆包', 'DeepSeek', 'Pi', 'API'];
 const STATUSES = ['working', 'thinking', 'resting'];
@@ -64,6 +68,7 @@ export const TOOLS = [
       {
         agent_id: agentId,
         status: {type: 'string', enum: STATUSES},
+        lease_id: textField('续期当前任务的租约标识', 80),
         message: textField('Optional activity summary', 180)
       },
       ['agent_id']
@@ -72,8 +77,9 @@ export const TOOLS = [
   },
   {
     name: 'office_list_tasks',
-    description: 'Read assigned tasks. Queued tasks need to be claimed before execution.',
-    inputSchema: schema({agent_id: agentId, status: {type: 'string', enum: TASK_STATUSES}}),
+    description:
+      'Read assigned tasks. Pass task_id to include an exact archived match. Claim queued tasks before execution.',
+    inputSchema: schema({agent_id: agentId, task_id: idField, status: {type: 'string', enum: TASK_STATUSES}}),
     annotations: {readOnlyHint: true}
   },
   {
@@ -85,7 +91,12 @@ export const TOOLS = [
         agent_id: agentId,
         title: textField('Task title', 80),
         description: textField('Task details', 400),
-        priority: {type: 'string', enum: ['normal', 'high']}
+        priority: {type: 'string', enum: ['normal', 'high', 'urgent']},
+        source: {
+          type: 'string',
+          enum: TASK_SOURCES,
+          description: 'Where the order came from (shared task record, scripts/task-record.mjs). Default: inferred.'
+        }
       },
       ['request_id', 'agent_id', 'title']
     ),
@@ -95,7 +106,10 @@ export const TOOLS = [
     name: 'office_claim_task',
     description:
       'Claim the next queued task, or resume a specified paused or unblocked task by ID. A project assignment includes project.directory, project.request and project.conversation for the assigned runtime.',
-    inputSchema: schema({agent_id: agentId, task_id: idField}, ['agent_id']),
+    inputSchema: schema(
+      {agent_id: agentId, task_id: idField, lease_id: textField('恢复已领取任务时提交其租约标识', 80)},
+      ['agent_id']
+    ),
     annotations: {readOnlyHint: false, idempotentHint: true}
   },
   {
@@ -111,6 +125,7 @@ export const TOOLS = [
           enum: TASK_STATUSES,
           description: 'Apply only while the task has this status.'
         },
+        lease_id: textField('领取时返回的租约标识', 80),
         status: {type: 'string', enum: TASK_UPDATES},
         progress: {type: 'number', minimum: 0, maximum: 100},
         result: textField('Result summary; do not include secrets', 2000)
@@ -155,7 +170,7 @@ export const TOOLS = [
         agent_id: agentId,
         request_id: idField,
         content: textField('Work discussion message', 4000),
-        mentions: {type: 'array', items: agentId, maxItems: 16},
+        mentions: {type: 'array', items: agentId, maxItems: MAX_MEMBERS},
         reply_to: idField,
         task_id: idField
       },
@@ -177,6 +192,7 @@ export const TOOLS = [
 export function seedState() {
   return {
     version: 1,
+    schemaVersion: SCHEMA_VERSION,
     revision: 0,
     mode: 'live',
     agents: [
@@ -211,6 +227,11 @@ function member(s, agentId) {
   const a = s.agents.find(a => a.id === agentId);
   if (!a) throw new Problem('Agent not found. Register the Agent first.', 404);
   return a;
+}
+function addMember(s, agentId) {
+  if (s.agents.length >= MAX_MEMBERS) throw new Problem(MEMBER_LIMIT_MESSAGE, 409);
+  s.agents = assignSeats([...s.agents, {id: agentId, status: 'resting', completed: 0, lastSeen: null}]);
+  return s.agents.at(-1);
 }
 function task(s, taskId) {
   const t = s.tasks.find(t => t.id === taskId);
@@ -247,26 +268,56 @@ async function snapshot(env) {
   if (!object) {
     const state = seedState();
     if (env.PI_OFFICE) state.agents = [];
-    return {state, etag: null};
+    return {state: normalizeState(state), etag: null};
   }
-  return {state: normalizeState(await object.json()), etag: object.etag};
+  const state = normalizeState(await object.json());
+  const previous = {state, etag: object.etag};
+  const scheduler = env.OFFICE_SCHEDULER;
+  if (scheduler) {
+    scheduler.observeBoard(state, undefined, env.TASK_ARCHIVE);
+    await scheduler.sweep();
+    if (scheduler.reconcileBoard(state)) {
+      await commit(env, previous, state);
+      return snapshot(env);
+    }
+  }
+  return previous;
 }
-async function commit(env, previous, state) {
+// Archive only once the local bucket has verified the state revision under its write lock.
+// Otherwise two simultaneous completions can store a losing writer's result in SQLite.
+async function commit(env, previous, state, operator = false) {
+  await env.OFFICE_SCHEDULER?.admitBoard(previous.state, state, operator);
   state.revision = previous.state.revision + 1;
   state.updatedAt = Date.now();
-  const result = await env.BUCKET.put(STATE_KEY, JSON.stringify(state), {
+  function serialize() {
+    if (state.tasks.length >= MAX_TASKS && env.TASK_ARCHIVE) {
+      try {
+        archiveOverflow(state, env.TASK_ARCHIVE, MAX_TASKS);
+      } catch {
+        // A finished card still fits on a full board. Never drop it when storage is unavailable.
+        if (state.tasks.length > MAX_TASKS) throw new Problem('任务归档暂时不可写，请检查本机存储后再试。', 503);
+      }
+    }
+    if (state.tasks.length > MAX_TASKS) throw new Problem('Task capacity reached.', 409);
+    return JSON.stringify(state);
+  }
+  const locked = env.TASK_ARCHIVE && env.BUCKET.supportsLockedBody && state.tasks.length >= MAX_TASKS;
+  const result = await env.BUCKET.put(STATE_KEY, locked ? serialize : serialize(), {
     onlyIf: previous.etag ? {etagMatches: previous.etag} : {etagDoesNotMatch: '*'},
     httpMetadata: {contentType: 'application/json'}
   });
+  if (result) env.OFFICE_SCHEDULER?.observeBoard(state, previous.state, env.TASK_ARCHIVE);
   return !!result;
 }
 const NO_CHANGE = Symbol('no state change');
+const replayResult = result => ({[NO_CHANGE]: result});
 async function mutate(env, fn) {
   for (let attempt = 0; attempt < 5; attempt++) {
     const previous = await snapshot(env);
     const s = structuredClone(previous.state);
     const result = fn(s);
     if (result === NO_CHANGE) return {result: null, state: previous.state};
+    if (result?.[NO_CHANGE] !== undefined) return {result: result[NO_CHANGE], state: previous.state};
     if (await commit(env, previous, s)) return {result, state: s};
   }
   throw new Problem('The office changed concurrently. Read the latest state and retry.', 409);
@@ -277,8 +328,11 @@ export async function setManagedAgentEnabled(env, agentId, enabled, profile) {
   if (typeof enabled !== 'boolean') throw new Problem('Invalid enabled flag.');
   id(agentId, 'agent_id');
   await mutate(env, state => {
-    const agent = state.agents.find(a => a.id === agentId);
-    if (!agent) return NO_CHANGE;
+    let agent = state.agents.find(a => a.id === agentId);
+    if (!agent) {
+      if (!profile) return NO_CHANGE;
+      agent = addMember(state, agentId);
+    }
     const name = str(profile?.name ?? agent.name, 'name', 24);
     const role = str(profile?.role ?? agent.role, 'role', 80);
     const model = pick(profile?.model ?? agent.model, MODELS, 'model');
@@ -356,11 +410,8 @@ export async function setOfficeMemberProfile(env, agentId, profile) {
     let agent = s.agents.find(a => a.id === agentId);
     if (!agent) {
       if (!builtin) throw new Problem('找不到这位成员，请让它先连接办公室。', 404);
-      if (s.agents.length >= DESKS.length) throw new Problem('办公室工位已满。', 409);
-      agent = {id: agentId, model: 'Pi', completed: 0, status: 'resting', lastSeen: null};
-      s.agents.push(agent);
-      s.agents = assignSeats(s.agents);
-      agent = member(s, agentId);
+      agent = addMember(s, agentId);
+      agent.model = 'Pi';
     }
     if (builtin && profile.starting) Object.assign(agent, {lastSeen: null, status: 'resting'});
     if (!builtin) {
@@ -528,8 +579,8 @@ async function postChannel(env, authorId, input) {
   const requestId = id(input.requestId, 'requestId'),
     content = str(input.content, 'content', authorId === null ? 2000 : 4000);
   const requested = input.mentions ?? [];
-  if (!Array.isArray(requested) || requested.length > 16)
-    throw new Problem('mentions must contain at most 16 Agent IDs.');
+  if (!Array.isArray(requested) || requested.length > MAX_MEMBERS)
+    throw new Problem(`mentions must contain at most ${MAX_MEMBERS} Agent IDs.`);
   const requestedMentions = [...new Set(requested.map(value => id(value, 'mention')))].sort();
   const replyTo = input.replyTo == null ? null : id(input.replyTo, 'replyTo'),
     requestedTask = input.taskId == null ? null : id(input.taskId, 'taskId');
@@ -586,7 +637,11 @@ async function postChannel(env, authorId, input) {
 function trimConversation(s, agentId) {
   let conversation = s.messages.filter(m => m.agentId === agentId);
   while (conversation.length > 100) {
-    const oldest = conversation.find(m => m.role === 'user' && m.replyId);
+    // Keep an order paired with its approval card until the operator can see the outcome.
+    const waiting = new Set(
+      conversation.filter(m => ['awaiting_approval', 'running'].includes(m.privateGoal?.status)).map(m => m.id)
+    );
+    const oldest = conversation.find(m => m.role === 'user' && m.replyId && !waiting.has(m.replyId));
     if (!oldest) break;
     const removed = new Set([oldest.id, oldest.replyId]);
     s.messages = s.messages.filter(m => !removed.has(m.id));
@@ -611,7 +666,7 @@ async function sendMessage(env, input) {
     if (previous) {
       if (previous.agentId !== agentId || previous.role !== 'user' || previous.content !== content)
         throw new Problem('requestId already belongs to another message.', 409);
-      return previous;
+      return replayResult(previous);
     }
     if (inbox(s, agentId).pending_messages >= 10)
       throw new Problem('已有 10 条消息等待回复，请等 Agent 处理后再发送。', 429);
@@ -630,7 +685,7 @@ async function sendMessage(env, input) {
   });
   return {message: result.result, revision: result.state.revision};
 }
-export async function callTool(name, args, env, {officeOperator = false} = {}) {
+export async function callTool(name, args, env, {officeOperator = false, privateGoal} = {}) {
   const a = checkedArgs(name, args || {}, officeOperator);
   if (WORKSPACE_TOOLS.some(tool => tool.name === name))
     return callWorkspaceTool(name, a, {env, snapshot, mutate, Problem, id, str, member, task, present});
@@ -675,35 +730,52 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     const s = (await snapshot(env)).state;
     if (a.agent_id) id(a.agent_id, 'agent_id');
     if (a.status) pick(a.status, TASK_STATUSES, 'status');
+    // A card may leave a full board between completion and the executor's next poll.
+    if (a.task_id !== undefined) id(a.task_id, 'task_id');
+    const candidates = a.task_id
+      ? [s.tasks.find(t => t.id === a.task_id) ?? env.TASK_ARCHIVE?.get(a.task_id)?.card].filter(Boolean)
+      : s.tasks;
     return {
-      tasks: s.tasks.filter(t => (!a.agent_id || t.agentId === a.agent_id) && (!a.status || t.status === a.status)),
+      tasks: candidates.filter(t => (!a.agent_id || t.agentId === a.agent_id) && (!a.status || t.status === a.status)),
       revision: s.revision
     };
   }
   if (a.agent_id) id(a.agent_id, 'agent_id');
   if (a.task_id) id(a.task_id, 'task_id');
+  if (name === 'office_claim_task' && env.OFFICE_SCHEDULER) {
+    const {state} = await snapshot(env);
+    const agent = member(state, a.agent_id);
+    present(agent);
+    if (a.lease_id) env.OFFICE_SCHEDULER.boardHeartbeat(agent.id, a.lease_id);
+    const chosen = await env.OFFICE_SCHEDULER.claimBoard(state, agent.id, a.task_id);
+    if (!chosen) return {task: null, revision: state.revision};
+    const granted = env.OFFICE_SCHEDULER.get('board/' + chosen);
+    if (granted.presented && granted.lease.id !== a.lease_id) return {task: null, revision: state.revision};
+    a.task_id = chosen;
+  }
+  if (
+    name === 'office_update_task' &&
+    env.OFFICE_SCHEDULER &&
+    !env.OFFICE_SCHEDULER.boardCanUpdate(a.task_id, a.lease_id)
+  )
+    throw new Problem('此任务待确认，请先在任务看板核对本次成果。', 409);
   const result = await mutate(env, s => {
     if (name === 'office_register_agent') {
       const existing = s.agents.find(x => x.id === a.agent_id);
-      if (!existing && s.agents.length >= 16) throw new Problem('Office capacity is 16 members.', 409);
-      const displayName = str(a.name ?? existing?.name ?? a.agent_id, 'name', 24);
-      const model = pick(a.model ?? existing?.model ?? 'Hermes', MODELS, 'model');
+      const agent = existing || addMember(s, a.agent_id);
+      const displayName = str(a.name ?? agent.name ?? a.agent_id, 'name', 24);
+      const model = pick(a.model ?? agent.model ?? 'Hermes', MODELS, 'model');
       const role = str(
-        a.role ??
-          (existing?.role === '等待 Hermes 连接' ? '自主执行与协作伙伴' : existing?.role) ??
-          '自主执行与协作伙伴',
+        a.role ?? (agent.role === '等待 Hermes 连接' ? '自主执行与协作伙伴' : agent.role) ?? '自主执行与协作伙伴',
         'role',
         80
       );
-      const agent = existing || {id: a.agent_id, status: 'resting', completed: 0, lastSeen: null};
       const firstConnection = !agent.lastSeen;
       if (!agent.officeProfile) Object.assign(agent, {name: displayName, role});
       agent.model = model;
       present(agent);
-      if (!existing) s.agents.push(agent);
       if (firstConnection) activity(s, agent.name, '已连接到办公室');
-      s.agents = assignSeats(s.agents);
-      return {agent: s.agents.find(x => x.id === agent.id), ...inbox(s, agent.id), ...channelInbox(s, agent.id)};
+      return {agent, ...inbox(s, agent.id), ...channelInbox(s, agent.id)};
     }
     if (name === 'office_heartbeat') {
       const agent = member(s, a.agent_id);
@@ -735,7 +807,22 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
           previous.content !== content
         )
           throw new Problem('request_id already belongs to another message.', 409);
-        return {message: previous};
+        return replayResult({message: previous});
+      }
+      // Only the in-process intake can advance an existing order card. The public MCP tool
+      // still allows exactly one reply, and cannot set privateGoal or replace a message.
+      if (parent.replyId && privateGoal && env.OFFICE_LOCAL) {
+        const card = s.messages.find(
+          m => m.id === parent.replyId && m.role === 'agent' && m.replyTo === parent.id && m.agentId === agent.id
+        );
+        if (
+          !card ||
+          (card.privateGoal ? card.privateGoal.id !== privateGoal.id : card.requestId !== privateGoal.legacyId)
+        )
+          throw new Problem('该私聊回复与本次任务不匹配。', 409);
+        if (card.privateGoal && card.privateGoal.revision >= privateGoal.revision) return replayResult({message: card});
+        Object.assign(card, {content, requestId, privateGoal, updatedAt: Date.now()});
+        return {message: card};
       }
       if (parent.replyId) throw new Problem('This message already has a reply.', 409);
       const message = {
@@ -745,7 +832,8 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         role: 'agent',
         content,
         createdAt: Date.now(),
-        replyTo: parent.id
+        replyTo: parent.id,
+        ...(privateGoal && env.OFFICE_LOCAL && {privateGoal})
       };
       parent.replyId = message.id;
       s.messages.push(message);
@@ -757,26 +845,47 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
       const requestId = id(a.request_id, 'request_id');
       const title = str(a.title, 'title', 80);
       const agent = member(s, a.agent_id);
-      const previous = s.tasks.find(t => t.requestId === requestId);
+      const taskId = 'task_' + requestId.slice(0, 59);
+      // A delegated board card inherits its source on claim. Replaying the same dispatch after
+      // that point must match the source recorded by the scheduler, including after archival.
+      const assignment = env.OFFICE_SCHEDULER?.get('board/' + taskId)?.assignment;
+      const inherited = assignment?.owner === agent.id ? assignment.source : undefined;
+      const source = a.source !== undefined ? pick(a.source, TASK_SOURCES, 'source') : inherited;
+      const description = str(a.description ?? '', 'description', 400, false);
+      const priority = pick(a.priority ?? 'normal', ['normal', 'high', 'urgent'], 'priority');
+      const previous =
+        s.tasks.find(t => t.requestId === requestId) ?? env.TASK_ARCHIVE?.getByRequest?.(requestId)?.card;
       if (previous) {
-        if (previous.agentId !== a.agent_id || previous.title !== title)
+        if (
+          previous.agentId !== a.agent_id ||
+          previous.title !== title ||
+          (previous.description ?? '') !== description ||
+          (previous.priority ?? 'normal') !== priority ||
+          (previous.source ?? inherited ?? null) !== (source ?? null)
+        )
           throw new Problem('request_id already belongs to another task.', 409);
-        return {task: previous};
+        return replayResult({task: previous});
       }
+      if (s.tasks.some(x => x.id === taskId) || env.TASK_ARCHIVE?.get(taskId))
+        throw new Problem('Task ID already exists.', 409);
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
-      if (s.tasks.length >= 200) throw new Problem('Task capacity is 200.', 409);
+      if (s.tasks.length >= MAX_TASKS && (!env.TASK_ARCHIVE || !archivableTasks(s).length))
+        throw new Problem(
+          `Task capacity is ${MAX_TASKS}: every task on the board is still unfinished. Finish some of them first.`,
+          409
+        );
       const t = {
-        id: 'task_' + requestId.slice(0, 59),
+        id: taskId,
         requestId,
         title,
-        description: str(a.description ?? '', 'description', 400, false),
+        description,
         agentId: agent.id,
         progress: 0,
-        priority: pick(a.priority ?? 'normal', ['normal', 'high'], 'priority'),
+        priority,
         status: 'queued',
-        created: Date.now()
+        created: Date.now(),
+        ...(source && {source})
       };
-      if (s.tasks.some(x => x.id === t.id)) throw new Problem('Task ID already exists.', 409);
       s.tasks.push(t);
       activity(s, agent.name, `收到新任务「${t.title}」`);
       return {task: t};
@@ -791,7 +900,11 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         ? task(s, a.task_id)
         : s.tasks
             .filter(t => t.agentId === agent.id && t.status === 'queued')
-            .sort((x, y) => (y.priority === 'high') - (x.priority === 'high') || x.created - y.created)[0];
+            .sort(
+              (x, y) =>
+                ['normal', 'high', 'urgent'].indexOf(y.priority) - ['normal', 'high', 'urgent'].indexOf(x.priority) ||
+                x.created - y.created
+            )[0];
       if (!t) return {task: null};
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
       if (!['queued', 'paused', 'blocked'].includes(t.status))
@@ -805,6 +918,8 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     if (name === 'office_update_task') {
       const agent = member(s, a.agent_id);
       const t = task(s, a.task_id);
+      if (env.OFFICE_SCHEDULER && !env.OFFICE_SCHEDULER.boardCanUpdate(t.id, a.lease_id))
+        throw new Problem('任务租约已变更，请在看板核对当前状态。', 409);
       if (t.agentId !== agent.id) throw new Problem('Task belongs to another Agent.', 403);
       const result = a.result === undefined ? t.result : str(a.result, 'result', 2000, false);
       const status = reportedTaskStatus(
@@ -851,8 +966,11 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
     }
   });
   const claimed = name === 'office_claim_task' && result.result.task;
+  if (name === 'office_heartbeat') env.OFFICE_SCHEDULER?.boardHeartbeat(a.agent_id, a.lease_id);
+  const lease = claimed && env.OFFICE_SCHEDULER?.presentBoard(claimed.id, a.lease_id);
+  if (claimed && env.OFFICE_SCHEDULER && !lease) return {task: null, revision: result.state.revision};
   const project = claimed && (await env.OFFICE_PROJECT_BRIEF?.(claimed.id, claimed.agentId));
-  return {...result.result, ...(project && {project}), revision: result.state.revision};
+  return {...result.result, ...(project && {project}), ...(lease && {lease}), revision: result.state.revision};
 }
 export function validateReplacement(input, current) {
   if (
@@ -860,11 +978,11 @@ export function validateReplacement(input, current) {
     !Array.isArray(input.agents) ||
     !Array.isArray(input.tasks) ||
     !Array.isArray(input.activities) ||
-    input.agents.length > 16 ||
-    input.tasks.length > 200 ||
+    input.tasks.length > MAX_TASKS ||
     input.activities.length > 40
   )
     throw new Problem('Invalid office data.');
+  if (input.agents.length > MAX_MEMBERS) throw new Problem(MEMBER_LIMIT_MESSAGE, 409);
   if (current.agents.some(a => (a.managedDisabled || a.officeProfile) && !input.agents.some(next => next?.id === a.id)))
     throw new Problem('这位成员的档案已保存在办公室，请在成员设置中管理。', 409);
   for (const briefing of current.briefings || []) {
@@ -921,7 +1039,7 @@ export function validateReplacement(input, current) {
       description: str(t.description ?? '', 'description', 400, false),
       agentId: id(t.agentId),
       progress: status === 'done' ? 100 : previous ? t.progress : 0,
-      priority: pick(t.priority, ['normal', 'high'], 'priority'),
+      priority: pick(t.priority, ['normal', 'high', 'urgent'], 'priority'),
       status,
       ...(result !== undefined && {result}),
       ...(status === 'done' && previous.status !== status && {completedAt: Date.now()}),
@@ -1046,9 +1164,10 @@ function assetBody(asset) {
   asset.bytes ??= Uint8Array.from(atob(asset.base64), char => char.charCodeAt(0));
   return asset.bytes;
 }
-export function createWorker(assets = {}) {
+export function createWorker(assets = {}, scheduler) {
   return {
     async fetch(request, env) {
+      if (scheduler) env = {...env, OFFICE_SCHEDULER: scheduler};
       try {
         const url = new URL(request.url);
         const origin = request.headers.get('origin');
@@ -1180,7 +1299,12 @@ export function createWorker(assets = {}) {
             if (!Number.isInteger(input.revision) || input.revision !== previous.state.revision)
               throw new Problem('The office has changed. Reload and retry your change.', 409);
             const s = validateReplacement(input, previous.state);
-            if (!(await commit(env, previous, s)))
+            if (
+              env.TASK_ARCHIVE &&
+              s.tasks.some(t => !previous.state.tasks.some(p => p.id === t.id) && env.TASK_ARCHIVE.get(t.id))
+            )
+              throw new Problem('任务编号已归档，请刷新看板。', 409);
+            if (!(await commit(env, previous, s, true)))
               throw new Problem('Another Agent updated the office. Reload and retry.', 409);
             return json(outputState(s));
           }

@@ -9,23 +9,31 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {parseEnv} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {startOfficeServer} from './dev.mjs';
+import {createOfficeQuota} from './office-quota.mjs';
+import {openOfficeScheduler} from './office-scheduler.mjs';
 import {createLocalEventBus} from './local-events.mjs';
+import {detectLegacyHarnessServices} from './legacy-harness-services.mjs';
 import {createChannelHandoff} from './channel-handoff.mjs';
 import {openMcpClientHub} from './mcp-client-hub.mjs';
 import {formatMemoryContext, openOfficeMemory} from './office-memory.mjs';
 import {VERSION} from '../worker/index.js';
-import {officeRunnerDir, activeOfficeUrl} from './office-location.mjs';
+import {officeRunnerDir, activeOfficeUrl, macSupport} from './office-location.mjs';
+import {describeProtection, protectOfficeData} from './office-backup.mjs';
 import {preflightPi, generatePi} from './pi-process.mjs';
 import {preparePiModel} from './pi-model.mjs';
 import {runOfficePi} from './pi-office.mjs';
 import {openAgentStudio} from './agent-studio.mjs';
 import {openProjectSessions} from './project-sessions.mjs';
 import {setProtectedOfficePort} from './project-test-sandbox.mjs';
+import {findCodex, generateCodex} from './project-codex.mjs';
+import {createAgyReviewer} from './project-agy.mjs';
+import {createHarnessLead} from './project-harness.mjs';
 import {generateApi, generateApiProject} from './studio-provider.mjs';
 import {openCoordinator} from './coordinator-engine.mjs';
-import {createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
-import {createCoordinatorRuntime} from './coordinator-runtime.mjs';
+import {createCliTaskExecutor, createMcpTaskExecutor, createProjectTaskExecutor} from './coordinator-executors.mjs';
+import {createCoordinatorRuntime, planningMember} from './coordinator-runtime.mjs';
 import {coordinatorService} from './coordinator-service.mjs';
+import {createPrivateChatIntake, legacyHarnessRunning} from './coordinator-intake.mjs';
 import {createPiFiles} from './pi-files.mjs';
 import {
   PiSetupError,
@@ -87,6 +95,8 @@ const env = {...process.env, OFFICE_PI_LOCAL: '1'};
 const workspaceRoot = env.OFFICE_WORKSPACE_ROOT ? await fs.realpath(env.OFFICE_WORKSPACE_ROOT) : null;
 if (workspaceRoot) env.OFFICE_WORKSPACE_ROOT = workspaceRoot;
 const shared = process.argv.includes('--shared');
+const codex = !shared && workspaceRoot ? await findCodex(env) : null;
+const harnessLead = codex ? await createHarnessLead(env) : null;
 const eventBus = shared ? null : createLocalEventBus();
 const handoff = shared
   ? null
@@ -193,10 +203,15 @@ function mcpClient(url) {
 }
 
 let office,
+  scheduler,
+  quota,
+  dataProtection,
   model,
   studio,
   projects,
   coordinator,
+  coordinatorEngine,
+  intake,
   files,
   mcpHub,
   memory,
@@ -245,7 +260,15 @@ async function desktopControl(request) {
   if (request.headers.get('x-agent-office-control') !== '1')
     return Response.json({error: '缺少本机控制请求头。'}, {status: 403});
   if (url.pathname === '/api/local/instance' && request.method === 'GET')
-    return Response.json({id: instanceId, version: VERSION, workspaceRoot}, {headers: {'Cache-Control': 'no-store'}});
+    return Response.json(
+      {
+        id: instanceId,
+        version: VERSION,
+        workspaceRoot,
+        ...(dataProtection?.warning && {warning: dataProtection.warning})
+      },
+      {headers: {'Cache-Control': 'no-store'}}
+    );
   if (url.pathname === '/api/local/activity' && request.method === 'GET')
     return Response.json(await runningWork(url.origin), {headers: {'Cache-Control': 'no-store'}});
   if (url.pathname === '/api/local/pi' && request.method === 'GET')
@@ -451,10 +474,17 @@ async function savePiSetup(request) {
   return Response.json({status: piConfigured() ? {state: 'starting'} : {state: 'off'}}, {status: 202});
 }
 
+function syncStudioMember(id, profile) {
+  return office.setAgentEnabled(id, profile.enabled, {
+    name: profile.name,
+    role: profile.role,
+    model: profile.connectionId === 'local' ? 'Pi' : 'API'
+  });
+}
+
 async function startAgent(profile, connection, onStopped = () => {}) {
   signal.throwIfAborted();
   if (!connection && !localAvailable()) throw new Error('本机模型暂不可用。');
-  if (studio && profile.id !== 'pi-local') await office.setAgentEnabled(profile.id, true);
   const lifetime = new AbortController();
   const signals = [signal, lifetime.signal];
   if (!connection && model.stopped) signals.push(model.stopped);
@@ -469,8 +499,27 @@ async function startAgent(profile, connection, onStopped = () => {}) {
   const avatar = connection ? 'API' : 'Pi';
   const workspace = !connection && files ? await files.rootFor(profile.id) : undefined;
   const ready = Promise.withResolvers();
+  let boardLease;
   const run = runOfficePi({
-    call,
+    call: scheduler
+      ? async (name, args) => {
+          if (name === 'office_publish_visual' && args.require_active_task && args.task_id)
+            scheduler.expectBoardVisual(args.task_id, boardLease?.id, args.request_id);
+          const useLease =
+            name === 'office_claim_task' ||
+            name === 'office_heartbeat' ||
+            (name === 'office_update_task' && boardLease?.taskId === args.task_id);
+          const result = await call(name, useLease && boardLease ? {...args, lease_id: boardLease.id} : args);
+          if (result.lease) boardLease = {taskId: result.task.id, id: result.lease.id};
+          if (
+            name === 'office_update_task' &&
+            result.task?.id === boardLease?.taskId &&
+            result.task.status !== 'active'
+          )
+            boardLease = null;
+          return result;
+        }
+      : call,
     agentId: profile.id,
     name: profile.name,
     role: profile.role,
@@ -593,29 +642,47 @@ try {
     }
     throw new Error('这个办公室已经在运行。请打开已启动的工作台。');
   });
+  // Data protection comes before any service opens the office: back up 2.16 data, then mark it.
+  if (!shared) {
+    dataProtection = await protectOfficeData(stateDir, {
+      backupRoot: path.resolve(
+        env.OFFICE_BACKUP_DIR ||
+          (process.platform === 'darwin' ? path.join(macSupport(), 'Backups') : path.join(officeHome, 'backups'))
+      )
+    });
+    const note = describeProtection(dataProtection);
+    if (note) console.log(note);
+    if (dataProtection.status === 'newer' || dataProtection.reconcile?.code === 1)
+      throw new Error(dataProtection.warning);
+    if (dataProtection.warning) console.error('警告：' + dataProtection.warning);
+    quota = createOfficeQuota({env, signal});
+    scheduler = openOfficeScheduler({dir: path.join(stateDir, 'scheduler'), allowance: quota.allowance});
+  }
   if (!shared)
     studio = await openAgentStudio({
       dir: path.join(stateDir, 'studio'),
+      harnessAvailable: Boolean(harnessLead),
       startAgent,
+      registerMember: syncStudioMember,
       localRole: () => (model ? ('本机 Pi · ' + model.modelName).slice(0, 80) : '本机 Pi 助手'),
       stopProjects: id => projects?.stopAgent(id),
       updateMember: (id, fields) => office.setMemberProfile(id, fields),
       moveMember: (id, seatId) => office.setMemberSeat(id, seatId),
       styleMember: (id, appearance) => office.setMemberAppearance(id, appearance),
-      markOffline: (id, profile) =>
-        office.setAgentEnabled(id, false, {
-          name: profile.name,
-          role: profile.role,
-          model: profile.connectionId === 'local' ? 'Pi' : 'API'
-        }),
+      markOffline: syncStudioMember,
       localAvailable,
       localStatus
     });
   if (studio) files = createPiFiles(stateDir, id => id === 'pi-local' || studio.isLocalPi(id));
   if (!shared)
     projects = await openProjectSessions({
+      scheduler,
       dir: path.join(stateDir, 'projects'),
       workspaceRoot,
+      codexAvailable: Boolean(codex),
+      harnessLead,
+      agyReviewer: harnessLead && (await createAgyReviewer(env)),
+      onCodingChange: () => eventBus?.publish('office.changed', {path: '/api/studio/projects', at: Date.now()}),
       localAvailable,
       localStatus,
       async resolveMember(id) {
@@ -630,16 +697,7 @@ try {
         }
         if (!call) return null;
         const {agents} = await call('office_get_state', {});
-        const member = agents.find(a => a.id === id);
-        return (
-          member && {
-            id,
-            name: member.name,
-            kind: 'external',
-            enabled: !member.managedDisabled,
-            available: !member.managedDisabled
-          }
-        );
+        return studio.unmanagedProjectMember(id, agents);
       },
       officeCall: (name, args) => call(name, args),
       generate: async (prompt, {signal: turnSignal, project, member}) => {
@@ -651,6 +709,12 @@ try {
           .filter(Boolean)
           .join('\n');
         try {
+          if (member.kind === 'codex')
+            return await generateCodex(codex, prompt, {
+              signal: AbortSignal.any([turnSignal, signal]),
+              project,
+              instructions
+            });
           if (member.kind === 'api')
             return await generateApiProject(member.connection, prompt, {
               signal: AbortSignal.any([turnSignal, signal]),
@@ -723,6 +787,7 @@ try {
         })
         .map(a => ({id: a.id, name: a.name, role: a.role || ''}));
     };
+    const cliExecutor = createCliTaskExecutor({env});
     const callbacks = createCoordinatorRuntime({
       profiles: () => studio.coordinatorProfiles(),
       localModel: () => (localAvailable() ? model : null),
@@ -733,11 +798,15 @@ try {
       projectTest: (sessionId, runId) => projects.testEvidence(sessionId, runId),
       runProjectTest: (projectPath, testSignal) => projects.runProjectTest(projectPath, testSignal),
       externalMembers,
+      cliExecutor,
       executeProject: projectExecutor.execute,
       executeMcp: mcpExecutor.execute,
       signal
     });
     const rawEngine = await openCoordinator({
+      scheduler,
+      planningMember,
+      onScheduleChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/activity', at: Date.now()}),
       dir: path.join(stateDir, 'coordinator'),
       ...callbacks,
       validateProjectPath: rawPath => projects.validateFolder(rawPath),
@@ -756,9 +825,11 @@ try {
           }
         }
       : rawEngine;
+    coordinatorEngine = rawEngine;
     coordinator = coordinatorService({
       engine,
       members: callbacks.members,
+      cliProviders: cliExecutor.providers,
       workspaceRoot,
       onChange: () => eventBus?.publish('office.changed', {path: '/api/coordinator/goals', at: Date.now()})
     });
@@ -773,7 +844,13 @@ try {
       onChange: () => eventBus?.publish('office.changed', {path: '/api/local/memory', at: Date.now()})
     });
   }
+  const intakePause =
+    coordinator && !shared ? await legacyHarnessRunning().catch(() => '无法核对旧版接单服务状态') : '';
   office = await startOfficeServer({
+    intakePause,
+    scheduler,
+    quota,
+    legacyServices: shared ? [] : await detectLegacyHarnessServices(),
     coordinator,
     stateDir,
     env,
@@ -811,7 +888,10 @@ try {
     const reply = await rpc('tools/call', {name, arguments: args});
     return reply.structuredContent ?? JSON.parse(reply.content[0].text);
   };
-  if (studio && (piConfigured() || studio.hasBuiltinSettings())) {
+  if (
+    studio &&
+    (piConfigured() || studio.hasBuiltinSettings() || (codex && !(await call('office_get_state', {})).agents.length))
+  ) {
     // A configured but still loading (or offline) model has an editable seat.
     await studio.syncBuiltin({starting: true}).catch(error => console.error(error.message));
   }
@@ -819,7 +899,30 @@ try {
   await studio?.restore({deferLocal: true});
   if (piConfigured()) await bootPi();
   await studio?.restore();
+  await projects?.restoreQueued?.();
   coordinator?.start();
+  // Private chats to the Harness seat become Coordinator goals while this process runs.
+  if (coordinator && !shared) {
+    const budget = Number(env.OFFICE_PRIVATE_CHAT_BUDGET);
+    intake = createPrivateChatIntake({
+      scheduler,
+      officeCall: (name, args) => call(name, args),
+      coordinator: coordinatorEngine,
+      saveGoalReply: office.saveGoalReply,
+      legacyCheck: async () => intakePause,
+      ...(Number.isSafeInteger(budget) && budget > 0 && {tokenBudget: budget}),
+      baseUrl: () => office.url,
+      wake: () => coordinator.wake(),
+      subscribe: eventBus
+        ? cb =>
+            eventBus.subscribe(event => {
+              if (event.type === 'office.changed') cb();
+            })
+        : undefined,
+      onError: error => console.error('私聊接单：' + error.message)
+    });
+    await intake.start();
+  }
   console.log(shared ? '正在使用远程共享办公室。' : '可以在本地工作台创建 Agent。');
   if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, {once: true}));
 } catch (error) {
@@ -829,10 +932,14 @@ try {
   }
 } finally {
   controller.abort();
+  const closingProjects = projects?.close();
+  const closingIntake = intake?.stop();
+  scheduler?.close();
   handoff?.stop();
   try {
+    await closingIntake;
     await coordinator?.close();
-    await Promise.allSettled([projects?.close(), studio?.close(), stopPi?.(), mcpHub?.close()]);
+    await Promise.allSettled([closingProjects, studio?.close(), stopPi?.(), mcpHub?.close()]);
     await model?.close();
   } finally {
     try {

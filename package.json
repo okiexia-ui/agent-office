@@ -1,6 +1,6 @@
 {
   "name": "@okiexia-ui/agent-office",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "type": "module",
   "description": "Build an AI work team on your own computer: agents with roles and models, team chat, tasks and downloadable results in a 3D office",
   "license": "MIT",
@@ -15,6 +15,7 @@
     "access": "public"
   },
   "files": [
+    "检查和恢复登录.command",
     "bin/agent-office.mjs",
     "docs/*.md",
     "docs/images/*.jpg",
@@ -34,13 +35,20 @@
     "scripts/coordinator-*.mjs",
     "scripts/coordinator-executors.mjs",
     "scripts/local.mjs",
+    "scripts/local-cli.mjs",
+    "scripts/office-quota.mjs",
+    "scripts/office-scheduler.mjs",
+    "scripts/office-lease.mjs",
+    "scripts/office-trace.mjs",
     "scripts/local-events.mjs",
+    "scripts/legacy-harness-services.mjs",
     "scripts/channel-handoff.mjs",
     "scripts/local-bucket.mjs",
     "scripts/mcp-client-hub.mjs",
     "scripts/office-memory.mjs",
     "scripts/office-upstream.mjs",
     "scripts/office-location.mjs",
+    "scripts/office-backup.mjs",
     "scripts/workspace-*.mjs",
     "scripts/workspace-sandbox.sb",
     "scripts/project-test-sandbox.sb",
@@ -52,6 +60,8 @@
     "scripts/studio-provider.mjs",
     "scripts/textedit.jxa",
     "scripts/visual-delivery.mjs",
+    "scripts/reconcile-office-data.mjs",
+    "scripts/task-*.mjs",
     "worker/*.js"
   ],
   "scripts": {

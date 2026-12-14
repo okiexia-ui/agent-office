@@ -162,8 +162,8 @@ test('Channel validation rejects invalid recipients, missing references, malform
   await assert.rejects(post(env, 'hermes', 'target', {mentions: ['missing']}), /not found/);
   await assert.rejects(post(env, 'hermes', 'parent', {reply_to: 'missing'}), /no longer available/);
   await assert.rejects(post(env, 'hermes', 'task', {task_id: 'missing'}), /Task not found/);
-  await assert.rejects(post(env, 'hermes', 'array', {mentions: 'hermes'}), /at most 16/);
-  await assert.rejects(post(env, 'hermes', 'too-many', {mentions: Array(17).fill('hermes')}), /at most 16/);
+  await assert.rejects(post(env, 'hermes', 'array', {mentions: 'hermes'}), /at most 32/);
+  await assert.rejects(post(env, 'hermes', 'too-many', {mentions: Array(33).fill('hermes')}), /at most 32/);
   await assert.rejects(post(env, 'hermes', 'empty', {content: ' '}), /characters/);
   await assert.rejects(post(env, 'hermes', 'long', {content: 'x'.repeat(4001)}), /characters/);
   assert.equal((await human(env, 'long', {content: 'x'.repeat(2001)})).status, 400);

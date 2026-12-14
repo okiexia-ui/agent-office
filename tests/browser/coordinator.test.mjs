@@ -3,8 +3,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {chromium} from 'playwright-core';
+import {launchOfficeBrowser} from './office-browser.mjs';
 import {openCoordinator} from '../../scripts/coordinator-engine.mjs';
+import {createPrivateChatIntake} from '../../scripts/coordinator-intake.mjs';
 import {coordinatorService} from '../../scripts/coordinator-service.mjs';
 import {startOfficeServer} from '../../scripts/dev.mjs';
 import {localBucket} from '../../scripts/local-bucket.mjs';
@@ -78,10 +79,7 @@ test(
       await server.close();
       await fs.rm(dir, {recursive: true, force: true});
     });
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-      args: ['--enable-unsafe-swiftshader']
-    });
+    browser = await launchOfficeBrowser();
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(15000);
     await page.goto(server.url);
@@ -171,10 +169,7 @@ test(
       await server.close();
       await fs.rm(dir, {recursive: true, force: true});
     });
-    browser = await chromium.launch({
-      executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
-      args: ['--enable-unsafe-swiftshader']
-    });
+    browser = await launchOfficeBrowser();
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(15000);
     await page.goto(server.url);
@@ -206,5 +201,106 @@ test(
     assert.equal(await submit.isEnabled(), true);
     assert.equal(await draft.inputValue(), '等第二位成员加入后再规划');
     assert.equal(await panel.locator('.coordinator-status[data-state="needs_attention"]').count(), 1);
+  }
+);
+
+test(
+  'private chat approval opens the exact plan and downloads the result in the same conversation',
+  {timeout: 60000},
+  async t => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'office-chat-gate-'));
+    const members = async () => [
+      {id: 'writer', name: '写作', modelKey: 'model-a'},
+      {id: 'critic', name: '校对', modelKey: 'model-b'}
+    ];
+    const engine = await openCoordinator({
+      dir: path.join(dir, 'coordinator'),
+      members,
+      plan: async () => ({
+        value: {
+          tasks: [
+            {
+              id: 'draft',
+              title: '撰写说明',
+              agent: 'writer',
+              depends_on: [],
+              outward: true,
+              acceptance_criteria: ['清晰易读'],
+              checks: [],
+              max_attempts: 1,
+              token_budget: 1000
+            }
+          ]
+        },
+        usage: 1
+      }),
+      execute: async () => ({value: '测试专用交付文档', usage: 1}),
+      check: async () => ({passed: true, reason: '检查通过'}),
+      review: async () => ({value: {passed: true, reason: '校对完成'}, usage: 1})
+    });
+    const coordinator = coordinatorService({engine, members});
+    const env = {BUCKET: await localBucket(dir), OFFICE_LOCAL: true};
+    const officeCall = (name, args) => callTool(name, args, env);
+    await officeCall('office_register_agent', {agent_id: 'harness', name: 'Harness'});
+    const server = await startOfficeServer({
+      stateDir: dir,
+      env: {OFFICE_PORT: '0', OFFICE_HARNESS_DIR: dir},
+      coordinator
+    });
+    const intake = createPrivateChatIntake({
+      officeCall,
+      coordinator: engine,
+      saveGoalReply: server.saveGoalReply,
+      legacyCheck: async () => '',
+      baseUrl: () => server.url
+    });
+    let browser;
+    t.after(async () => {
+      await browser?.close();
+      await intake.stop();
+      await coordinator.close();
+      await server.close();
+      await fs.rm(dir, {recursive: true, force: true});
+    });
+    await engine.create({goal: '另一份待确认的计划', request_id: 'other', token_budget: 10000});
+    const response = await fetch(server.url + '/api/chat', {
+      method: 'POST',
+      headers: {'content-type': 'application/json'},
+      body: JSON.stringify({agentId: 'harness', requestId: 'from-chat', content: '为部署撰写一份说明'})
+    });
+    assert.equal(response.status, 201);
+    await intake.start();
+    await engine.tick();
+    await intake.poll();
+    const order = (await engine.list()).find(g => g.source === 'private_chat');
+    assert.equal(order.status, 'awaiting_approval');
+    coordinator.start();
+    browser = await launchOfficeBrowser();
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}});
+    page.setDefaultTimeout(12000);
+    const chat = server.url + '/?agent=harness';
+    await page.goto(chat);
+    const log = page.locator('#message-log');
+    const approval = log.getByRole('link', {name: '查看计划并批准'});
+    await approval.waitFor();
+    assert.equal(await approval.getAttribute('href'), '/?coordinator=' + order.id);
+    assert.doesNotMatch(await log.innerText(), /http:\/\/127\.0\.0\.1/);
+    await approval.click();
+    const plan = page.locator('#panel-coordinator');
+    await plan.getByRole('button', {name: '批准计划并执行'}).waitFor();
+    assert.equal(await page.locator('#coordinator-picker').inputValue(), order.id);
+    await plan.getByRole('button', {name: '批准计划并执行'}).click();
+    await plan.getByText('待终验', {exact: true}).waitFor();
+    await intake.poll();
+    await page.goto(chat);
+    const link = log.getByRole('link', {name: '下载私聊成果'});
+    await link.waitFor();
+    assert.equal(await log.locator('.message.agent').count(), 1);
+    const [download] = await Promise.all([page.waitForEvent('download'), link.click()]);
+    assert.match(await fs.readFile(await download.path(), 'utf8'), /测试专用交付文档/);
+    assert.deepEqual((await officeCall('office_get_channel_messages', {agent_id: 'harness'})).messages, []);
+    await page.goto(server.url + '/?coordinator=missing-record');
+    await plan.getByText(/没有找到指定目标/).waitFor();
+    assert.equal(await plan.getByRole('button', {name: '批准计划并执行'}).count(), 0);
   }
 );

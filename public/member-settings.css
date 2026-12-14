@@ -35,7 +35,7 @@
   display: grid;
   gap: 5px;
   color: var(--ink);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 .member-settings :is(input, textarea, select) {
@@ -47,7 +47,7 @@
   background: var(--surface);
   color: var(--ink);
   font: inherit;
-  font-size: 14px;
+  font-size: 0.875rem;
   font-weight: 400;
   padding: 8px 10px;
 }
@@ -60,7 +60,7 @@
   justify-content: center;
   padding: 6px 10px;
   min-height: 32px;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   background: var(--surface);
   color: var(--green);
@@ -76,11 +76,12 @@
 }
 .member-settings button.member-primary {
   background: var(--green);
-  color: var(--surface);
+  color: var(--on-accent, var(--surface));
   border-color: var(--green);
 }
 .member-settings button.member-primary:hover:not(:disabled) {
   background: var(--green);
+  color: var(--on-accent, var(--surface));
   filter: brightness(1.07);
 }
 .member-type-line,
@@ -102,7 +103,7 @@
   padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 .member-type-line span:first-child {
   color: var(--ink);
@@ -118,7 +119,7 @@
 .member-settings .member-hint,
 #studio-runtime-description,
 #studio-feedback {
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
@@ -155,7 +156,7 @@
 .member-look legend {
   padding: 0;
   margin-bottom: 6px;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 .member-look-body {
@@ -180,7 +181,7 @@
 }
 .member-settings .member-look-choices select {
   padding: 6px 8px;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 #studio-reset-look {
   justify-self: start;
@@ -192,7 +193,7 @@
   background: var(--bg);
 }
 .member-connection h3 {
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 .member-settings .danger,
 .member-settings .studio-error {
@@ -236,7 +237,7 @@ body.night .member-settings .studio-error {
   border-radius: 999px;
   background: var(--pale);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   overflow-wrap: anywhere;
 }
@@ -255,7 +256,7 @@ body.night .pi-model-state[data-state='failed'] {
   margin: 0;
   padding: 0;
   list-style: none;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 .pi-model-checks li {
   display: flex;
@@ -285,7 +286,7 @@ body.night .pi-model-state[data-state='failed'] {
   line-height: 1.55;
 }
 .pi-model-checks code {
-  font-size: 11px;
+  font-size: 0.6875rem;
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--pale);
@@ -296,10 +297,15 @@ body.night .pi-model-state[data-state='failed'] {
 .pi-model-source legend {
   padding: 0;
   margin-bottom: 6px;
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 .pi-model-fix button {
   display: flex;
   margin-top: 8px;
+}
+@media (prefers-contrast: more) {
+  .member-settings :is(input, textarea, select, button):focus-visible {
+    outline-width: 2.5px;
+  }
 }
