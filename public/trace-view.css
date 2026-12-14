@@ -48,6 +48,24 @@
 #trace-view h3 {
   font-size: 1rem;
 }
+#trace-slots {
+  margin-bottom: 20px;
+}
+#trace-slot-holds {
+  max-height: 9rem;
+  overflow: auto;
+  padding-inline-start: 1.4rem;
+}
+#trace-slot-settings {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+#trace-slot-settings input {
+  width: 4em;
+}
 #trace-view small,
 #trace-view .trace-note {
   color: var(--muted);

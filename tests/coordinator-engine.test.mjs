@@ -177,7 +177,7 @@ test('program checks and confirmed model identity prevent false approval after m
   assert.match(w.tasks[0].records[0].reason, /相同模型/);
 });
 
-test('a torn-down provider call remains reserved on disk; restart conservatively charges it without repeating the same attempt', async t => {
+test('a torn-down provider call remains reserved on disk; restart conservatively charges it and requests confirmation without another write', async t => {
   const {start, approve, dir, callbacks, read} = await fixture(t);
   const id = await start();
   await approve();
@@ -194,19 +194,18 @@ test('a torn-down provider call remains reserved on disk; restart conservatively
   await fs.writeFile(file, JSON.stringify(db));
   const resumed = await openCoordinator({
     ...callbacks,
-    execute: async ({task, feedback, operationId}) => {
-      assert.equal(task.attempts, 2);
-      assert.match(feedback, /重启/);
-      assert.notEqual(operationId, 'interrupted-op');
-      return {value: 'recovered', usage: 3};
+    execute: async () => {
+      assert.fail('中断后不得重做未确认的写入。');
     }
   });
   await resumed.tick();
   const final = await read();
   assert.equal(final.id, id);
-  assert.equal(final.status, 'awaiting_acceptance');
-  assert.equal(final.tokens_used, 10 + 200 + 3 + 5);
-  assert.equal(final.tasks[0].tokens_used, 208);
+  assert.equal(final.status, 'needs_attention');
+  assert.equal(final.tasks[0].status, 'blocked');
+  assert.match(final.reason, /待确认/);
+  assert.equal(final.tokens_used, 210);
+  assert.equal(final.tasks[0].tokens_used, 200);
   await resumed.close();
 });
 

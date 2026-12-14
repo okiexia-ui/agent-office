@@ -104,7 +104,8 @@ export function coordinatorService({
             if (g.status !== 'running') continue;
             const tasksById = new Map((g.tasks || []).map(t => [t.id, t]));
             for (const t of g.tasks || []) {
-              if (!['running', 'reviewing'].includes(t.status)) continue;
+              if (!['running', 'reviewing'].includes(t.status) || (t.dispatchStatus && t.dispatchStatus !== 'active'))
+                continue;
               const agentId = t.status === 'running' ? t.agent : t.reviewer;
               if (agentId)
                 activities.push({
