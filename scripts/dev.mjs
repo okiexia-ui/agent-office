@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createOfficeTrace} from './office-trace.mjs';
 import {createOfficeQuota} from './office-quota.mjs';
+import {createTaskSearch} from './task-search.mjs';
 import {createWorker} from '../worker/index.js';
 import {localBackend, localRequest} from './office-upstream.mjs';
 
@@ -126,6 +127,7 @@ export function createOfficeRequestHandler({
   control,
   trace,
   quota,
+  tasks,
   getPort
 }) {
   return async (req, res) => {
@@ -194,7 +196,19 @@ export function createOfficeRequestHandler({
             {error: '此视图只接受读取请求。'},
             {status: 405, headers: {...headers, Allow: 'GET'}}
           );
-        else response = Response.json(await (url.pathname.endsWith('/trace') ? trace() : quota()), {headers});
+        else
+          response = Response.json(
+            await (url.pathname.endsWith('/trace') ? trace({taskId: url.searchParams.get('task') || ''}) : quota()),
+            {headers}
+          );
+      } else if (url.pathname === '/api/local/tasks' || url.pathname.startsWith('/api/local/tasks/')) {
+        response =
+          tasks && !backend.remoteOrigin
+            ? await tasks.fetch(request)
+            : Response.json(
+                {error: '仅在本机办公室提供任务检索。'},
+                {status: 404, headers: {'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'}}
+              );
       } else if (url.pathname === '/api/local/events') {
         response =
           events && !backend.remoteOrigin
@@ -323,7 +337,8 @@ export async function startOfficeServer({
       mcpHub,
       memory,
       control,
-      trace: createOfficeTrace({stateDir, projects, handoff, env}),
+      trace: createOfficeTrace({stateDir, projects, handoff, archive: memory?.taskArchive, env}),
+      tasks: createTaskSearch({stateDir: path.resolve(stateDir), archive: memory?.taskArchive}),
       quota: createOfficeQuota({env, read: readQuota, signal: lifetime.signal}),
       getPort: () => server.address().port
     })

@@ -1,16 +1,20 @@
 // Before 3.0 first writes to an office, copy the whole data directory aside, verify the copy by
-// sha256 and only then raise state.json's schemaVersion. 2.16 cannot read the new data, so
-// rolling back means restoring this copy (docs/iteration-1/migration-gap.md, step 1).
+// sha256 and only then migrate and raise state.json's schemaVersion. 2.16 cannot read the new data,
+// so rolling back means restoring this copy (docs/iteration-1/migration-gap.md, step 1).
+// Version 3 migration: finished board cards move to the office.sqlite task archive.
 import {createHash, randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
 import {homedir} from 'node:os';
 import path from 'node:path';
 import lockfile from 'proper-lockfile';
-import {SCHEMA_VERSION, schemaVersionOf} from '../worker/schema-version.js';
+import {SCHEMA_VERSION, TASK_ARCHIVE_SCHEMA_VERSION, schemaVersionOf} from '../worker/schema-version.js';
+import {openOfficeMemory} from './office-memory.mjs';
+import {archiveAllFinished} from './task-archive.mjs';
 
 const RECONCILE_SCRIPT = path.join(import.meta.dirname, 'reconcile-office-data.mjs');
-const SUFFIX = '-pre-3.0';
+// 2.16 data keeps its historical folder name; later upgrades name the version they lead to.
+const suffixFor = (from, to) => (from < 2 ? '-pre-3.0' : '-pre-schema-' + to);
 
 export function defaultBackupRoot(env = process.env) {
   if (env.OFFICE_BACKUP_DIR) return path.resolve(env.OFFICE_BACKUP_DIR);
@@ -75,7 +79,7 @@ async function findBackup(backupRoot, source, toVersion) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
-  for (const name of names.filter(n => n.endsWith(SUFFIX + '.json')).sort()) {
+  for (const name of names.filter(n => /-pre-[\w.-]+\.json$/.test(n)).sort()) {
     try {
       const manifest = JSON.parse(await fs.readFile(path.join(backupRoot, name), 'utf8'));
       const dir = path.join(backupRoot, name.slice(0, -'.json'.length));
@@ -104,11 +108,29 @@ async function copyVerified(source, target) {
   return sums;
 }
 
-async function writeSchemaVersion(stateFile, state, version) {
+// Archive rows are written first; state.json is replaced afterwards, so an interrupted
+// migration leaves a card in both places (and reruns), never in neither.
+function migrateState(dataDir, state, version) {
+  const next = {...state, schemaVersion: version};
+  let archivedTasks = 0;
+  if (schemaVersionOf(state) < TASK_ARCHIVE_SCHEMA_VERSION && version >= TASK_ARCHIVE_SCHEMA_VERSION) {
+    if (Array.isArray(state.tasks) && state.tasks.length) {
+      const memory = openOfficeMemory({dir: dataDir});
+      try {
+        archivedTasks = archiveAllFinished(next, memory.taskArchive).length;
+      } finally {
+        memory.close();
+      }
+    }
+  }
+  return {next, archivedTasks};
+}
+
+async function writeState(stateFile, next) {
   const {mode} = await fs.stat(stateFile);
   const temporary = stateFile + '.' + randomUUID() + '.tmp';
   try {
-    await fs.writeFile(temporary, JSON.stringify({...state, schemaVersion: version}), {
+    await fs.writeFile(temporary, JSON.stringify(next), {
       mode: mode & 0o777,
       flag: 'wx',
       flush: true
@@ -200,7 +222,8 @@ export async function protectOfficeData(
         files: Object.keys(existing.manifest.files).length
       };
     } else {
-      let name = stamp(now()) + SUFFIX;
+      const suffix = suffixFor(schemaVersionOf(state), version);
+      let name = stamp(now()) + suffix;
       for (
         let n = 2;
         await fs.stat(path.join(root, name)).then(
@@ -209,7 +232,7 @@ export async function protectOfficeData(
         );
         n++
       )
-        name = stamp(now()) + '-' + n + SUFFIX;
+        name = stamp(now()) + '-' + n + suffix;
       const target = path.join(root, name);
       const partial = path.join(root, '.' + name + '.partial');
       await fs.rm(partial, {recursive: true, force: true});
@@ -231,7 +254,9 @@ export async function protectOfficeData(
       await fs.writeFile(target + '.json', JSON.stringify(manifest, null, 2) + '\n', {mode: 0o600, flag: 'wx'});
       result = {status: 'backed_up', dataDir: source, backupDir: target, files: Object.keys(sums).length};
     }
-    await writeSchemaVersion(stateFile, state, version);
+    const {next, archivedTasks} = migrateState(source, state, version);
+    await writeState(stateFile, next);
+    result.archivedTasks = archivedTasks;
   } finally {
     await unlock();
   }
@@ -256,8 +281,9 @@ export async function protectOfficeData(
 }
 
 export function describeProtection(result) {
+  const archived = result.archivedTasks ? '；' + result.archivedTasks + ' 项已结束的任务已移入任务归档' : '';
   if (result.status === 'backed_up')
-    return '已在升级前备份办公室数据（' + result.files + ' 个文件，sha256 校验一致）：' + result.backupDir;
-  if (result.status === 'resumed') return '已有升级前备份，未重复备份：' + result.backupDir;
+    return '已在升级前备份办公室数据（' + result.files + ' 个文件，sha256 校验一致）：' + result.backupDir + archived;
+  if (result.status === 'resumed') return '已有升级前备份，未重复备份：' + result.backupDir + archived;
   return '';
 }

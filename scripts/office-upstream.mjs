@@ -209,7 +209,9 @@ export async function localBackend(
         BUCKET: bucket,
         OFFICE_LOCAL: true,
         PI_OFFICE: env.OFFICE_PI_LOCAL === '1',
-        OFFICE_PROJECT_BRIEF: projects?.briefForTask
+        OFFICE_PROJECT_BRIEF: projects?.briefForTask,
+        // Finished cards leave the 200-card board for office.sqlite (scripts/task-archive.mjs).
+        ...(memory?.taskArchive && {TASK_ARCHIVE: memory.taskArchive})
       };
   return {
     remoteOrigin: remote?.origin,

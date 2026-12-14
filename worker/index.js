@@ -6,6 +6,7 @@ import {WORKSPACE_TOOLS, callWorkspaceTool} from './workspace.js';
 import {paperclipRead, paperclipResource} from './paperclip.js';
 import {APPEARANCE_OPTIONS, checkedAppearance} from '../public/appearance.js';
 import {SCHEMA_VERSION} from './schema-version.js';
+import {archiveOverflow} from '../scripts/task-archive.mjs';
 // Authentication is enforced by the owner-private Sites gateway, for both browsers
 // and MCP/service callers. No API credential is shipped in browser assets.
 export const VERSION = '3.0.0';
@@ -259,7 +260,16 @@ async function snapshot(env) {
   }
   return {state: normalizeState(await object.json()), etag: object.etag};
 }
+// A full board moves its oldest finished cards to the local task archive (env.TASK_ARCHIVE, the
+// office.sqlite store) before the write, so new orders always find a free slot. If the archive
+// cannot be written, the cards stay and the 200-card cap stays hard.
+function archiveFinishedOverflow(env, state) {
+  try {
+    archiveOverflow(state, env.TASK_ARCHIVE, MAX_TASKS);
+  } catch {}
+}
 async function commit(env, previous, state) {
+  archiveFinishedOverflow(env, state);
   state.revision = previous.state.revision + 1;
   state.updatedAt = Date.now();
   const result = await env.BUCKET.put(STATE_KEY, JSON.stringify(state), {
@@ -767,7 +777,12 @@ export async function callTool(name, args, env, {officeOperator = false} = {}) {
         return {task: previous};
       }
       if (agent.managedDisabled && agent.officeProfile) throw new Problem('外部成员已停用，请先启用再分配任务。', 409);
-      if (s.tasks.length >= MAX_TASKS) throw new Problem(`Task capacity is ${MAX_TASKS}.`, 409);
+      archiveFinishedOverflow(env, s);
+      if (s.tasks.length >= MAX_TASKS)
+        throw new Problem(
+          `Task capacity is ${MAX_TASKS}: every task on the board is still unfinished. Finish some of them first.`,
+          409
+        );
       const t = {
         id: 'task_' + requestId.slice(0, 59),
         requestId,
