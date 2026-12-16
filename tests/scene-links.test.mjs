@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {arcControlPoint, createSceneLinks, normalizeLinks} from '../public/scene-links.js';
+import {arcControlPoint, createSceneLinks, normalizeLinks, flowPath} from '../public/scene-links.js';
 
 function createMockThree() {
   const liveGeometries = new Set();
@@ -284,6 +284,12 @@ test('createSceneLinks builds, updates, themes, prunes and disposes links withou
   const reworkPts = root.children[1].children[0].geometry.attributes.position.array;
   const midIdx = Math.floor(pts.length / 6) * 3;
   assert.ok(reworkPts[midIdx + 1] > pts[midIdx + 1], 'paired arcs separate vertically');
+  assert.ok(Math.abs(reworkPts[midIdx + 2] - pts[midIdx + 2]) > 0.5, 'opposite lanes stay apart when seen from above');
+  const curves = [];
+  links.visitCurves((link, curve) => curves.push([link.kind, curve]));
+  assert.equal(curves.length, 3);
+  assert.equal(curves[0][0], 'handoff');
+  assert.equal(curves[0][1][2].x, 2);
 
   // Advancing dt moves beads smoothly without reallocating geometry/materials.
   const prevX = beadA.position.x;
@@ -344,4 +350,24 @@ test('createSceneLinks builds, updates, themes, prunes and disposes links withou
   links.update(0.1, getPos);
   assert.equal(stats().liveGeometries, 0);
   assert.equal(stats().liveMaterials, 0);
+});
+
+test('stationary direction markers point to the recipient at any zoom', () => {
+  const a = {x: 0, y: 10},
+    b = {x: 50, y: 10},
+    c = {x: 100, y: 10};
+  const arrow = (from, to) =>
+    flowPath(from, b, to)
+      .arrow.match(/-?[\d.]+/g)
+      .map(Number);
+  const forward = arrow(a, c),
+    reverse = arrow(c, a);
+  assert.ok(forward[2] > forward[0] && forward[2] > forward[4]);
+  assert.ok(reverse[2] < reverse[0] && reverse[2] < reverse[4]);
+  assert.equal(flowPath(a, b, a), null);
+  assert.doesNotMatch(flowPath(a, {x: 100, y: 12}, c).line, /NaN|undefined/);
+  const top = flowPath({x: 0, y: 0}, {x: 50, y: 0}, {x: 100, y: 0}, 12, 0);
+  const pts = top.line.match(/-?[\d.]+/g).map(Number);
+  assert.ok(pts[0] >= 12 && pts[0] < 12.3 && pts[4] <= 88 && pts[4] > 87.7);
+  assert.equal(pts[2], 50);
 });

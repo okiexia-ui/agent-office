@@ -75,7 +75,8 @@ CLI 会打开浏览器。默认地址是 <http://127.0.0.1:3080/>，自定义端
 
 ## 你可以做什么
 
-- **3D 办公室与空间导航**　点工位切换对应成员，点空工位直接在该工位创建成员，点看板墙打开「目标与流程」，点打印角打开「协作成果」。Coordinator 调度或群聊接力期间，工位之间会实时呈现交接、审核与返工的 3D 弧线。
+- **3D 办公室与空间导航**　点工位切换成员，点空工位创建成员，点看板墙打开「目标与流程」，点打印角打开「协作成果」。交接、审核和返工分别用实线、虚线和点线表示，箭头指向接手的成员。
+- **成员动线**　在线待命的成员可以去沙发、球台或圆桌休息，原工位保留。选中正在走动的成员，地面圆点会标出余下路线。接到任务时，成员从当前位置返回工位。开启系统的「减少动态效果」后，成员会直接就位。
 - **实时流式回复与思考过程**　通过本机 SSE 事件总线（`GET /api/local/events`）实时同步状态并即时唤醒成员；模型回复逐字流式呈现，自动识别 `<think>` 与 `reasoning_content` 并折叠展示思考过程。
 - **在项目里工作与自动校验**　在「对话 → 项目任务」或 Coordinator 目标中选定授权工作区内的目录。本机 Pi 和支持工具调用的 API 模型可以在目录里读写 UTF-8 文件、查看逐文件差异、运行 `npm test`，并配合 Coordinator 自动检查与跨模型独立审校交付代码。[项目任务说明](docs/WORKSPACE.md#本机项目工作台)
 - **受控群聊 `@` 接力与动态上下文**　在群聊中按需开启「成员接力」，成员可用显式 `@` 把工作交给下一位同事；系统自动过滤隐式回复反弹，内置跳数上限（默认 3、上限 5）、防环限制（单链路同成员最多 2 次）与「立即停止」即时中断，同时按条数与字符动态维护近期聊天窗口。
@@ -132,7 +133,8 @@ macOS 的本地配置文件是 `~/Library/Application Support/Agent Office/.env.
 | `scripts/pi-*.mjs` | 本机 Pi 与 llama.cpp 的启动和收件处理 |
 | `public/index.html` / `public/workspace.js` / `public/agent-studio.js` | 统一办公室、3 标签工作流中心、流式对话、成员设置与成果 |
 | `public/message-stream.js` / `public/workflow-templates.js` / `public/v3-extras.js` | 流式思考渲染、工作流模板、按需懒加载的一键建队/回放/工具与记忆面板 |
-| `public/scene.js` / `public/scene-links.js` / `public/scene-nav.js` / `public/embed.js` | 3D 办公室、协作连线与空间导航 |
+| `public/scene.js` / `public/scene-geometry.js` / `public/scene-floor.js` / `public/scene-motion.js` | 3D 办公室、家具造型、空间布局与行走路线 |
+| `public/scene-links.js` / `public/scene-nav.js` / `public/embed.js` | 协作连线、空间导航与嵌入视图 |
 | `public/office.html` / `public/app.js` | 旧版完整办公室页面（网站版仍在使用；本地版会跳转到首页） |
 | `worker/` | 办公室 API 与 19 个 MCP 工具；本地版和网站版共用 |
 | `macos/` | Mac 原生窗口应用、工作区沙箱与打包脚本（含可选 `--bundle-node`） |

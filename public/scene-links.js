@@ -61,6 +61,52 @@ function pairKey(a, b) {
   return a < b ? `${a}\0${b}` : `${b}\0${a}`;
 }
 
+// Project the same curve as the WebGL beads. A screen-sized arrow stays legible
+// on a small stage and still shows direction with reduced motion enabled.
+export function flowPath(a, b, c, radius = 0, headOffset = 0) {
+  const length = Math.hypot(c.x - a.x, c.y - a.y);
+  if (length < 10) return null;
+  // Clip the overlay at each head. In plan view the 3D head offset
+  // projects to almost zero, and the line would otherwise cross the hat.
+  const trim = (center, reverse) => {
+    let lo = 0,
+      hi = 0.26;
+    if (radius <= headOffset) return 0;
+    for (let i = 0; i < 7; i++) {
+      const mid = (lo + hi) / 2;
+      const q = sampleQuad(a, b, c, reverse ? 1 - mid : mid);
+      if (Math.hypot(q.x - center.x, q.y - center.y - headOffset) < radius) lo = mid;
+      else hi = mid;
+    }
+    return hi;
+  };
+  const start = trim(a, false),
+    end = 1 - trim(c, true);
+  const from = sampleQuad(a, b, c, start),
+    to = sampleQuad(a, b, c, end);
+  const control = axis =>
+    from[axis] + (end - start) * ((1 - start) * (b[axis] - a[axis]) + start * (c[axis] - b[axis]));
+  const t = start + (end - start) * 0.63;
+  const p = sampleQuad(a, b, c, t);
+  const dx = (1 - t) * (b.x - a.x) + t * (c.x - b.x);
+  const dy = (1 - t) * (b.y - a.y) + t * (c.y - b.y);
+  const k = Math.min(5.3, length * 0.105) / (Math.hypot(dx, dy) || 1);
+  const x = dx * k,
+    y = dy * k;
+  const point = (x, y) => x.toFixed(1) + ' ' + y.toFixed(1);
+  return {
+    line: 'M' + point(from.x, from.y) + 'Q' + point(control('x'), control('y')) + ' ' + point(to.x, to.y),
+    arrow:
+      'M' +
+      point(p.x - x - y * 0.78, p.y - y + x * 0.78) +
+      'L' +
+      point(p.x + x, p.y + y) +
+      'L' +
+      point(p.x - x + y * 0.78, p.y - y - x * 0.78) +
+      'Z'
+  };
+}
+
 const noopRaycast = () => {};
 
 export function createSceneLinks(THREE, parentGroup) {
@@ -188,11 +234,23 @@ export function createSceneLinks(THREE, parentGroup) {
       const p0 = {x: rawFrom.x, y: rawFrom.y + HEAD_OFFSET_Y, z: rawFrom.z};
       const p2 = {x: rawTo.x, y: rawTo.y + HEAD_OFFSET_Y, z: rawTo.z};
       const base = arcControlPoint(p0, p2);
-      const p1 = lane ? {x: base.x, y: base.y + lane * 0.34, z: base.z} : base;
+      // Height alone cannot separate reverse links in the top view. Offset
+      // lanes perpendicular to the pair in a consistent world direction.
+      const dx = p2.x - p0.x,
+        dz = p2.z - p0.z;
+      const len = Math.hypot(dx, dz);
+      const offset =
+        ((link.from < link.to ? 1 : -1) *
+          (lane % 2 ? -1 : 1) *
+          (1 + Math.floor(lane / 2)) *
+          Math.min(0.91, len * 0.19)) /
+        (len || 1);
+      const p1 = {x: base.x - dz * offset, y: base.y + lane * 0.34, z: base.z + dx * offset};
 
-      const stamp = `${p0.x.toFixed(3)},${p0.y.toFixed(3)},${p0.z.toFixed(3)}|${p1.y.toFixed(3)}|${p2.x.toFixed(3)},${p2.y.toFixed(3)},${p2.z.toFixed(3)}`;
+      const stamp = `${p0.x.toFixed(3)},${p0.y.toFixed(3)},${p0.z.toFixed(3)}|${lane}|${p2.x.toFixed(3)},${p2.y.toFixed(3)},${p2.z.toFixed(3)}`;
       if (entry.stamp !== stamp) {
         entry.stamp = stamp;
+        entry.curve = [p0, p1, p2];
         for (let i = 0; i <= SEGMENTS; i++) {
           const pt = sampleQuad(p0, p1, p2, i / SEGMENTS);
           const at = i * 3;
@@ -204,13 +262,13 @@ export function createSceneLinks(THREE, parentGroup) {
         entry.lineGeo.computeBoundingSphere?.();
       }
 
-      entry.phase = (entry.phase + step * PALETTE[link.kind].speed) % 1;
+      entry.phase = (entry.phase + step * PALETTE[link.kind].speed * Math.min(1.5, 6 / (len + 1))) % 1;
       for (let i = 0; i < 2; i++) {
         const u = (entry.phase + 0.15 + i * 0.5) % 1;
         const pt = sampleQuad(p0, p1, p2, u);
         const bead = entry.beads[i];
         bead.position.set(pt.x, pt.y, pt.z);
-        bead.scale.setScalar(0.65 + 0.45 * Math.sin(Math.PI * u));
+        bead.scale.setScalar(0.8 + 0.66 * Math.sin(Math.PI * u));
       }
     }
 
@@ -228,5 +286,9 @@ export function createSceneLinks(THREE, parentGroup) {
     parentGroup.remove(root);
   }
 
-  return {setLinks, setNight, update, dispose};
+  function visitCurves(visit) {
+    for (const entry of entries.values()) visit(entry.link, entry.curve);
+  }
+
+  return {setLinks, setNight, update, visitCurves, dispose};
 }

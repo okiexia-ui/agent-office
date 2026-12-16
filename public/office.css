@@ -434,6 +434,43 @@ body.expanded-mode .office-utilities {
   stroke-width: 5;
   opacity: 0.85;
 }
+/* The arrows follow the projected 3D handoff, even in plan view. */
+.label-leaders .handoff {
+  --flow: #087768;
+}
+.label-leaders .review {
+  --flow: #ba670b;
+}
+.label-leaders .rework {
+  --flow: #bd4335;
+}
+.night .label-leaders .handoff {
+  --flow: #60f1d4;
+}
+.night .label-leaders .review {
+  --flow: #ffd37a;
+}
+.night .label-leaders .rework {
+  --flow: #ff8574;
+}
+.label-leaders .flow-track {
+  opacity: 0.9;
+  stroke: var(--flow);
+  stroke-width: 2;
+}
+.label-leaders .flow-track.review {
+  stroke-dasharray: 6 4;
+}
+.label-leaders .flow-track.rework {
+  stroke-dasharray: 2 4;
+}
+.label-leaders .flow-tip {
+  fill: var(--flow);
+  opacity: 1;
+  stroke: var(--surface);
+  stroke-width: 1;
+  stroke-linejoin: round;
+}
 .label-color {
   width: 8px;
   height: 8px;
@@ -867,8 +904,8 @@ body.embedded-office {
 /* Tiny stages: names collapse to colour dots so a whole team still fits. The selected
    person keeps their name, and every label keeps its accessible name for screen readers. */
 .embedded-office.tiny-stage .agent-label:not(.hotspot-label):not(.selected):not(.has-activity) {
-  width: 24px;
-  height: 24px;
+  width: 16px;
+  height: 16px;
   padding: 0;
   gap: 0;
   justify-content: center;
@@ -880,13 +917,22 @@ body.embedded-office {
   display: none;
 }
 .embedded-office.tiny-stage .agent-label:not(.hotspot-label):not(.selected):not(.has-activity) .label-color {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
 }
 .embedded-office.tiny-stage .hotspot-label {
+  width: 20px;
+  height: 20px;
+}
+.embedded-office.tiny-stage .agent-label:not(.selected):not(.has-activity)::after {
+  content: '';
+  position: absolute;
   width: 24px;
   height: 24px;
+}
+.embedded-office.tiny-stage .label-leaders .flow-track {
+  stroke-width: 1.4;
 }
 
 .embedded-office .label-state {

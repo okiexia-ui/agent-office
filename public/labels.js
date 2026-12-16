@@ -35,6 +35,8 @@ function findSpot(placed, item, width, height, reach, band) {
   const clampX = x => Math.min(Math.max(x, minX), maxX);
   const xs = [clampX(item.anchorX)],
     ys = [Math.min(Math.max(item.anchorY, minY), maxY)];
+  if (xs[0] === item.anchorX && ys[0] === item.anchorY && !placed.some(o => clash(o, xs[0], ys[0], width, height)))
+    return {x: xs[0], y: ys[0]};
   for (const o of placed) {
     xs.push(clampX(o.x - (o.width + width) / 2 - GAP), clampX(o.x + (o.width + width) / 2 + GAP));
     ys.push(o.y - o.height - GAP, o.y + height + GAP);
@@ -58,7 +60,7 @@ function findSpot(placed, item, width, height, reach, band) {
 
 // One greedy pass. With `fold`, foldable labels of members at work start out folded.
 function place(order, band, fold) {
-  const placed = [],
+  const placed = [...band.keepClear],
     far = {x: Infinity, up: Infinity, down: Infinity};
   for (const item of order) {
     Object.assign(item, item.original, {collapsed: false, leader: false});
@@ -113,8 +115,8 @@ function place(order, band, fold) {
   );
 }
 
-export function placeLabels(items, {width, top, bottom}) {
-  const band = {width, top, bottom},
+export function placeLabels(items, {width, top, bottom, keepClear = []}) {
+  const band = {width, top, bottom, keepClear},
     order = [...items].sort((a, b) => (b.priority || 0) - (a.priority || 0) || b.y - a.y);
   for (const item of items) {
     item.anchorX = item.x;

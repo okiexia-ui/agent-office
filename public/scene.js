@@ -1,61 +1,28 @@
 import * as THREE from 'three';
+import {oakTexture, roundedBox, softSpots} from './scene-geometry.js';
 import {OrbitControls} from './vendor/OrbitControls.js';
 import {MODELS} from './data.js';
 import {codingEngine} from './coding-activity.js';
-import {DESKS, assignSeats, seatOf} from './layout.js';
+import {DESKS, assignSeats} from './layout.js';
+import {
+  FLOOR_Y,
+  AISLE_X,
+  PODS,
+  PLANTERS,
+  LOUNGE,
+  DESK_SPOTS,
+  REST_SPOTS,
+  PING_PONG,
+  CAT_ROUTE,
+  VACUUM_ROUTE,
+  surfaceY
+} from './scene-floor.js';
+import {atSpot, chooseSpots, planTrips, sampleTrip, remainingSteps, LEG, walkingPose} from './scene-motion.js';
 import {CAMERA_LIMITS, CAMERA_PRESETS, cameraFrame, boundedZoom, orbitPosition} from './camera.js';
 import {placeLabels} from './labels.js';
 import {appearanceOf, FACE_COLORS} from './appearance.js';
-import {createSceneLinks} from './scene-links.js';
+import {createSceneLinks, normalizeLinks, flowPath} from './scene-links.js';
 import {SPACE_LANDMARKS, pickSceneHit, resolveHoverCue} from './scene-nav.js';
-
-// People, the cat and the vacuum move along these floor lanes so nobody walks through a desk.
-const FLOOR_Y = 0.17,
-  AISLE_X = 3,
-  WALK_SPEED = 2.4;
-const CORRIDOR = {front: 5.45, middle: 0.05, back: -5.4};
-const PODS = [
-  [-7.4, 2.85, '#efc7a1'],
-  [-1.6, 2.85, '#cbd8b9'],
-  [-7.4, -2.75, '#c9d5d9'],
-  [-1.6, -2.75, '#ead6ad']
-];
-// Lounge spots in the order resting agents take them. Each approach point is reached in a
-// straight line from the aisle; the first two are the ping-pong table.
-const REST_SPOTS = [
-  {key: 'pp-l', kind: 'pingpong', x: 5.55, y: FLOOR_Y, z: 1, yaw: Math.PI / 2, approach: [5.55, 1]},
-  {key: 'pp-r', kind: 'pingpong', x: 9.05, y: FLOOR_Y, z: 1, yaw: -Math.PI / 2, approach: [9.05, 2.3]},
-  {key: 'sofa-l', kind: 'sofa', x: 6.3, y: 0.81, z: -4.35, yaw: 0, approach: [6.3, -3.45]},
-  {key: 'sofa-r', kind: 'sofa', x: 7.7, y: 0.81, z: -4.35, yaw: 0, approach: [7.7, -3.45]},
-  {key: 'stool-l', kind: 'stool', x: 5.95, y: 0.72, z: 4.3, yaw: Math.PI / 2, approach: [5.95, 4.3]},
-  {key: 'stool-r', kind: 'stool', x: 8.05, y: 0.72, z: 4.3, yaw: -Math.PI / 2, approach: [8.05, 5.45]}
-];
-const PING_PONG = {x: 7.3, z: 1, top: 0.81, paddleX: [5.93, 8.67]};
-// The cat strolls this loop; the third value is how long it lingers there, in seconds.
-const CAT_ROUTE = [
-  [9.9, 3.3, 10],
-  [9.3, 2.3, 0],
-  [3, 2.3, 0],
-  [3, 0.05, 0],
-  [-1.6, 0.05, 4],
-  [-7.4, 0.05, 5],
-  [-10.1, 0.05, 1],
-  [-4.5, 0.05, 0],
-  [3, 0.05, 0],
-  [3, -3.45, 0],
-  [4.6, -3.45, 4],
-  [3, -3.45, 0],
-  [3, 2.3, 0],
-  [9.3, 2.3, 0]
-];
-const VACUUM_ROUTE = [
-  [2.2, 5.45],
-  [-10.2, 5.45],
-  [-10.2, 0.05],
-  [2.2, 0.05],
-  [2.2, -5.4],
-  [-10.2, -5.4]
-];
 
 // Parts smaller than this (world units, about 12 cm) cast no shadow.
 const SMALL_PART = 0.12;
@@ -92,38 +59,6 @@ const smooth = (a, b, v) => {
 };
 const bounce = v => 1 - Math.abs((((v % 2) + 2) % 2) - 1);
 
-function deskSpot(desk) {
-  const seat = seatOf(desk),
-    out = desk.dir;
-  const corridor =
-    out > 0 ? (desk.z > 0 ? CORRIDOR.front : CORRIDOR.middle) : desk.z > 0 ? CORRIDOR.middle : CORRIDOR.back;
-  return {
-    key: desk.id,
-    kind: 'desk',
-    x: seat.x,
-    y: 0.82,
-    z: seat.z,
-    yaw: seat.yaw,
-    corridor,
-    exit: [
-      [seat.x, seat.z + 0.45 * out],
-      [seat.x, corridor],
-      [AISLE_X, corridor]
-    ]
-  };
-}
-const restSpot = spot => ({...spot, exit: [spot.approach, [AISLE_X, spot.approach[1]]]});
-// Walk out of one spot to the aisle and into the next; desks on the same corridor skip the aisle.
-function route(from, to) {
-  const out = from.exit.map(([x, z]) => vec(x, FLOOR_Y, z)),
-    back = to.exit.map(([x, z]) => vec(x, FLOOR_Y, z)).reverse();
-  if (from.corridor !== undefined && from.corridor === to.corridor) {
-    out.pop();
-    back.shift();
-  }
-  return [...out, ...back, vec(to.x, to.y, to.z)];
-}
-
 export class OfficeScene {
   constructor(container, labels, onSelect, onZoom, onDesk, onActivity, onViewChange, options = {}) {
     this.onViewChange = onViewChange;
@@ -159,13 +94,29 @@ export class OfficeScene {
     this.leaderLines = document.createElementNS(SVG, 'path');
     this.leaderTips = document.createElementNS(SVG, 'path');
     this.leaderTips.setAttribute('class', 'tips');
+    this.flowGuides = ['handoff', 'review', 'rework'].map(kind => {
+      const path = document.createElementNS(SVG, 'path');
+      const tip = document.createElementNS(SVG, 'path');
+      path.setAttribute('class', 'flow-track ' + kind);
+      tip.setAttribute('class', 'flow-tip ' + kind);
+      this.leaders.append(path, tip);
+      return {kind, path, tip};
+    });
     this.leaders.append(this.leaderLines, this.leaderTips);
     labels.prepend(this.leaders);
     this.onSelect = onSelect;
     this.onZoom = onZoom;
     this.characters = new Map();
     this.clock = new THREE.Clock();
-    this.reducedMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    this.reducedMotion = motion.matches;
+    motion.addEventListener('change', event => {
+      this.reducedMotion = event.matches;
+      if (this.reducedMotion) {
+        for (const obj of this.characters.values()) this.place(obj, obj.destination || obj.spot);
+        this.confetti.visible = false;
+      }
+    });
     this.night = false;
     this.labelAnchor = new THREE.Vector3();
     this.dragging = false;
@@ -176,7 +127,7 @@ export class OfficeScene {
     this.bursts = [];
     this.spriteMaterials = new Map();
     this.podLights = [];
-    this.step = new THREE.Vector3();
+    this.linkedMembers = new Set();
     this.lastTime = 0;
     this.rallyTime = 0;
     this.players = [undefined, undefined];
@@ -190,7 +141,7 @@ export class OfficeScene {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1;
+    this.renderer.toneMappingExposure = 0.82;
     container.appendChild(this.renderer.domElement);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.target.set(...CAMERA_PRESETS.overview.target);
@@ -235,25 +186,48 @@ export class OfficeScene {
       this.lastCameraMove = performance.now();
       this.onZoom?.(Math.round(this.camera.zoom * 100));
     });
-    this.hemi = new THREE.HemisphereLight(0xfff9e6, 0xb4c49d, 2.2);
+    this.hemi = new THREE.HemisphereLight(0xfffaf2, 0xe2ccbb, 1.82);
     this.scene.add(this.hemi);
-    this.sun = new THREE.DirectionalLight(0xfff5dd, 3.1);
-    this.sun.position.set(-5, 20, 12);
+    this.sun = new THREE.DirectionalLight(0xfff1db, 2.45);
+    this.sun.position.set(-9, 18, 8);
     this.sun.castShadow = true;
     this.sun.shadow.mapSize.setScalar(this.embedded ? 1024 : 2048);
     Object.assign(this.sun.shadow.camera, {left: -19, right: 19, top: 19, bottom: -19, near: 1, far: 60});
-    this.sun.shadow.normalBias = 0.045;
-    this.sun.shadow.bias = -0.0003;
+    this.sun.shadow.normalBias = 0.022;
+    this.sun.shadow.bias = -0.00015;
     this.sun.shadow.radius = 4;
     this.scene.add(this.sun);
-    this.fill = new THREE.DirectionalLight(0xe2eeff, 0.9);
+    this.fill = new THREE.DirectionalLight(0xdcecff, 1.02);
     this.fill.position.set(8, 7, -7);
     this.scene.add(this.fill);
     this.materialCache = new Map();
     this.swayTime = {value: 0};
-    this.meshes = [];
     this.buildOffice();
-    this.links = createSceneLinks(THREE, this.scene);
+    this.guide = new THREE.InstancedMesh(
+      new THREE.CircleGeometry(0.078, 12).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({color: '#006f64', toneMapped: false, depthWrite: false}),
+      64
+    );
+    this.guide.visible = false;
+    this.guide.frustumCulled = false;
+    this.guideMatrix = new THREE.Matrix4();
+    this.footShadows = softSpots([], '#37251e', 0.42, DESKS.length + 2);
+    this.shadowMatrix = new THREE.Matrix4();
+    this.scene.add(this.guide, this.footShadows);
+    // Passing the entire THREE namespace here prevents esbuild from dropping unused renderers and loaders.
+    this.links = createSceneLinks(
+      {
+        Group: THREE.Group,
+        Mesh: THREE.Mesh,
+        Line: THREE.Line,
+        BufferAttribute: THREE.BufferAttribute,
+        BufferGeometry: THREE.BufferGeometry,
+        SphereGeometry: THREE.SphereGeometry,
+        MeshStandardMaterial: THREE.MeshStandardMaterial,
+        LineBasicMaterial: THREE.LineBasicMaterial
+      },
+      this.scene
+    );
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(container);
     // Stop drawing while the office is scrolled out of view (also inside an iframe).
@@ -294,7 +268,7 @@ export class OfficeScene {
     this.animate = this.animate.bind(this);
     this.renderer.setAnimationLoop(this.animate);
   }
-  mat(color, roughness = 0.75) {
+  mat(color, roughness = 0.8) {
     const key = color + ':' + roughness;
     if (!this.materialCache.has(key)) {
       const m = new THREE.MeshStandardMaterial({color, roughness});
@@ -444,32 +418,7 @@ export class OfficeScene {
     return g;
   }
   box(w, h, d, color, x, y, z, parent = this.scene, round = 0) {
-    let geo;
-    if (round) {
-      const shape = new THREE.Shape();
-      const r = Math.min(round, w / 2, h / 2);
-      const a = -w / 2,
-        b = -h / 2;
-      shape.moveTo(a + r, b);
-      shape.lineTo(a + w - r, b);
-      shape.quadraticCurveTo(a + w, b, a + w, b + r);
-      shape.lineTo(a + w, b + h - r);
-      shape.quadraticCurveTo(a + w, b + h, a + w - r, b + h);
-      shape.lineTo(a + r, b + h);
-      shape.quadraticCurveTo(a, b + h, a, b + h - r);
-      shape.lineTo(a, b + r);
-      shape.quadraticCurveTo(a, b, a + r, b);
-      geo = new THREE.ExtrudeGeometry(shape, {
-        depth: d,
-        bevelEnabled: true,
-        bevelThickness: r * 0.4,
-        bevelSize: r * 0.4,
-        bevelSegments: 2,
-        steps: 1,
-        curveSegments: 3
-      });
-      geo.translate(0, 0, -d / 2);
-    } else geo = new THREE.BoxGeometry(w, h, d);
+    const geo = round ? roundedBox(w, h, d, round, round >= 0.075 ? 2 : 1) : new THREE.BoxGeometry(w, h, d);
     const m = new THREE.Mesh(geo, this.mat(color));
     m.position.set(x, y, z);
     // Shadows of keys, buttons and other tiny parts are invisible at this distance,
@@ -536,30 +485,25 @@ export class OfficeScene {
     ground.receiveShadow = true;
     s.add(ground);
     this.ground = ground;
-    this.box(22.4, 0.32, 13.6, '#c5b58f', 0, -0.15, 0, s, 0.07);
-    this.box(22.25, 0.12, 13.45, '#e4cda2', 0, 0.055, 0);
-    for (let i = 0; i < 36; i++)
-      for (let j = 0; j < 4; j++)
-        this.box(
-          0.61,
-          0.027,
-          3.34,
-          ['#e2c99c', '#e5cda2', '#e8d2a9', '#dfc398'][(i + j) % 4],
-          -10.82 + i * 0.62,
-          0.125,
-          -5.02 + j * 3.35
-        );
-    // One rug per pod gives each team its own little territory.
-    for (const [x, z, color] of PODS) {
-      this.box(4.9, 0.035, 4.2, '#f4e7d0', x, 0.17, z, s, 0.04);
-      this.box(4.7, 0.04, 4, color, x, 0.19, z, s, 0.04);
-    }
-    this.box(6.1, 0.035, 12.2, '#c7d1b5', 7.4, 0.19, 0, s, 0.05);
-    this.box(5.8, 0.01, 11.9, '#d1d9be', 7.4, 0.215, 0, s, 0.03);
+    // A recessed dark foot, birch edge and oak surface make a single plinth.
+    this.box(22.06, 0.24, 13.34, '#234e4b', 0, -0.255, 0, s, 0.11);
+    this.box(22.42, 0.25, 13.68, '#b77747', 0, -0.06, 0, s, 0.1);
+    this.box(22.38, 0.09, 13.64, '#f7d5a6', 0, 0.093, 0, s, 0.052);
+    const wood = new THREE.Mesh(
+      new THREE.PlaneGeometry(22.14, 13.4),
+      new THREE.MeshStandardMaterial({map: oakTexture(), roughness: 0.84})
+    );
+    wood.rotation.x = -Math.PI / 2;
+    wood.position.y = 0.14;
+    wood.receiveShadow = true;
+    s.add(wood);
+    this.contacts = [[0, -0.373, 0, 30, 19]];
+    this.warmSpots = [];
+    this.buildRugs();
     const glass = new THREE.MeshPhysicalMaterial({
-      color: '#eff5e7',
+      color: '#92d8ec',
       transparent: true,
-      opacity: 0.19,
+      opacity: 0.23,
       roughness: 0.12,
       depthWrite: false,
       side: THREE.DoubleSide
@@ -574,30 +518,14 @@ export class OfficeScene {
       roughness: 0.4
     });
     this.glow.userData.merge = true;
-    for (let i = 0; i < 12; i++) {
-      const x = -11 + i * 2;
-      this.box(0.055, 3.1, 0.055, '#e7e9d9', x, 1.7, -6.6);
-      if (i < 11) {
-        const pane = new THREE.Mesh(new THREE.PlaneGeometry(1.94, 3), glass);
-        pane.position.set(x + 1, 1.72, -6.6);
-        s.add(pane);
-      }
-    }
-    this.box(22.1, 0.06, 0.065, '#f6f5e8', 0, 3.26, -6.6);
-    this.box(22.1, 0.07, 0.07, '#e9e7d4', 0, 0.25, -6.6);
-    this.box(22.1, 0.045, 0.05, '#eff0df', 0, 1.2, -6.6);
-    for (let i = 0; i < 6; i++) this.box(0.065, 3.1, 0.065, '#e9e9dc', -11, 1.7, -6.6 + i * 2.2);
-    this.box(0.065, 0.06, 11, '#f4f3e6', -11, 3.26, -1.1);
-    this.box(22.1, 0.055, 0.055, '#f0ebd9', 0, 0.38, 6.6);
-    for (let x = -11; x <= 11; x += 2.75) this.box(0.06, 0.5, 0.06, '#f3efdf', x, 0.5, 6.6);
+    this.buildWindows();
+    // Garden glimpses are behind the cutaway. Keep the two open sides clear.
     for (const pos of [
-      [-12, -5, 1.1],
-      [-7, -8, 1.1],
-      [0, -8.3, 1],
-      [8, -8, 1.2],
-      [12, -4, 1.1],
-      [-12, 5, 1],
-      [12, 6, 0.9]
+      [-12.1, -4.6, 1.02],
+      [-8.2, -7.8, 1.06],
+      [-1.1, -7.95, 0.94],
+      [7.8, -7.94, 1.08],
+      [-12.15, 3.95, 0.88]
     ])
       this.tree(...pos);
     this.plant(-10.55, -6.1, 0.8);
@@ -606,9 +534,9 @@ export class OfficeScene {
     this.plant(10.5, -0.9, 0.85);
     this.plant(10.5, 5.9, 0.9);
     this.buildDetails();
-    this.wallClock(2.8, 2.6, -6.54);
+    this.wallClock(2.8, 2.56, -6.38);
     DESKS.forEach((desk, i) => this.desk(desk, i));
-    for (const [x, z] of PODS) {
+    for (const {x, z} of PODS) {
       const light = new THREE.PointLight('#ffcf8f', 0, 8.5, 1.4);
       light.visible = false;
       light.position.set(x, 2.3, z);
@@ -620,6 +548,7 @@ export class OfficeScene {
     this.loungeLight.position.set(7.4, 2.4, -0.5);
     s.add(this.loungeLight);
     this.buildLounge();
+    this.bakeContacts();
     this.buildCat();
     this.buildVacuum();
     this.confetti = new THREE.Group();
@@ -637,31 +566,117 @@ export class OfficeScene {
       piece.userData = {x: -10 + (h % 2000) / 100, z: -5.6 + ((h >>> 11) % 1120) / 100, phase: ((h >>> 4) % 500) / 100};
       this.confetti.add(piece);
     }
-    const sign = new THREE.Mesh(
-      new THREE.PlaneGeometry(3.6, 0.65),
-      this.text('ROOM FOR GOOD IDEAS.', 768, 128, 33, '#839075', '#e5e9d8')
-    );
-    sign.position.set(7, 2.5, -6.54);
-    s.add(sign);
-    this.floorText('FOCUS & FLOW  /  4 PODS · 16 SEATS', 4.6, -4.5, 6.1, '#a78363');
-    this.floorText('LOUNGE & PLAY', 3, 7.4, -1.2, '#7f8f6d');
+    this.wallSign('AGENT OFFICE', 6.78, 2.72, -6.37, 3.55, '#fff6de', '#15564e');
     this.bake(s);
+  }
+  buildRugs() {
+    const s = this.scene;
+    for (const {x, z, rug, trim} of PODS) {
+      this.box(4.96, 0.03, 4.04, trim, x, 0.161, z, s, 0.26);
+      this.box(4.9, 0.024, 3.98, rug, x, 0.182, z, s, 0.25);
+      this.box(4.65, 0.018, 3.72, mix(rug, '#ffefcf', 0.18), x, 0.196, z, s, 0.2);
+      // A double row of woven edge stitches, visible at work-desk zoom.
+      for (const sign of [-1, 1])
+        for (let k = 0; k < 17; k++)
+          this.box(0.115, 0.008, 0.026, '#ffebc7', x + (k - 8) * 0.25, 0.196, z + sign * 1.92);
+      this.contacts.push([x, 0.208, z, 6, 3.66]);
+      // Low felt screen between the back-to-back monitors.
+      this.box(4.25, 0.55, 0.055, trim, x, 1.32, z, s, 0.07);
+      this.box(4.18, 0.028, 0.076, rug, x, 1.596, z, s, 0.013);
+    }
+    // Three different silhouettes make the lounge easy to read from above.
+    const {sofa, table} = LOUNGE;
+    this.box(6.25, 0.04, 4.34, '#52897e', 7.42, 0.17, sofa.z + 1.13, s, 0.78);
+    this.box(6, 0.018, 4.12, '#8db9a5', 7.42, 0.195, sofa.z + 1.13, s, 0.75);
+    this.box(4.97, 0.032, 2.72, '#427e7c', PING_PONG.x, 0.162, PING_PONG.z, s, 0.32);
+    this.box(4.83, 0.02, 2.58, '#7bb8af', PING_PONG.x, 0.188, PING_PONG.z, s, 0.26);
+    this.box(4.72, 0.012, 2.47, '#56958e', PING_PONG.x, 0.2, PING_PONG.z, s, 0.22);
+    this.cylinder(1.86, 1.86, 0.046, '#b96b3e', table.x, 0.167, table.z, s, 24).scale.z = 0.86;
+    this.cylinder(1.78, 1.78, 0.02, '#efbb76', table.x, 0.2, table.z, s, 24).scale.z = 0.86;
+    this.cylinder(1.64, 1.64, 0.012, '#e19b66', table.x, 0.214, table.z, s, 24).scale.z = 0.86;
+  }
+  buildWindows() {
+    const s = this.scene,
+      frame = '#31665e',
+      timber = '#b67845';
+    // Deep sills, mullions and transoms frame the two closed faces of the model.
+    const wall = (x, z, count, pitch, yaw) => {
+      const g = this.group(x, 0, z);
+      g.rotation.y = yaw;
+      const length = count * pitch;
+      this.box(length, 0.55, 0.15, '#609285', 0, 0.42, 0, g);
+      this.box(length + 0.06, 0.09, 0.27, timber, 0, 0.73, 0, g, 0.025);
+      this.box(length + 0.12, 0.14, 0.19, frame, 0, 3.22, 0, g, 0.026);
+      this.box(length + 0.14, 0.045, 0.22, timber, 0, 3.315, 0, g, 0.022);
+      this.box(length, 0.046, 0.07, frame, 0, 2.66, 0, g);
+      for (let i = 0; i <= count; i++) {
+        const u = -length / 2 + i * pitch;
+        this.box(0.087, 3.08, 0.095, frame, u, 1.68, 0, g, 0.015);
+        if (i === count) break;
+        const glass = new THREE.Mesh(new THREE.PlaneGeometry(pitch - 0.075, 2.48), this.glass);
+        glass.position.set(u + pitch / 2, 1.96, 0);
+        g.add(glass);
+        this.box(pitch - 0.12, 0.032, 0.16, '#f6dda9', u + pitch / 2, 3.105, 0.04, g);
+      }
+    };
+    wall(0, -6.59, 10, 2.2, 0);
+    wall(-11, -1.09, 5, 2.2, Math.PI / 2);
+    for (let i = 0; i < 2; i++) {
+      const g = this.group(i ? 9.38 : -4.54, 0, 6.54);
+      const length = i ? 3.15 : 12.85;
+      this.box(length, 0.082, 0.107, timber, 0, 0.55, 0, g, 0.033);
+      this.box(length, 0.042, 0.064, frame, 0, 0.25, 0, g);
+      const count = i ? 2 : 8;
+      for (let j = 0; j <= count; j++) this.box(0.062, 0.4, 0.065, frame, (j / count - 0.5) * length, 0.347, 0, g);
+    }
+    // The entrance sits exactly on the main walk.
+    this.box(2.05, 0.085, 0.29, '#214f49', AISLE_X, 0.104, 6.57, s, 0.04);
+    for (const sign of [-1, 1]) {
+      const x = AISLE_X + sign * 1.02;
+      this.box(0.15, 0.51, 0.15, frame, x, 0.395, 6.57, s, 0.025);
+      this.box(0.18, 0.09, 0.18, timber, x, 0.68, 6.57, s, 0.035).material = this.glow;
+    }
+  }
+  wallSign(title, x, y, z, w, ink, background) {
+    this.box(w + 0.11, 0.61, 0.095, '#ad784b', x, y, z - 0.052, this.scene, 0.09);
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(w, 0.52), this.text(title, 704, 104, 59, ink, background));
+    plate.material.toneMapped = false;
+    plate.position.set(x, y, z);
+    this.scene.add(plate);
+  }
+  bakeContacts() {
+    const {sofa, coffeeTable, table, beanBag, stools, catBed} = LOUNGE;
+    this.contacts.push(
+      [sofa.x, 0.212, sofa.z, 4.1, 1.88],
+      [coffeeTable.x, 0.212, coffeeTable.z, 1.68, 1.53],
+      [table.x, 0.222, table.z, 2.46, 2.04],
+      [beanBag.x, 0.212, beanBag.z, 1.52, 1.42],
+      [catBed.x, 0.145, catBed.z, 1.63, 1.56],
+      [PING_PONG.x, 0.213, PING_PONG.z, 3.5, 2.06]
+    );
+    for (const {x, z} of stools) this.contacts.push([x, 0.222, z, 1.05, 1.02]);
+    for (const {x, z} of PLANTERS) this.contacts.push([x, 0.145, z, 1.08, 3.8]);
+    for (const z of [-3.4, 0, 3.4]) this.warmSpots.push([AISLE_X, 0.228, z, 3.17, 3.3]);
+    this.warmSpots.push([7, 0.22, -3.45, 5.3, 3.7], [0.35, 0.145, -5.64, 2.84, 2.12]);
+    this.pools = softSpots(this.warmSpots, '#ffb449', 0.35);
+    this.pools.visible = false;
+    this.scene.add(softSpots(this.contacts, '#462c21', 0.35), this.pools);
   }
   buildLounge() {
     const s = this.scene;
-    this.sofa(7, -4.45);
-    this.coffeeTable(7, -2.45);
-    this.beanBag(9.15, -3, '#e3b68b');
+    const {sofa, coffeeTable, beanBag, table, stools} = LOUNGE;
+    this.sofa(sofa.x, sofa.z);
+    this.coffeeTable(coffeeTable.x, coffeeTable.z);
+    this.beanBag(beanBag.x, beanBag.z, '#d97e48');
     this.pingPongTable();
-    this.roundTable(7, 4.3);
-    this.stool(5.95, 4.3, '#d4b47e');
-    this.stool(8.05, 4.3, '#c6c7ab');
+    this.roundTable(table.x, table.z);
+    stools.forEach(({x, z}, i) => this.stool(x, z, i ? '#568d83' : '#d69646'));
     this.bookcase(10.4, -2.6);
     // Coffee bar against the back wall.
     const coffee = this.group(9.75, 0, -5.75);
     this.box(1.9, 1.02, 0.72, '#d4bfa0', 0, 0.7, 0, coffee, 0.04);
     this.box(2, 0.08, 0.84, '#f5edda', 0, 1.24, 0, coffee);
-    this.box(0.65, 0.6, 0.5, '#728d7e', -0.35, 1.58, -0.05, coffee, 0.04);
+    this.box(0.65, 0.6, 0.5, '#345d51', -0.35, 1.58, -0.05, coffee, 0.04);
     this.box(0.45, 0.3, 0.03, '#354c40', -0.35, 1.6, 0.21, coffee, 0.01);
     this.cylinder(0.035, 0.035, 0.14, '#c6bfac', -0.35, 1.38, 0.23, coffee);
     this.cup(-0.35, 1.28, 0.24, '#e4c58b', coffee);
@@ -677,15 +692,23 @@ export class OfficeScene {
       puff.userData.phase = i / 5;
       this.steam.add(puff);
     }
+    for (const x of [-0.485, -0.353, -0.222])
+      this.cylinder(0.027, 0.027, 0.021, '#ffce7e', x, 1.791, 0.211, coffee, 10).rotation.x = Math.PI / 2;
+    this.box(0.7, 0.04, 0.513, '#223f3d', -0.35, 1.872, -0.05, coffee, 0.023);
+    for (const sign of [-1, 1]) {
+      this.box(0.866, 0.908, 0.045, '#a9683d', sign * 0.45, 0.7, 0.372, coffee, 0.023);
+      for (let k = 0; k < 6; k++)
+        this.box(0.078, 0.817, 0.023, '#c88c57', sign * 0.45 - 0.328 + k * 0.132, 0.7, 0.402, coffee, 0.01);
+    }
     this.addHotspot(coffee, 'coffee', '来杯咖啡', [9.75, 2.6, -5.75]);
     // The small-wins board doubles as the celebration button.
     const board = this.group(4.45, 0, -5.75);
-    this.box(1.7, 1.1, 0.09, '#f6efd8', 0, 1.65, 0, board, 0.06);
+    this.box(1.7, 1.1, 0.09, '#b16d43', 0, 1.65, 0, board, 0.06);
     this.box(0.07, 1.5, 0.07, '#bdac86', -0.6, 0.95, 0, board);
     this.box(0.07, 1.5, 0.07, '#bdac86', 0.6, 0.95, 0, board);
     const note = new THREE.Mesh(
       new THREE.PlaneGeometry(1.45, 0.7),
-      this.text('SMALL WINS', 512, 180, 40, '#9b815c', '#f6efd8')
+      this.text('SMALL WINS', 512, 180, 59, '#72502d', '#fff0c4')
     );
     note.position.set(0, 1.65, 0.06);
     board.add(note);
@@ -698,42 +721,66 @@ export class OfficeScene {
     this.addHotspot(board, 'celebrate', '庆祝一下', [4.45, 2.6, -5.75]);
   }
   buildCat() {
-    const bed = this.group(9.9, 0.21, 3.3);
-    this.cylinder(0.48, 0.5, 0.08, '#e7d2ad', 0, 0.04, 0, bed, 28);
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.1, 8, 28), this.mat('#d9b17e'));
+    const {x, z} = LOUNGE.catBed;
+    const bed = this.group(x, 0.14, z);
+    this.cylinder(0.532, 0.462, 0.178, '#ac5937', 0, 0.089, 0, bed, 24);
+    this.cylinder(0.485, 0.47, 0.078, '#efcc89', 0, 0.163, 0, bed, 24);
+    const rim = this.part(new THREE.TorusGeometry(0.481, 0.073, 7, 24), '#e88851', 0, 0.209, 0, bed);
     rim.rotation.x = Math.PI / 2;
-    rim.position.y = 0.1;
-    rim.castShadow = true;
-    bed.add(rim);
-    this.cat = this.group(9.9, 0.2, 3.3);
+    this.cat = this.group(x, 0.33, z);
     this.cat.userData.dynamic = true;
     this.catBody = this.group(0, 0, 0, this.cat);
-    const c = this.catBody;
-    this.sphere(0.46, '#dcad78', 0, 0.25, 0, c, 1.2, 0.65, 0.8);
-    this.sphere(0.27, '#e9bb86', 0.38, 0.43, 0.15, c, 1, 0.9, 0.85);
-    for (const x of [0.23, 0.53]) {
-      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.115, 0.23, 3), this.mat('#d7a16a'));
-      ear.position.set(x, 0.68, 0.15);
-      c.add(ear);
-      this.box(0.08, 0.018, 0.015, '#6e6249', x, 0.44, 0.37, c);
+    const c = this.catBody,
+      ginger = '#e99345',
+      cream = '#fff0cb',
+      stripe = '#a84d26';
+    this.sphere(0.277, ginger, 0, 0.279, -0.024, c, 0.88, 0.82, 1.4);
+    this.sphere(0.225, cream, 0, 0.246, 0.101, c, 0.87, 0.79, 1.25);
+    for (let i = 0; i < 3; i++) {
+      this.sphere(0.044, stripe, 0, 0.477 - i * 0.027, 0.012 - i * 0.124, c, 2.39, 0.66, 0.75);
     }
-    this.sphere(0.035, '#bd846d', 0.38, 0.37, 0.39, c);
-    this.catTail = this.group(-0.4, 0.27, 0.2, c);
-    this.catTail.userData.dynamic = true;
-    const tail = new THREE.Mesh(new THREE.TorusGeometry(0.29, 0.085, 8, 16, Math.PI * 1.4), this.mat('#cf9e68'));
-    tail.rotation.x = Math.PI / 2;
-    this.catTail.add(tail);
+    const head = this.group(0, 0.47, 0.256, c);
+    this.sphere(0.236, ginger, 0, 0, 0, head, 1.1, 0.92, 0.95);
+    for (const sign of [-1, 1]) {
+      this.part(new THREE.ConeGeometry(0.119, 0.219, 4), ginger, sign * 0.163, 0.194, 0.008, head).rotation.z =
+        -sign * 0.18;
+      this.part(new THREE.ConeGeometry(0.062, 0.13, 4), '#ea9682', sign * 0.173, 0.192, 0.076, head).rotation.z =
+        -sign * 0.18;
+      this.sphere(0.072, cream, sign * 0.046, -0.064, 0.184, head, 1, 0.797, 0.707);
+      this.sphere(0.027, '#4a3425', sign * 0.102, 0.021, 0.203, head, 0.89, 1.23, 0.65);
+      for (const dy of [-0.068, -0.103])
+        this.box(0.116, 0.009, 0.009, '#80432e', sign * 0.187, dy, 0.199, head).rotation.z = sign * (dy + 0.085) * 6;
+    }
+    this.sphere(0.024, '#b05442', 0, -0.033, 0.241, head);
+    this.catHead = this.joint(head);
+    this.catFeet = [];
+    for (const x of [-0.13, 0.13])
+      for (const z of [-0.202, 0.193]) {
+        const foot = this.group(x, 0.243, z, c);
+        this.sphere(0.077, ginger, 0, -0.085, 0, foot, 1, 1.58, 1);
+        this.sphere(0.086, cream, 0, -0.193, 0.02, foot, 1, 0.6, 1.17);
+        this.catFeet.push(this.joint(foot));
+      }
+    this.catTail = this.group(0, 0.228, -0.291, c);
+    const points = [vec(0, 0, 0), vec(0.096, 0.115, -0.239), vec(0.242, 0.358, -0.312), vec(0.186, 0.506, -0.293)];
+    const curve = new THREE.CatmullRomCurve3(points);
+    this.part(new THREE.TubeGeometry(curve, 12, 0.056, 7, false), ginger, 0, 0, 0, this.catTail);
+    this.sphere(0.06, cream, 0.186, 0.506, -0.293, this.catTail);
+    this.joint(this.catTail);
     this.bake(c);
-    this.catState = {index: 0, waitUntil: 6, yaw: 0};
-    this.addHotspot(this.cat, 'cat', '摸摸小猫', [9.9, 1.45, 3.3], this.cat);
+    this.catState = {index: 0, waitUntil: 6, yaw: 0, steps: 0, rest: 1};
+    this.addHotspot(this.cat, 'cat', '摸摸小猫', [x, 1.45, z], this.cat);
   }
   buildVacuum() {
     const [x, z] = VACUUM_ROUTE[0];
-    this.vacuum = this.group(x, 0.12, z);
+    this.vacuum = this.group(x, surfaceY(x, z), z);
     this.vacuum.userData.dynamic = true;
     this.cylinder(0.3, 0.3, 0.09, '#f1eee4', 0, 0.05, 0, this.vacuum, 28);
     this.cylinder(0.22, 0.22, 0.02, '#8f9a92', 0, 0.105, 0, this.vacuum, 28);
-    this.box(0.36, 0.05, 0.07, '#6f7b74', 0, 0.05, 0.27, this.vacuum, 0.02);
+    this.box(0.36, 0.05, 0.07, '#213f43', 0, 0.05, 0.27, this.vacuum, 0.02);
+    this.cylinder(0.093, 0.1, 0.051, '#456766', 0, 0.14, -0.086, this.vacuum, 12);
+    this.cylinder(0.065, 0.065, 0.011, '#dc995e', 0, 0.169, -0.086, this.vacuum, 12);
+    this.bake(this.vacuum);
     this.vacuumLed = new THREE.Mesh(
       new THREE.SphereGeometry(0.03, 10, 8),
       new THREE.MeshBasicMaterial({color: '#7fd39b'})
@@ -764,7 +811,7 @@ export class OfficeScene {
     const t = this.clock.getElapsedTime();
     this.effects[kind] = t;
     if (kind === 'celebrate') {
-      this.confetti.visible = true;
+      this.confetti.visible = !this.reducedMotion;
       [...this.characters.values()].forEach((o, i) => (o.hopAt = t + 0.2 + i * 0.09));
     }
     if (kind === 'cat') {
@@ -774,32 +821,38 @@ export class OfficeScene {
     if (kind === 'vacuum') this.vacuumState.spinAt = t;
   }
 
-  // The quieter corners of the room. Everything stands clear of the floor lanes (CORRIDOR,
-  // AISLE_X and the cat's and vacuum's routes) and of the desks, and is baked with the room.
+  // Low furniture and fixtures outside the circulation lanes.
   buildDetails() {
     const s = this.scene,
       base = 0.14;
     // A runner marks the aisle between the pods and the lounge.
-    this.box(0.9, 0.02, 10.4, '#ddcfae', AISLE_X, 0.2, 0, s, 0.01);
-    for (const x of [-0.36, 0.36]) this.box(0.05, 0.022, 10.2, '#cbb68f', AISLE_X + x, 0.205, 0);
-    // Low planters between the pods.
-    for (const z of [2.85, -2.75]) {
-      const g = this.group(-4.5, base, z);
-      this.box(0.46, 0.42, 3, '#dccbaa', 0, 0.21, 0, g, 0.04);
-      this.box(0.38, 0.04, 2.9, '#8e846b', 0, 0.42, 0, g);
-      for (let i = 0; i < 9; i++) {
-        const h = hash(i * 7 + (z > 0 ? 3 : 11));
-        this.leaf(
-          0.17 + (h % 5) * 0.012,
-          i % 2 ? '#9fba88' : '#8fae7e',
-          ((h >>> 4) % 9) * 0.012 - 0.05,
-          0.55 + (h % 3) * 0.04,
-          -1.3 + i * 0.325,
-          g,
-          1,
-          0.8,
-          1
-        );
+    this.box(1.73, 0.026, 12.28, '#295d57', AISLE_X, 0.16, 0.16, s, 0.18);
+    this.box(1.63, 0.023, 12.16, '#4e8b81', AISLE_X, 0.181, 0.16, s, 0.165);
+    for (const sign of [-1, 1]) {
+      this.box(0.032, 0.012, 11.89, '#ead5a1', AISLE_X + sign * 0.706, 0.195, 0.16, s);
+      for (const z of [-5.02, 0.05, 5.36])
+        this.box(0.24, 0.012, 0.09, '#f6cd80', AISLE_X + sign * 0.68, 0.203, z, s, 0.02);
+    }
+    // Low planters edge the promenade without closing the cross-aisle.
+    for (const {x, z} of PLANTERS) {
+      const g = this.group(x, base, z);
+      this.box(0.46, 0.42, 2.46, '#996842', 0, 0.21, 0, g, 0.05);
+      this.box(0.42, 0.04, 2.4, '#544736', 0, 0.42, 0, g);
+      for (let i = 0; i < 8; i++) {
+        for (const sign of [-1, 1]) {
+          const h = hash(17 * i + sign * 7);
+          this.leaf(
+            0.15,
+            ['#397858', '#79aa57', '#4e966b'][h % 3],
+            sign * 0.09,
+            0.58 + (h % 4) * 0.045,
+            -1.06 + i * 0.3,
+            g,
+            0.85,
+            1.75,
+            0.7
+          ).rotation.z = -sign * (0.3 + (h % 6) * 0.08);
+        }
       }
     }
     this.waterCooler(-9.75, base, -6.05);
@@ -810,13 +863,22 @@ export class OfficeScene {
     this.plant(8.35, -6.05, 1);
     // Lamps that glow at night: paper lanterns over the aisle (never between the camera and
     // someone at a desk or in the lounge) and two floor lamps.
+    // An entrance beam supports the three pendant lamps at the open end.
+    for (const sign of [-1, 1]) {
+      const x = AISLE_X + sign * 1.02;
+      this.box(0.065, 2.62, 0.072, '#305e55', x, 1.975, 6.57, s);
+      this.box(0.116, 0.46, 0.125, '#c0844e', x, 3.121, 6.57, s, 0.018);
+    }
+    this.box(2.26, 0.127, 0.139, '#a36840', AISLE_X, 3.34, 6.57, s, 0.024);
+    this.box(0.052, 0.063, 13.18, '#375d54', AISLE_X, 3.34, 0, s);
     for (const z of [-3.4, 0, 3.4]) {
-      this.cylinder(0.012, 0.012, 0.5, '#8a8f86', AISLE_X, 3.06, z, s, 6);
-      this.cylinder(0.045, 0.055, 0.05, '#c9c2ab', AISLE_X, 2.82, z, s, 10);
-      const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 12), this.glow);
-      lantern.position.set(AISLE_X, 2.66, z);
-      lantern.scale.set(1, 0.88, 1);
-      s.add(lantern);
+      this.cylinder(0.014, 0.014, 0.54, '#324e45', AISLE_X, 3.06, z, s, 8);
+      this.cylinder(0.055, 0.095, 0.12, '#b2783c', AISLE_X, 2.84, z, s, 12);
+      this.cylinder(0.115, 0.302, 0.196, '#ed9650', AISLE_X, 2.71, z, s, 16);
+      this.cylinder(0.305, 0.29, 0.036, '#b7773d', AISLE_X, 2.61, z, s, 16);
+      const bulb = this.sphere(0.195, '#ffebbe', AISLE_X, 2.59, z, s, 1, 0.72, 1);
+      bulb.material = this.glow;
+      bulb.castShadow = false;
     }
     this.floorLamp(8.9, base, -4.75);
     this.floorLamp(0.35, base, -6.2);
@@ -946,7 +1008,7 @@ export class OfficeScene {
   // A one-person phone booth: felt walls, a glass front and side, and a light that is on at night.
   phoneBooth(x, y, z) {
     const g = this.group(x, y, z),
-      felt = '#9db5a6';
+      felt = '#377d73';
     this.box(1.2, 0.08, 1.1, '#c9b48f', 0, 0.04, 0, g, 0.02);
     this.box(1.2, 2.2, 0.07, felt, 0, 1.18, -0.515, g, 0.02);
     this.box(0.07, 2.2, 1.1, felt, -0.565, 1.18, 0, g, 0.02);
@@ -993,42 +1055,60 @@ export class OfficeScene {
     }
   }
   tree(x, z, scale) {
-    const g = this.group(x, -0.2, z);
+    const g = this.group(x, -0.38, z);
     g.userData.dynamic = true;
     g.scale.setScalar(scale);
     this.trees.push(g);
-    this.cylinder(0.12, 0.17, 1.65, '#baa483', 0, 0.8, 0, g);
-    this.sphere(0.85, '#afc496', 0, 2, 0, g, 0.9, 1.1, 0.85);
-    this.sphere(0.64, '#b8cfa1', -0.4, 2.3, 0.1, g);
-    this.sphere(0.6, '#a7be91', 0.4, 1.9, -0.05, g);
+    this.contacts.push([x, -0.372, z, 1.9 * scale, 1.8 * scale]);
+    this.cylinder(0.52, 0.379, 0.365, '#ad6947', 0, 0.192, 0, g, 16);
+    this.cylinder(0.536, 0.54, 0.08, '#cf8957', 0, 0.34, 0, g, 16);
+    this.cylinder(0.477, 0.477, 0.014, '#68513c', 0, 0.381, 0, g, 16);
+    this.cylinder(0.091, 0.151, 1.45, '#8b5735', 0, 1.062, 0, g, 12);
+    const variant = this.trees.length % 3;
+    const leaves = [
+      ['#71a55d', '#489368', '#8dba68'],
+      ['#79ad69', '#468a64', '#abcd75'],
+      ['#75a866', '#508b50', '#92bc53']
+    ][variant];
+    for (let i = 0; i < 5; i++) {
+      const angle = i * 2.4 + variant;
+      const branch = this.group(0, 1.16, 0, g);
+      branch.rotation.y = angle;
+      this.cylinder(0.041, 0.065, 0.649, '#845632', 0, 0.258, 0.19, branch, 8).rotation.x = 0.63;
+      this.sphere(0.513, leaves[i % 3], 0, 0.72 + (i % 2) * 0.216, 0.432, branch, 1, 1.075, 0.935);
+    }
+    this.sphere(0.728, leaves[2], 0, 2.312, 0, g, 0.92, 1, 0.965);
     this.bake(g);
   }
   plant(x, z, scale) {
-    const g = this.group(x, 0.15, z);
+    const g = this.group(x, 0.145, z);
     g.scale.setScalar(scale);
-    this.cylinder(0.32, 0.24, 0.53, '#e9d8b9', 0, 0.27, 0, g);
-    this.cylinder(0.29, 0.28, 0.03, '#8e846b', 0, 0.54, 0, g);
-    this.cylinder(0.045, 0.06, 0.85, '#9eae80', 0, 0.9, 0, g);
-    for (let i = 0; i < 7; i++) {
-      const a = i * 2.4;
-      const leaf = this.leaf(
-        0.3,
-        i % 2 ? '#90ae7e' : '#a1bc88',
-        Math.cos(a) * 0.22,
-        1.12 + (i % 3) * 0.16,
-        Math.sin(a) * 0.22,
-        g,
-        0.7,
-        1.35,
-        0.5
+    this.contacts.push([x, 0.151, z, 1.27 * scale, 1.12 * scale]);
+    this.cylinder(0.329, 0.238, 0.467, '#ad5d3e', 0, 0.234, 0, g, 16);
+    this.cylinder(0.349, 0.348, 0.101, '#d78053', 0, 0.453, 0, g, 16);
+    this.cylinder(0.303, 0.303, 0.022, '#483627', 0, 0.505, 0, g, 16);
+    this.cylinder(0.027, 0.045, 0.781, '#4f7642', 0, 0.876, 0, g, 8);
+    for (let i = 0; i < 10; i++) {
+      const leafGroup = this.group(0, 0.639 + i * 0.068, 0, g);
+      leafGroup.rotation.y = i * 2.4;
+      const blade = this.leaf(
+        0.166,
+        ['#39825b', '#5eaa5e', '#8fb64b', '#3d966a'][i % 4],
+        0,
+        0.148,
+        0.213,
+        leafGroup,
+        0.86,
+        2.11,
+        0.397
       );
-      leaf.rotation.z = Math.cos(a) * 0.6;
+      blade.rotation.x = 0.976 - i * 0.05;
     }
   }
   bookcase(x, z) {
     const g = this.group(x, 0, z);
     g.rotation.y = Math.PI / 2;
-    this.box(1.6, 2.45, 0.15, '#c8af88', 0, 1.4, -0.25, g);
+    this.box(1.6, 2.45, 0.15, '#895739', 0, 1.4, -0.25, g);
     this.box(0.09, 2.5, 0.6, '#d4ba91', -0.8, 1.4, 0, g);
     this.box(0.09, 2.5, 0.6, '#d4ba91', 0.8, 1.4, 0, g);
     for (let i = 0; i < 4; i++) {
@@ -1062,55 +1142,92 @@ export class OfficeScene {
   desk(desk, i) {
     const g = this.group(desk.x, 0, desk.z);
     g.rotation.y = desk.dir > 0 ? 0 : Math.PI;
-    this.box(2.13, 0.13, 1.03, '#f7f3e7', 0, 1.2, 0, g, 0.03);
-    this.box(0.5, 1.02, 0.76, '#c3ac88', -0.68, 0.65, 0, g, 0.02);
-    this.box(0.5, 0.03, 0.75, '#b3a07f', -0.68, 0.65, 0, g);
-    this.box(0.08, 1.03, 0.08, '#c6c7b6', 0.84, 0.64, -0.36, g);
-    this.box(0.08, 1.03, 0.08, '#c6c7b6', 0.84, 0.64, 0.36, g);
-    this.box(0.19, 0.04, 0.33, '#8e9992', -0.15, 1.3, -0.24, g, 0.01);
-    this.box(0.055, 0.25, 0.055, '#77867d', -0.15, 1.44, -0.31, g);
-    this.box(0.82, 0.53, 0.07, '#5a6962', -0.15, 1.76, -0.31, g, 0.02);
+    const {trim, rug} = PODS[(i >> 3) * 2 + ((i % 4) >> 1)];
+    const ink = '#30494a',
+      wood = '#b47c50';
+    // Floating oak edge over a drawer bank and a folded steel end frame.
+    this.box(2.12, 0.072, 1.015, wood, 0, 1.065, 0, g, 0.035);
+    this.box(2.14, 0.085, 1.029, '#fff6e4', 0, 1.13, 0, g, 0.05);
+    this.box(0.51, 0.81, 0.8, '#b8845c', -0.71, 0.637, 0, g, 0.034);
+    this.box(0.43, 0.08, 0.69, ink, -0.71, 0.238, 0, g);
+    for (const y of [0.43, 0.704, 0.91]) {
+      this.box(0.48, y === 0.43 ? 0.296 : 0.19, y === 0.91 ? 0.06 : 0.05, '#e6ba89', -0.71, y, 0.404, g, 0.022);
+      this.box(0.172, 0.025, 0.031, ink, -0.71, y + 0.014, 0.445, g, 0.01);
+    }
+    for (const z of [-0.375, 0.375]) this.box(0.065, 0.84, 0.068, ink, 0.9, 0.636, z, g, 0.014);
+    this.box(0.094, 0.045, 0.84, ink, 0.9, 0.233, 0, g, 0.012);
+    this.box(1.92, 0.11, 0.075, ink, 0, 0.94, -0.41, g);
+    this.contacts.push([desk.x - 0.71 * desk.dir, 0.209, desk.z, 1.05, 1.42]);
+    const seat = DESK_SPOTS.get(desk.id);
+    this.contacts.push([seat.x, 0.209, seat.z - 0.05 * desk.dir, 1.32, 1.18]);
+
+    // The monitor, keyboard and mouse are centred on the actual sitting pose.
+    this.box(0.34, 0.032, 0.27, ink, 0.05, 1.19, -0.28, g, 0.024);
+    this.box(0.087, 0.28, 0.071, ink, 0.05, 1.33, -0.31, g, 0.012);
+    this.box(0.967, 0.584, 0.087, ink, 0.05, 1.596, -0.28, g, 0.048);
+    this.box(0.84, 0.46, 0.046, '#58706f', 0.05, 1.596, -0.337, g, 0.07);
+    this.box(0.18, 0.038, 0.014, rug, 0.05, 1.61, -0.362, g, 0.012);
     const screen = this.screen(i);
-    screen.mesh.position.set(-0.15, 1.76, -0.266);
+    screen.mesh.position.set(0.05, 1.607, -0.232);
     g.add(screen.mesh);
-    this.box(0.58, 0.035, 0.22, '#e5e5da', -0.12, 1.29, 0.2, g, 0.02);
-    for (let row = 0; row < 3; row++)
-      for (let c = 0; c < 8; c++)
-        this.box(0.048, 0.004, 0.035, '#c4cbbd', -0.35 + c * 0.065, 1.311, 0.135 + row * 0.055, g);
-    this.sphere(0.07, '#e0e3d7', 0.34, 1.3, 0.2, g, 0.7, 0.4, 1);
-    this.cup(0.6, 1.28, -0.02, ['#98b5a0', '#d9b279', '#8dacc8', '#c6adca', '#b7bc8e', '#c6a086'][i % 6], g);
-    this.box(0.26, 0.015, 0.3, '#e5ddbd', 0.68, 1.28, 0.3, g);
-    if (i % 3 === 1) this.succulent(-0.85, 1.265, -0.3, g);
-    // Desk lamp: its bulb lights up at night while someone owns the desk.
-    const lamp = this.group(0.82, 1.27, -0.32, g);
-    this.cylinder(0.08, 0.09, 0.03, '#d8d2bf', 0, 0.015, 0, lamp, 16);
-    this.cylinder(0.014, 0.014, 0.44, '#c9c2ab', 0, 0.24, 0, lamp, 8);
-    this.box(0.27, 0.022, 0.022, '#c9c2ab', -0.12, 0.46, 0, lamp);
-    const shade = new THREE.Mesh(
-      new THREE.ConeGeometry(0.11, 0.13, 16, 1, true),
-      new THREE.MeshStandardMaterial({color: '#e8dcc0', roughness: 0.6, side: THREE.DoubleSide})
-    );
-    shade.position.set(-0.25, 0.43, 0);
-    shade.castShadow = true;
-    lamp.add(shade);
-    const bulb = new THREE.Mesh(
-      new THREE.SphereGeometry(0.045, 12, 8),
-      new THREE.MeshStandardMaterial({color: '#fff4dc', emissive: '#ffc77a', emissiveIntensity: 0, roughness: 0.4})
-    );
-    bulb.position.set(-0.25, 0.38, 0);
-    lamp.add(bulb);
-    const chair = this.chair(0.1, 0.84, g);
+    this.box(1.19, 0.014, 0.426, mix(rug, '#f7efdd', 0.44), 0.18, 1.181, 0.265, g, 0.067);
+    this.box(0.64, 0.026, 0.235, '#708382', 0.063, 1.204, 0.292, g, 0.025);
+    for (let row = 0; row < 3; row++) {
+      for (let c = 0; c < 9; c++) {
+        if (row === 2 && c >= 2 && c <= 6) continue;
+        this.box(
+          0.053,
+          0.012,
+          0.051,
+          c === 8 && row === 1 ? trim : '#fffcf0',
+          -0.211 + c * 0.0685,
+          1.223,
+          0.225 + row * 0.068,
+          g
+        );
+      }
+    }
+    this.box(0.321, 0.012, 0.05, '#fffcf0', 0.063, 1.223, 0.361, g);
+    this.sphere(0.093, '#fffaf1', 0.57, 1.211, 0.283, g, 0.63, 0.4, 1);
+    this.box(0.018, 0.008, 0.041, ink, 0.57, 1.248, 0.256, g);
+    this.cup(-0.63, 1.174, -0.046, rug, g);
+    if (i % 3 === 1) this.succulent(-0.85, 1.174, -0.3, g);
+    else {
+      this.box(0.31, 0.038, 0.23, trim, -0.731, 1.193, -0.331, g, 0.015);
+      this.box(0.292, 0.025, 0.22, '#fff6da', -0.731, 1.224, -0.331, g, 0.006);
+    }
+    // Two-part anglepoise, with a visibly brighter lens on occupied desks at night.
+    const lamp = this.group(0.846, 1.174, -0.315, g);
+    this.cylinder(0.089, 0.106, 0.032, ink, 0, 0.016, 0, lamp, 12);
+    this.cylinder(0.018, 0.018, 0.38, ink, 0.038, 0.21, 0, lamp, 7).rotation.z = -0.2;
+    this.cylinder(0.019, 0.019, 0.283, wood, -0.04, 0.471, 0, lamp, 7).rotation.z = 1.04;
+    this.sphere(0.035, wood, 0.073, 0.4, 0, lamp);
+    this.cylinder(0.054, 0.129, 0.134, trim, -0.165, 0.496, 0, lamp, 14).rotation.z = -0.28;
+    const bulb = this.cylinder(0.112, 0.109, 0.021, '#fff1cf', -0.186, 0.43, 0, lamp, 14);
+    bulb.rotation.z = -0.28;
+    bulb.castShadow = false;
+    bulb.material = new THREE.MeshStandardMaterial({color: '#fff2d2', emissive: '#ffb04a', emissiveIntensity: 0});
+    const chair = this.chair(g, i);
     g.traverse(o => {
       if (o.isMesh) o.userData.deskId = desk.id;
     });
-    const plate = new THREE.Mesh(new THREE.PlaneGeometry(1.5, 0.27), this.plateMaterial(desk.label, false));
-    plate.position.set(0, 1.15, 0.535);
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(0.47, 0.18), this.plateMaterial(desk.id.slice(-2), false));
+    plate.position.set(-0.73, 1.176, 0.322);
+    plate.rotation.x = -Math.PI / 2;
     g.add(plate);
     plate.userData.deskId = desk.id;
     this.workstations.set(desk.id, {group: g, plate, screen, chair, bulb, owner: null, desk});
   }
   plateMaterial(text, owned) {
-    const m = this.text(text, 384, 72, owned ? 25 : 24, owned ? '#68795a' : '#ac9879', '#f7f1df');
+    const m = this.text(
+      text,
+      240,
+      92,
+      owned ? Math.min(57, 223 / text.length) : 56,
+      owned ? '#fff8df' : '#74553b',
+      owned ? '#215e59' : '#e7d4b5'
+    );
+    m.toneMapped = false;
     m.side = THREE.FrontSide;
     return m;
   }
@@ -1120,12 +1237,16 @@ export class OfficeScene {
     canvas.height = 160;
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.74, 0.43), new THREE.MeshBasicMaterial({map: texture}));
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.888, 0.497),
+      new THREE.MeshBasicMaterial({map: texture, toneMapped: false})
+    );
     const screen = {
       mesh,
       canvas,
       ctx: canvas.getContext('2d'),
       texture,
+      number: String(i + 1).padStart(2, '0'),
       seed: i * 37 + 5,
       mode: '',
       drawnAt: -9,
@@ -1142,6 +1263,17 @@ export class OfficeScene {
       H = 160,
       mode = screen.mode || 'off';
     screen.drawnAt = t;
+    if (mode === 'empty') {
+      c.fillStyle = '#394f51';
+      c.fillRect(0, 0, W, H);
+      c.fillStyle = '#90aaa6';
+      c.font = '500 62px Arial, sans-serif';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(screen.number, W / 2, H / 2);
+      screen.texture.needsUpdate = true;
+      return;
+    }
     if (mode === 'off') {
       c.fillStyle = '#1c2725';
       c.fillRect(0, 0, W, H);
@@ -1235,24 +1367,58 @@ export class OfficeScene {
     }
     screen.texture.needsUpdate = true;
   }
-  chair(x, z, parent = this.scene) {
-    const g = this.group(x, 0, z, parent);
-    g.userData.dynamic = true;
-    this.cylinder(0.06, 0.07, 0.45, '#7c8980', 0, 0.49, 0, g);
-    this.cylinder(0.31, 0.31, 0.05, '#839088', 0, 0.26, 0, g);
-    this.box(0.62, 0.13, 0.61, '#6d7e73', 0, 0.78, 0, g, 0.05);
-    const back = this.box(0.6, 0.58, 0.12, '#75867b', 0, 1.13, 0.27, g, 0.06);
-    back.rotation.x = -0.08;
-    this.box(0.05, 0.33, 0.05, '#7e8980', -0.32, 0.91, 0.06, g);
-    this.box(0.05, 0.33, 0.05, '#7e8980', 0.32, 0.91, 0.06, g);
-    this.box(0.07, 0.055, 0.3, '#63766b', -0.32, 1.08, 0.04, g, 0.02);
-    this.box(0.07, 0.055, 0.3, '#63766b', 0.32, 1.08, 0.04, g, 0.02);
-    for (let i = 0; i < 5; i++) {
-      const a = (i * Math.PI * 2) / 5;
-      this.sphere(0.07, '#78857c', Math.cos(a) * 0.3, 0.23, Math.sin(a) * 0.3, g, 1, 0.6, 1);
+  chair(parent, index) {
+    // All sixteen share a single upholstered swivel-chair mesh and shadow pass.
+    // Invisible local copies are precise raycast targets for the desk picker.
+    if (!this.chairs) {
+      const g = new THREE.Group();
+      const ink = '#273f42',
+        felt = '#46726d';
+      this.cylinder(0.055, 0.072, 0.411, ink, 0, 0.532, 0, g, 10);
+      this.cylinder(0.11, 0.08, 0.1, '#8b9d92', 0, 0.67, 0, g, 12);
+      for (let i = 0; i < 5; i++) {
+        const a = (i * 2 * Math.PI) / 5;
+        const spoke = this.group(0, 0, 0, g);
+        spoke.rotation.y = a;
+        this.box(0.067, 0.046, 0.35, ink, 0, 0.306, 0.15, spoke).rotation.x = 0.13;
+        this.cylinder(0.051, 0.051, 0.08, ink, 0, 0.251, 0.301, spoke, 8).rotation.z = Math.PI / 2;
+      }
+      this.box(0.595, 0.089, 0.59, ink, 0, 0.715, 0, g, 0.064);
+      this.box(0.661, 0.136, 0.631, felt, 0, 0.786, 0, g, 0.088);
+      this.box(0.12, 0.45, 0.065, ink, 0, 0.925, 0.33, g, 0.028).rotation.x = 0.13;
+      const back = this.group(0, 1.15, 0.318, g);
+      back.rotation.x = 0.11;
+      this.box(0.64, 0.538, 0.107, ink, 0, 0, 0, back, 0.114);
+      this.box(0.59, 0.486, 0.117, felt, 0, 0.01, -0.04, back, 0.092);
+      this.box(0.51, 0.345, 0.036, '#426560', 0, 0.027, 0.051, back, 0.058);
+      this.box(0.266, 0.038, 0.014, '#78978c', 0, 0.106, 0.069, back, 0.017);
+      for (const sign of [-1, 1]) {
+        this.box(0.046, 0.271, 0.052, ink, sign * 0.349, 0.879, 0.03, g);
+        this.box(0.078, 0.054, 0.308, ink, sign * 0.349, 1.005, 0.022, g, 0.028);
+      }
+      g.traverse(o => {
+        if (o.isMesh) o.castShadow = true;
+      });
+      this.bake(g);
+      const mesh = g.children.at(-1);
+      this.chairs = new THREE.InstancedMesh(mesh.geometry, mesh.material, DESKS.length);
+      this.chairs.castShadow = this.chairs.receiveShadow = true;
+      this.scene.add(this.chairs);
     }
-    this.bake(g);
-    return g;
+    const chair = new THREE.Mesh(this.chairs.geometry, this.chairs.material);
+    chair.visible = false;
+    chair.userData.index = index;
+    parent.add(chair);
+    this.positionChair(chair, false);
+    return chair;
+  }
+  positionChair(chair, occupied) {
+    chair.position.set(0.1, 0, occupied ? 0.84 : 0.67);
+    chair.rotation.y = occupied ? 0 : 0.13;
+    chair.updateWorldMatrix(true, false);
+    this.chairs.setMatrixAt(chair.userData.index, chair.matrixWorld);
+    this.chairs.instanceMatrix.needsUpdate = true;
+    this.chairs.boundingSphere = null;
   }
   cup(x, y, z, color, parent = this.scene) {
     this.cylinder(0.075, 0.062, 0.15, color, x, y + 0.075, z, parent);
@@ -1263,53 +1429,101 @@ export class OfficeScene {
   }
   sofa(x, z) {
     const g = this.group(x, 0, z);
-    this.box(2.65, 0.4, 0.96, '#99b2a0', 0, 0.52, 0, g, 0.12);
-    this.box(2.65, 0.85, 0.23, '#a2b9a6', 0, 0.93, -0.44, g, 0.1);
-    this.box(0.25, 0.6, 1.1, '#a6bda8', -1.34, 0.76, 0, g, 0.08);
-    this.box(0.25, 0.6, 1.1, '#a6bda8', 1.34, 0.76, 0, g, 0.08);
-    for (let i = 0; i < 3; i++) this.box(0.79, 0.17, 0.83, '#b2c4af', -0.84 + i * 0.84, 0.8, 0.05, g, 0.07);
-    for (const px of [-1.1, 1.1])
-      for (const pz of [-0.3, 0.3]) this.cylinder(0.05, 0.065, 0.25, '#b4a283', px, 0.27, pz, g);
-    const pillow = this.box(0.46, 0.46, 0.19, '#e9dbb6', -0.9, 1.08, -0.17, g, 0.09);
-    pillow.rotation.z = 0.2;
-    const pillow2 = this.box(0.46, 0.46, 0.19, '#d8a78a', 0.95, 1.08, -0.16, g, 0.09);
-    pillow2.rotation.z = -0.16;
+    this.box(2.86, 0.166, 1, '#965f36', 0, 0.409, 0, g, 0.078);
+    this.box(2.8, 0.31, 1.058, '#28695d', 0, 0.566, 0, g, 0.114);
+    this.box(2.76, 0.881, 0.298, '#317868', 0, 0.98, -0.434, g, 0.126).rotation.x = -0.095;
+    for (const sign of [-1, 1]) {
+      this.box(0.285, 0.668, 1.114, '#448c77', sign * 1.335, 0.776, 0, g, 0.12);
+      this.box(1.174, 0.211, 0.798, '#77b199', sign * 0.591, 0.729, 0.116, g, 0.088);
+      this.box(1.162, 0.671, 0.258, '#5b9c84', sign * 0.585, 1.086, -0.268, g, 0.094).rotation.x = -0.133;
+      const cushion = this.group(sign * 1.023, 1.042, -0.01, g);
+      cushion.rotation.set(-0.19, -sign * 0.21, sign * 0.21);
+      this.box(0.379, 0.401, 0.187, sign < 0 ? '#f6c573' : '#e3804d', 0, 0, 0, cushion, 0.088);
+      for (const px of [-0.07, 0.07]) this.box(0.036, 0.284, 0.014, '#ffe3aa', px, 0, 0.093, cushion, 0.007);
+      for (const pz of [-0.354, 0.354]) this.cylinder(0.058, 0.077, 0.19, '#81532e', sign * 1.172, 0.291, pz, g, 10);
+    }
   }
   coffeeTable(x, z) {
-    this.cylinder(0.6, 0.6, 0.1, '#ead5b0', x, 0.62, z);
-    this.cylinder(0.11, 0.18, 0.38, '#c7b28b', x, 0.38, z);
-    this.box(0.3, 0.035, 0.4, '#a1b8a4', x + 0.12, 0.69, z + 0.06);
-    this.cup(x - 0.22, 0.67, z - 0.1, '#f2eee0');
+    this.cylinder(0.613, 0.61, 0.067, '#a9754b', x, 0.646, z);
+    this.cylinder(0.594, 0.6, 0.04, '#ffefcf', x, 0.687, z);
+    for (let i = 0; i < 3; i++) {
+      const a = (i * 2 * Math.PI) / 3;
+      this.cylinder(
+        0.044,
+        0.067,
+        0.428,
+        '#845a3f',
+        x + Math.cos(a) * 0.37,
+        0.413,
+        z + Math.sin(a) * 0.37,
+        this.scene,
+        10
+      );
+    }
+    const books = this.group(x + 0.14, 0.725, z + 0.058);
+    books.rotation.y = -0.3;
+    this.box(0.328, 0.035, 0.39, '#286b77', 0, 0, 0, books);
+    this.box(0.29, 0.047, 0.353, '#f9e8ca', -0.024, 0.04, 0, books);
+    this.box(0.296, 0.012, 0.36, '#dc7144', -0.028, 0.069, 0, books);
+    this.box(0.117, 0.01, 0.083, '#ffe8c4', -0.067, 0.078, 0, books);
+    this.cup(x - 0.267, 0.707, z - 0.124, '#fdf3de');
   }
   beanBag(x, z, color) {
     this.sphere(0.5, color, x, 0.45, z, this.scene, 1, 0.62, 1);
     this.sphere(0.32, color, x - 0.05, 0.68, z - 0.18, this.scene, 1, 0.6, 0.8);
   }
   roundTable(x, z) {
-    this.cylinder(0.82, 0.82, 0.12, '#dfc995', x, 0.98, z);
-    this.cylinder(0.13, 0.2, 0.75, '#c6b07e', x, 0.55, z);
-    this.cylinder(0.4, 0.4, 0.07, '#c9b280', x, 0.2, z);
-    this.cup(x + 0.26, 1.05, z - 0.2, '#faf5e5');
-    this.box(0.37, 0.035, 0.27, '#d3debd', x - 0.2, 1.06, z + 0.05);
+    this.cylinder(0.82, 0.807, 0.096, '#a77146', x, 0.984, z);
+    this.cylinder(0.808, 0.82, 0.042, '#f8d8a7', x, 1.053, z);
+    this.cylinder(0.087, 0.128, 0.73, '#355954', x, 0.594, z);
+    this.cylinder(0.33, 0.405, 0.073, '#426c63', x, 0.255, z);
+    for (const side of [-1, 1]) {
+      this.cylinder(0.14, 0.14, 0.018, '#996b41', x + side * 0.45, 1.082, z - side * 0.14);
+      this.cup(x + side * 0.45, 1.091, z - side * 0.14, side < 0 ? '#fefbdf' : '#3b8a7c');
+    }
+    this.box(0.393, 0.034, 0.267, '#52716c', x, 1.092, z + 0.16);
+    this.box(0.37, 0.016, 0.248, '#fdf2d1', x, 1.115, z + 0.16);
+    this.box(0.023, 0.014, 0.223, '#b09060', x, 1.127, z + 0.16);
+    this.succulent(x, 1.074, z - 0.29, this.scene);
   }
   stool(x, z, color) {
-    this.cylinder(0.36, 0.36, 0.16, color, x, 0.64, z);
+    this.cylinder(0.33, 0.354, 0.113, color, x, 0.692, z);
+    this.cylinder(0.354, 0.35, 0.058, '#9e6945', x, 0.607, z);
     for (let i = 0; i < 3; i++) {
-      const a = (i * Math.PI * 2) / 3;
-      this.cylinder(0.035, 0.05, 0.45, '#c5b289', x + Math.cos(a) * 0.21, 0.36, z + Math.sin(a) * 0.21);
+      const a = (i * 2 * Math.PI) / 3;
+      this.cylinder(
+        0.043,
+        0.049,
+        0.365,
+        '#8e5837',
+        x + Math.cos(a) * 0.23,
+        0.4,
+        z + Math.sin(a) * 0.23,
+        this.scene,
+        10
+      );
     }
   }
   pingPongTable() {
     const {x, z, top} = PING_PONG,
       g = this.group(x, 0, z);
-    this.box(2.4, 0.06, 1.35, '#6f9f8e', 0, top - 0.03, 0, g);
+    this.box(2.4, 0.065, 1.35, '#216b79', 0, top - 0.03, 0, g);
     this.box(2.4, 0.008, 0.02, '#f5f1e4', 0, top + 0.002, 0, g);
     for (const ex of [-1.19, 1.19]) this.box(0.02, 0.008, 1.35, '#f5f1e4', ex, top + 0.002, 0, g);
     for (const ez of [-0.665, 0.665]) this.box(2.4, 0.008, 0.02, '#f5f1e4', 0, top + 0.002, ez, g);
-    this.box(0.025, 0.15, 1.48, '#f5f1e4', 0, top + 0.075, 0, g);
-    for (const ez of [-0.74, 0.74]) this.cylinder(0.018, 0.018, 0.18, '#8a8f86', 0, top + 0.07, ez, g, 8);
-    for (const ex of [-1, 1])
-      for (const ez of [-0.55, 0.55]) this.box(0.06, top - 0.2, 0.06, '#7b857d', ex, (top - 0.2) / 2 + 0.13, ez, g);
+    this.box(2.36, 0.069, 1.32, '#153f47', 0, top - 0.097, 0, g);
+    this.box(0.021, 0.022, 1.48, '#fff4da', 0, top + 0.17, 0, g);
+    for (let i = -9; i <= 9; i++) this.box(0.01, 0.15, 0.012, '#cee3de', 0, top + 0.085, i * 0.075, g);
+    for (let i = 1; i <= 3; i++) this.box(0.012, 0.01, 1.44, '#cee3de', 0, top + i * 0.047, 0, g);
+    for (const sign of [-1, 1]) {
+      this.cylinder(0.025, 0.025, 0.23, '#1e3d44', 0, top + 0.062, sign * 0.74, g, 8);
+      this.box(0.071, 0.058, 1.077, '#29454b', sign * 0.98, 0.293, 0, g);
+      this.box(1.96, 0.054, 0.06, '#416264', 0, 0.48, sign * 0.51, g);
+      for (const ez of [-0.51, 0.51]) {
+        this.box(0.07, top - 0.39, 0.073, '#29454b', sign * 0.98, (top - 0.39) / 2 + 0.277, ez, g);
+        this.cylinder(0.064, 0.064, 0.07, '#203942', sign * 0.98, 0.268, ez, g, 10).rotation.x = Math.PI / 2;
+      }
+    }
     this.ball = new THREE.Mesh(new THREE.SphereGeometry(0.045, 12, 10), this.mat('#f4a35c', 0.5));
     this.ball.castShadow = true;
     this.ball.userData.dynamic = true;
@@ -1318,9 +1532,9 @@ export class OfficeScene {
     this.paddles = [0, 1].map(() => {
       const p = this.group(0, 0, 0);
       p.userData.dynamic = true;
-      const blade = this.cylinder(0.1, 0.1, 0.02, '#d9645a', 0, 0, 0, p, 18);
+      const blade = this.cylinder(0.117, 0.117, 0.03, '#df4231', 0, 0, 0, p, 18);
       blade.rotation.z = Math.PI / 2;
-      this.box(0.03, 0.12, 0.035, '#c9a77c', 0, -0.14, 0, p);
+      this.box(0.044, 0.183, 0.046, '#c38243', 0, -0.162, 0, p, 0.016);
       return p;
     });
     g.traverse(o => {
@@ -1363,9 +1577,10 @@ export class OfficeScene {
       pos: new THREE.Vector3(),
       yaw: 0,
       targetYaw: 0,
-      path: [],
+      trip: null,
+      pose: null,
       spot: null,
-      walkPhase: 0,
+      walked: 0,
       hopAt: -9,
       completed: agent.completed || 0,
       status: agent.status
@@ -1374,10 +1589,16 @@ export class OfficeScene {
     this.characters.set(agent.id, obj);
     return obj;
   }
-  // Soft, toy-like robots in the member's colour, wearing the look chosen in their settings.
-  // Everything here moves with the body (breathing, hops, turns), so it is baked into a few
-  // meshes; only the arms stay separate to swing. A new colour or look rebuilds the body in
-  // place, so the member keeps their seat, walk and label.
+  // Only the joints move. Each rigid part is baked once, including the gloves,
+  // shoes and accessories so none of them drift when a limb turns.
+  joint(group) {
+    group.userData.dynamic = true;
+    group.traverse(o => {
+      if (o.isMesh) o.castShadow = true;
+    });
+    this.bake(group);
+    return group;
+  }
   dress(obj, agent) {
     if (obj.body) {
       obj.group.remove(obj.body);
@@ -1391,39 +1612,77 @@ export class OfficeScene {
       face = FACE_COLORS[look.face],
       cream = look.face === 'cream';
     obj.group.add(body);
-    this.sphere(0.29, color, 0, 0.45, 0, body, 0.95, 1.2, 0.8);
-    this.sphere(0.31, face, 0, 0.96, 0, body, 1, 1.02, 0.93);
-    this.sphere(0.095, color, -0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
-    this.sphere(0.095, color, 0.3, 0.95, 0, body, 0.65, 0.85, 0.9);
-    this.sphere(0.024, '#46584d', -0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
-    this.sphere(0.024, '#46584d', 0.105, 0.99, 0.276, body, 1, 1.3, 0.6);
-    const cheek = cream ? '#e7b6a2' : mix(face, '#d77f6e', 0.45);
-    this.sphere(0.029, cheek, -0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
-    this.sphere(0.029, cheek, 0.18, 0.91, 0.23, body, 1, 0.45, 0.35);
-    this.box(0.055, 0.012, 0.01, cream ? '#b8b9a5' : mix(face, '#5b4636', 0.45), 0, 0.9, 0.291, body, 0.005);
-    this.sphere(0.29, color, 0, 1.13, -0.012, body, 1, 0.43, 0.95);
-    const leftArm = this.sphere(0.09, color, -0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
-    leftArm.rotation.z = -0.28;
-    const rightArm = this.sphere(0.09, color, 0.29, 0.45, 0.08, body, 0.8, 1.8, 1);
-    rightArm.rotation.z = 0.25;
-    leftArm.userData.dynamic = rightArm.userData.dynamic = true;
-    this.sphere(0.075, '#f7f2e7', -0.32, 0.29, 0.1, body);
-    this.sphere(0.075, '#f7f2e7', 0.32, 0.29, 0.1, body);
-    this.sphere(0.1, color, -0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
-    this.sphere(0.1, color, 0.13, 0.18, 0.07, body, 0.8, 1.5, 0.85);
-    this.sphere(0.09, '#f4efe1', -0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
-    this.sphere(0.09, '#f4efe1', 0.13, 0.06, 0.13, body, 1, 0.6, 1.4);
-    // The chest light sits behind a tie or a badge.
-    if (look.neckwear === 'none' || look.neckwear === 'scarf')
-      this.sphere(0.055, '#e6d9b6', 0, 0.52, 0.23, body, 1, 1, 0.35);
-    this.headwear(look.headwear, color, body);
-    this.eyewear(look.eyewear, body);
+    const dark = mix(color, '#162c33', 0.36),
+      light = mix(color, '#fff9da', 0.35);
+    this.box(0.492, 0.495, 0.392, color, 0, 0.483, 0, body, 0.165);
+    this.box(0.417, 0.24, 0.104, dark, 0, 0.46, -0.165, body, 0.072);
+    this.box(0.235, 0.031, 0.021, light, 0, 0.48, -0.222, body, 0.012);
+    this.cylinder(0.177, 0.192, 0.073, dark, 0, 0.718, 0, body, 16);
+    const head = this.group(0, 0.747, 0, body);
+    const shell = this.group(0, -0.747, 0, head);
+    this.box(0.67, 0.593, 0.566, color, 0, 0.997, -0.017, shell, 0.237);
+    this.box(0.62, 0.459, 0.285, dark, 0, 0.976, 0.137, shell, 0.188);
+    this.box(0.596, 0.433, 0.251, face, 0, 0.976, 0.167, shell, 0.179);
+    const cheek = cream ? '#eea288' : mix(face, '#cc5a49', 0.55);
+    for (const side of [-1, 1]) {
+      this.cylinder(0.103, 0.103, 0.055, dark, side * 0.332, 0.978, -0.01, shell, 14).rotation.z = Math.PI / 2;
+      this.cylinder(0.072, 0.072, 0.026, light, side * 0.365, 0.978, -0.01, shell, 12).rotation.z = Math.PI / 2;
+      this.sphere(0.032, '#192c31', side * 0.107, 0.997, 0.291, shell, 0.92, 1.39, 0.6);
+      this.sphere(0.01, '#ffffff', side * 0.107 - 0.008, 1.014, 0.307, shell);
+      this.sphere(0.04, cheek, side * 0.181, 0.925, 0.287, shell, 1, 0.46, 0.26);
+      this.box(0.043, 0.013, 0.014, '#794e40', side * 0.017, 0.934, 0.296, shell).rotation.z = side * 0.25;
+    }
+    this.box(0.137, 0.04, 0.021, light, 0, 0.967, -0.302, shell, 0.013);
+    if (look.neckwear === 'none' || look.neckwear === 'scarf') {
+      this.box(0.177, 0.116, 0.037, dark, 0, 0.526, 0.19, body, 0.034);
+      this.box(0.103, 0.032, 0.016, '#ffdb78', 0, 0.528, 0.214, body, 0.011);
+    }
+    this.headwear(look.headwear, color, shell);
+    this.eyewear(look.eyewear, shell);
     this.neckwear(look.neckwear, color, body);
+    this.joint(head);
+    const arms = [],
+      legs = [],
+      knees = [],
+      feet = [];
+    for (const side of [-1, 1]) {
+      const arm = this.group(side * 0.277, 0.608, 0.046, body);
+      this.sphere(0.098, color, 0, -0.059, 0, arm, 0.95, 1.28, 1);
+      this.sphere(0.091, dark, 0, -0.197, 0.018, arm);
+      this.sphere(0.087, color, 0, -0.25, 0.044, arm, 1, 1.16, 1);
+      this.cylinder(0.083, 0.079, 0.055, light, 0, -0.302, 0.07, arm, 10).rotation.x = -0.4;
+      this.sphere(0.085, '#fff2d9', 0, -0.366, 0.098, arm, 1, 1.07, 1.06);
+      arms.push(this.joint(arm));
+      const leg = this.group(side * 0.134, 0.344, 0.015, body);
+      this.sphere(0.104, dark, 0, -0.097, 0, leg, 0.94, 1.48, 0.91);
+      this.sphere(0.092, color, 0, -LEG.thigh, 0.003, leg, 1, 1.08, 0.91);
+      const knee = this.group(0, -LEG.thigh, 0, leg);
+      knee.userData.dynamic = true;
+      const foot = this.group(0, -LEG.shin, 0, knee);
+      this.box(0.202, 0.135, 0.27, '#fff2db', 0, 0.029, 0.05, foot, 0.062);
+      this.box(0.204, 0.035, 0.273, dark, 0, -0.026, 0.05, foot, 0.023);
+      feet.push(this.joint(foot));
+      knees.push(knee);
+      legs.push(this.joint(leg));
+    }
     body.traverse(o => {
-      if (o.isMesh) o.userData.agentId = agent.id;
+      if (o.isMesh) {
+        o.userData.agentId = agent.id;
+        o.castShadow = true;
+      }
     });
     this.bake(body);
-    Object.assign(obj, {body, leftArm, rightArm, look: lookKey(agent)});
+    Object.assign(obj, {
+      body,
+      head,
+      arms,
+      leftArm: arms[0],
+      rightArm: arms[1],
+      legs,
+      knees,
+      feet,
+      look: lookKey(agent)
+    });
   }
   // A small mesh in the scene's shared materials, so bake() folds it in with the rest.
   part(geometry, color, x, y, z, parent, roughness = 0.8) {
@@ -1446,32 +1705,32 @@ export class OfficeScene {
       this.cylinder(0.023, 0.023, 0.14, color, 0, 1.32, -0.03, body);
       this.sphere(0.05, '#e8d6a0', 0, 1.41, -0.03, body);
     } else if (kind === 'beanie') {
-      this.dome(0.3, '#d98f6f', 0, 1.075, -0.01, body, 1, 0.86, 0.96);
-      const rim = this.part(new THREE.TorusGeometry(0.29, 0.05, 8, 24), '#ecd9b4', 0, 1.08, -0.01, body);
+      this.dome(0.356, '#d95f42', 0, 1.146, -0.012, body, 1, 0.76, 0.96);
+      const rim = this.part(new THREE.TorusGeometry(0.335, 0.052, 8, 24), '#f7cf84', 0, 1.143, -0.01, body);
       rim.rotation.x = Math.PI / 2;
       rim.scale.set(1, 0.93, 1);
-      this.sphere(0.07, '#f3e6c8', 0, 1.39, -0.01, body);
+      this.sphere(0.075, '#fff2d6', 0, 1.443, -0.01, body);
     } else if (kind === 'cap') {
-      this.dome(0.3, '#6f8fae', 0, 1.09, 0, body, 1.02, 0.78, 0.97);
-      const brim = this.cylinder(0.17, 0.17, 0.03, '#6f8fae', 0, 1.1, 0.2, body);
+      this.dome(0.356, '#325f91', 0, 1.122, 0, body, 1.02, 0.715, 0.97);
+      const brim = this.cylinder(0.227, 0.227, 0.029, '#325f91', 0, 1.143, 0.247, body);
       brim.rotation.x = 0.12;
       brim.scale.set(1.05, 1, 0.95);
-      this.sphere(0.03, '#e8d6a0', 0, 1.325, 0, body);
+      this.sphere(0.037, '#ffcc72', 0, 1.382, 0, body);
     } else if (kind === 'headphones') {
-      this.part(new THREE.TorusGeometry(0.335, 0.028, 6, 20, Math.PI), '#5f6b66', 0, 0.97, -0.02, body);
+      this.part(new THREE.TorusGeometry(0.37, 0.033, 6, 20, Math.PI), '#5f6b66', 0, 0.97, -0.02, body);
       for (const side of [-1, 1]) {
-        this.cylinder(0.1, 0.1, 0.08, '#5f6b66', side * 0.335, 0.96, -0.01, body).rotation.z = Math.PI / 2;
-        this.cylinder(0.065, 0.065, 0.02, '#e3b65f', side * 0.385, 0.96, -0.01, body).rotation.z = Math.PI / 2;
+        this.cylinder(0.122, 0.122, 0.1, '#263940', side * 0.36, 0.96, -0.01, body).rotation.z = Math.PI / 2;
+        this.cylinder(0.081, 0.081, 0.026, '#f7b344', side * 0.412, 0.96, -0.01, body).rotation.z = Math.PI / 2;
       }
     } else if (kind === 'bow') {
-      const bow = this.group(0.2, 1.24, 0.04, body);
+      const bow = this.group(0.216, 1.278, 0.074, body);
       bow.rotation.set(0, 0.25, -0.5);
       for (const side of [-1, 1])
         this.part(new THREE.ConeGeometry(0.075, 0.15, 10), '#e58f9c', side * 0.075, 0, 0, bow).rotation.z =
           (side * Math.PI) / 2;
       this.sphere(0.04, '#d46f80', 0, 0, 0, bow);
     } else if (kind === 'crown') {
-      const crown = this.group(0, 1.27, -0.01, body);
+      const crown = this.group(0, 1.32, -0.01, body);
       crown.rotation.z = 0.12;
       this.cylinder(0.15, 0.13, 0.08, '#e6c15d', 0, 0, 0, crown);
       for (let i = 0; i < 5; i++) {
@@ -1486,8 +1745,8 @@ export class OfficeScene {
   eyewear(kind, body) {
     if (kind === 'round') {
       for (const x of [-0.105, 0.105])
-        this.part(new THREE.TorusGeometry(0.062, 0.012, 6, 18), '#5b4f45', x, 0.99, 0.3, body);
-      this.box(0.08, 0.014, 0.014, '#5b4f45', 0, 1, 0.302, body);
+        this.part(new THREE.TorusGeometry(0.076, 0.013, 6, 18), '#303b3d', x, 0.995, 0.315, body);
+      this.box(0.08, 0.014, 0.014, '#5b4f45', 0, 1, 0.315, body);
     } else if (kind === 'sunglasses') {
       for (const x of [-0.105, 0.105]) this.sphere(0.07, '#2f3834', x, 0.985, 0.288, body, 1.15, 0.8, 0.35);
       this.box(0.36, 0.02, 0.02, '#2f3834', 0, 1.04, 0.29, body);
@@ -1551,6 +1810,7 @@ export class OfficeScene {
       if (!this.agents.some(a => a.id === id)) {
         obj.label.remove();
         this.scene.remove(obj.group);
+        obj.ring.material.dispose();
         obj.group.traverse(o => {
           if (o.isMesh) o.geometry.dispose();
         });
@@ -1562,58 +1822,41 @@ export class OfficeScene {
       const station = this.workstations.get(desk.id),
         owner = this.agents.find(a => a.seatId === desk.id),
         offline = owner && isOffline(owner);
-      const signature = owner ? owner.id + owner.name : 'empty';
+      const signature = owner ? owner.id + '\0' + owner.name : null;
       if (station.owner !== signature) {
         station.plate.material.map?.dispose();
         station.plate.material.dispose();
-        station.plate.material = this.plateMaterial(`${desk.id.slice(-2)}  ${owner?.name || '空位'}`, !!owner);
+        station.plate.material = this.plateMaterial(
+          owner ? Array.from(owner.name).slice(0, 5).join('') : desk.id.slice(-2),
+          !!owner
+        );
+        this.positionChair(station.chair, !!owner);
         station.owner = signature;
       }
-      station.chair.position.z = owner ? 0.84 : 0.6;
-      station.chair.rotation.y = owner ? 0 : 0.2;
       station.present = !!owner && !offline;
-      const mode =
-        !owner || offline
+      const mode = !owner
+        ? 'empty'
+        : offline
           ? 'off'
           : owner.status === 'resting'
             ? 'away'
             : owner.status === 'thinking'
               ? 'thinking'
               : 'working';
-      if (owner) {
-        station.screen.color = memberColor(owner);
-        station.screen.mark = MODELS[owner.model].mark;
+      const color = owner && memberColor(owner),
+        mark = owner && MODELS[owner.model].mark;
+      const {screen} = station;
+      if (screen.mode !== mode || screen.color !== color || screen.mark !== mark) {
+        Object.assign(screen, {mode, color, mark});
+        this.drawScreen(screen, this.clock.getElapsedTime());
       }
-      if (station.screen.mode !== mode) {
-        station.screen.mode = mode;
-        this.drawScreen(station.screen, this.clock.getElapsedTime());
-      }
-    }
-    // Resting agents keep their lounge spot; newcomers take the first free one.
-    const taken = new Set();
-    for (const a of this.agents) {
-      const obj = this.characters.get(a.id);
-      if (!this.embedded && !a.managedDisabled && a.status === 'resting' && obj?.spot && obj.spot.kind !== 'desk')
-        taken.add(obj.spot.key);
     }
     const t = this.clock.getElapsedTime();
     this.agents.forEach((a, i) => {
       const fresh = !this.characters.has(a.id),
-        obj = this.characters.get(a.id) || this.createCharacter(a, i),
-        desk = DESKS.find(d => d.id === a.seatId);
+        obj = this.characters.get(a.id) || this.createCharacter(a, i);
       if (obj.look !== lookKey(a)) this.dress(obj, a);
-      let spot = null;
-      if (!this.embedded && !a.managedDisabled && a.status === 'resting') {
-        const keep =
-          !fresh && obj.spot && obj.spot.kind !== 'desk' ? REST_SPOTS.find(s => s.key === obj.spot.key) : null;
-        const free = keep || REST_SPOTS.find(s => !taken.has(s.key));
-        if (free) {
-          taken.add(free.key);
-          spot = restSpot(free);
-        }
-      }
-      if (!spot && desk) spot = deskSpot(desk);
-      if (spot) this.moveTo(obj, spot, fresh);
+      if (fresh) this.place(obj, DESK_SPOTS.get(a.seatId));
       if (!fresh && (a.completed || 0) > obj.completed) {
         obj.hopAt = t;
         this.burst(obj.pos.clone().setY(obj.pos.y + 1.1), 'star');
@@ -1621,6 +1864,7 @@ export class OfficeScene {
       obj.completed = a.completed || 0;
       obj.status = a.status;
       const offline = isOffline(a);
+      obj.offline = !!offline;
       const dot = document.createElement('span');
       dot.className = 'label-color';
       dot.style.background = memberColor(a);
@@ -1683,19 +1927,69 @@ export class OfficeScene {
       );
       obj.label.title = a.name + ' · ' + step;
     });
+    this.updateDestinations(t);
     this.refreshLights();
   }
   updateLinks(links) {
-    this.links.setLinks(links);
+    const active = normalizeLinks(links);
+    this.links.setLinks(active);
+    this.linkedMembers = new Set(active.flatMap(({from, to}) => [from, to]));
+    if (this.agents) this.updateDestinations(this.clock.getElapsedTime());
   }
-  moveTo(obj, spot, instant) {
-    if (obj.spot?.key === spot.key) return;
-    if (instant || !obj.spot || this.reducedMotion) {
-      obj.path = [];
-      obj.pos.set(spot.x, spot.y, spot.z);
-      obj.yaw = obj.targetYaw = spot.yaw;
-    } else obj.path = obj.path.concat(route(obj.spot, spot));
-    obj.spot = spot;
+  updateDestinations(t) {
+    const previous = new Map();
+    for (const [id, obj] of this.characters) previous.set(id, obj.destination);
+    const targets = chooseSpots(
+      this.agents,
+      previous,
+      a =>
+        a.status === 'resting' &&
+        !a.officeActivity &&
+        !this.characters.get(a.id).offline &&
+        !this.linkedMembers.has(a.id)
+    );
+    for (const [i, a] of this.agents.entries()) {
+      const obj = this.characters.get(a.id),
+        goal = targets.get(a.id);
+      if (goal.key === obj.destination?.key) continue;
+      obj.destination = goal;
+      // A brief pause filters transient 'resting' heartbeats between work steps.
+      // A real task or a seat change always takes effect in the current frame.
+      const leavingDesk = this.embedded && goal.kind !== 'desk' && obj.spot.kind === 'desk' && !obj.trip;
+      obj.leaveAt = leavingDesk ? t + 4 + i * 0.38 : t;
+      if (this.reducedMotion) this.place(obj, goal);
+    }
+    this.dispatch(t);
+  }
+  place(obj, spot) {
+    obj.spot = obj.destination = spot;
+    obj.trip = null;
+    obj.pose = atSpot(spot);
+    obj.pos.set(spot.x, spot.y, spot.z);
+    obj.yaw = obj.targetYaw = spot.yaw;
+    obj.walked = 0;
+    obj.trackZ = 0;
+  }
+  dispatch(t) {
+    const ready = [],
+      ongoing = [];
+    for (const obj of this.characters.values()) {
+      if (obj.spot.key === obj.destination.key || t < obj.leaveAt) {
+        if (obj.trip) ongoing.push(obj.trip);
+        continue;
+      }
+      if (obj.pose.dock?.key === obj.destination.key && obj.pose.fraction === 1) this.place(obj, obj.destination);
+      else ready.push(obj);
+    }
+    if (!ready.length) return;
+    const trips = planTrips(
+      ready.map(obj => ({start: obj.pose, goal: obj.destination})),
+      ongoing
+    );
+    ready.forEach((obj, i) => {
+      obj.spot = obj.destination;
+      obj.trip = trips[i];
+    });
   }
   hop(id) {
     const obj = this.characters.get(id);
@@ -1708,11 +2002,11 @@ export class OfficeScene {
       const lit = [...this.workstations.values()].some(
         s => s.present && Math.abs(s.desk.x - pod.x) < 2.5 && Math.abs(s.desk.z - pod.z) < 2
       );
-      pod.light.intensity = this.night && lit ? 26 : 0;
+      pod.light.intensity = this.night && lit ? 12 : 0;
       pod.light.visible = this.night;
     }
     this.glow.emissiveIntensity = this.night ? 2.4 : 0;
-    this.loungeLight.intensity = this.night ? 18 : 0;
+    this.loungeLight.intensity = this.night ? 10 : 0;
     this.loungeLight.visible = this.night;
   }
 
@@ -1721,6 +2015,18 @@ export class OfficeScene {
       h = this.container.clientHeight;
     if (!w || !h) return;
     for (const label of this.labels.children) label.labelWidth = 0;
+    this.labelKey = null;
+    const dock = document.getElementById('camera-dock')?.getBoundingClientRect();
+    const stage = this.container.getBoundingClientRect();
+    this.dockBox =
+      dock && dock.top < stage.bottom
+        ? {
+            x: dock.left - stage.left + dock.width / 2,
+            y: dock.bottom - stage.top,
+            width: dock.width + 4,
+            height: dock.height + 4
+          }
+        : null;
     this.renderer.setSize(w, h, false);
     Object.assign(this.camera, cameraFrame(w, h, this.insets.frame));
     this.camera.updateProjectionMatrix();
@@ -1778,6 +2084,7 @@ export class OfficeScene {
     this.controls.touches.ONE = pan ? THREE.TOUCH.PAN : THREE.TOUCH.ROTATE;
   }
   select(id) {
+    this.selectedId = id;
     for (const [key, o] of this.characters) {
       o.ring.visible = key === id;
       // A selected label can be wider (compact stages show its name), so measure it again.
@@ -1787,12 +2094,18 @@ export class OfficeScene {
   }
   setNight(night) {
     this.night = night;
+    this.guide.material.color.set(night ? '#7bffdb' : '#00685e');
     this.ground.material.opacity = night ? 0.34 : 0.13;
-    this.hemi.intensity = night ? 1.4 : 2.2;
-    this.sun.intensity = night ? 1.4 : 3.1;
-    this.sun.color.set(night ? '#e8d6ba' : '#fff5dd');
-    this.fill.intensity = night ? 2 : 0.9;
-    this.fill.color.set(night ? '#94a4e4' : '#e2eeff');
+    this.hemi.intensity = night ? 0.74 : 1.82;
+    this.hemi.color.set(night ? '#97b7ff' : '#fffaf2');
+    this.hemi.groundColor.set(night ? '#867e98' : '#e2ccbb');
+    this.sun.intensity = night ? 0.68 : 2.45;
+    this.sun.color.set(night ? '#a0baff' : '#fff1db');
+    this.fill.intensity = night ? 1.25 : 1.02;
+    this.fill.color.set(night ? '#92aaff' : '#dcecff');
+    this.pools.visible = night;
+    this.glass.color.set(night ? '#3e79b7' : '#92d8ec');
+    this.glass.opacity = night ? 0.38 : 0.23;
     this.links.setNight(night);
     this.refreshLights();
   }
@@ -1881,13 +2194,22 @@ export class OfficeScene {
       const p = this.labelAnchor.set(x, y, z).project(this.camera);
       return [(p.x * 0.5 + 0.5) * w, (-p.y * 0.5 + 0.5) * h, p.z];
     };
+    const keepClear = this.dockBox ? [this.dockBox] : [];
+    const unit = (w * this.camera.zoom) / (this.camera.right - this.camera.left);
     const add = (label, position, lift, priority, tipLift = lift) => {
       index++;
-      const [x, y, z] = project(position.x, position.y + lift, position.z);
-      if (z > 1 || z < -1 || x < 10 || x > w - 10 || y < labelTop || y > h - labelBottom) {
+      const [x, rawY, z] = project(position.x, position.y + lift, position.z);
+      const person = tipLift !== lift;
+      // In a true plan view world-space height projects to almost zero. Keep
+      // the tag clear of the head silhouette even when the camera is overhead.
+      const center = person ? project(position.x, position.y + 1, position.z)[1] : rawY;
+      const radius = person ? Math.max(4, unit * 0.4) : 0;
+      const y = person ? Math.min(rawY, center - radius - 4) : rawY;
+      if (z > 1 || z < -1 || x < 10 || x > w - 10 || center < labelTop - 12 || y > h - labelBottom) {
         setVisible(label, false);
         return;
       }
+      if (person) keepClear.push({x, y: center + radius, width: radius * 2, height: radius * 2});
       if (!label.labelWidth) {
         // Measure both forms: the full label, and the collapsed one of a label that can fold
         // up when crowded (a resting member's dot, a working member's label without its step).
@@ -1903,12 +2225,23 @@ export class OfficeScene {
         }
         label.classList.toggle('collapsed', collapsed);
       }
-      const [tipX, tipY] = tipLift === lift ? [x, y] : project(position.x, position.y + tipLift, position.z),
+      const [tipX, tipY] = person ? [x, center - radius] : [x, y],
         width = label.labelWidth,
         height = label.labelHeight,
         compact = priority < 10 ? label.labelCompact : null;
-      items.push({label, x: Math.round(x), y: Math.round(y), z, width, height, priority, compact, tipX, tipY});
-      key += `|${index}:${Math.round(x)},${Math.round(y)},${width},${height},${priority}`;
+      items.push({
+        label,
+        x: Math.round(x),
+        y: Math.max(labelTop, Math.round(y)),
+        z,
+        width,
+        height,
+        priority,
+        compact,
+        tipX,
+        tipY
+      });
+      key += `|${index}:${label.dataset.agentId || ''},${Math.round(x)},${Math.round(y)},${Math.round(center)},${width},${height},${priority}`;
     };
     for (const obj of this.characters.values())
       add(obj.label, obj.group.position, 1.72, obj.wasSelected ? 10 : obj.labelPriority, 1.42);
@@ -1916,11 +2249,12 @@ export class OfficeScene {
       if (spot.follow) spot.position.set(spot.follow.position.x, 1.45, spot.follow.position.z);
       add(spot.label, spot.position, 0, -1);
     }
+    this.drawFlowGuides(project, unit);
     if (key === this.labelKey) return;
     this.labelKey = key;
     let lines = '',
       tips = '';
-    for (const item of placeLabels(items, {width: w, top: labelTop, bottom: h - labelBottom})) {
+    for (const item of placeLabels(items, {width: w, top: labelTop, bottom: h - labelBottom, keepClear})) {
       const label = item.label;
       setVisible(label, !item.hidden);
       if (item.hidden) continue;
@@ -1961,120 +2295,155 @@ export class OfficeScene {
     }
   }
 
-  walk(obj, dt) {
-    let budget = WALK_SPEED * dt;
-    while (budget > 0 && obj.path.length) {
-      const d = this.step.copy(obj.path[0]).sub(obj.pos),
-        dist = d.length();
-      if (Math.hypot(d.x, d.z) > 0.02) obj.targetYaw = Math.atan2(d.x, d.z);
-      if (dist <= budget) {
-        obj.pos.copy(obj.path.shift());
-        budget -= dist;
-      } else {
-        obj.pos.addScaledVector(d, budget / dist);
-        budget = 0;
-      }
+  drawFlowGuides(project, unit) {
+    const paths = {};
+    const headOffset = project(0, 0, 0)[1] - project(0, 0.35, 0)[1];
+    this.links.visitCurves(({kind}, curve) => {
+      const shape = flowPath(
+        ...curve.map(p => {
+          const [x, y] = project(p.x, p.y, p.z);
+          return {x, y};
+        }),
+        unit * 0.43,
+        headOffset
+      );
+      if (!shape) return;
+      const target = (paths[kind] ??= {line: '', arrow: ''});
+      target.line += shape.line;
+      target.arrow += shape.arrow;
+    });
+    for (const {kind, path, tip} of this.flowGuides) {
+      const {line = '', arrow = ''} = paths[kind] || {};
+      if (path.getAttribute('d') !== line) path.setAttribute('d', line);
+      if (tip.getAttribute('d') !== arrow) tip.setAttribute('d', arrow);
     }
-    if (!obj.path.length) obj.targetYaw = obj.spot.yaw;
+  }
+  drawWalkGuide() {
+    const obj = this.characters.get(this.selectedId);
+    const steps = obj?.trip && !this.reducedMotion ? remainingSteps(obj.trip, obj.pose) : [];
+    this.guide.visible = steps.length > 0;
+    if (!steps.length) return;
+    this.guide.count = steps.length;
+    for (const [i, {x, z}] of steps.entries()) {
+      const scale = i === 0 ? 1.68 : 1;
+      this.guide.setMatrixAt(i, this.guideMatrix.makeScale(scale, 1, scale).setPosition(x, surfaceY(x, z) + 0.015, z));
+    }
+    this.guide.instanceMatrix.needsUpdate = true;
+  }
+  walk(obj, dt) {
+    const trip = obj.trip;
+    trip.elapsed += dt;
+    if (trip.elapsed >= trip.duration + trip.delay) {
+      obj.trip = null;
+      obj.pose = atSpot(obj.spot);
+    } else obj.pose = sampleTrip(trip, trip.elapsed);
+    const {x, y, z, yaw} = obj.pose;
+    obj.walked += Math.hypot(x - obj.pos.x, z - obj.pos.z);
+    obj.pos.set(x, y, z);
+    obj.targetYaw = yaw;
   }
   animateCharacter(obj, t, dt, idle) {
-    if (obj.path.length) this.walk(obj, dt);
-    obj.yaw += turn(obj.yaw, obj.targetYaw) * Math.min(1, dt * 9);
+    if (obj.trip) this.walk(obj, dt);
+    obj.yaw += turn(obj.yaw, obj.targetYaw) * (1 - Math.exp(-dt * 13));
     obj.group.position.copy(obj.pos);
     obj.group.rotation.y = obj.yaw;
-    const walking = obj.path.length > 0,
-      kind = obj.spot?.kind;
-    let y = 0,
-      rz = 0,
-      ry = 0,
-      armL = 0,
-      armR = 0,
-      breathe = 1;
-    if (walking) {
-      obj.walkPhase += dt * 11;
-      y = Math.abs(Math.sin(obj.walkPhase)) * 0.07;
-      armL = Math.sin(obj.walkPhase) * 0.7;
-      armR = -armL;
-      rz = Math.sin(obj.walkPhase) * 0.04;
-    } else if (idle) {
-      y = Math.sin(t * 1.8 + obj.phase) * 0.018;
-      rz = Math.sin(t * 0.8 + obj.phase) * 0.025;
-      if (kind === 'desk' && obj.status === 'working') armR = Math.sin(t * 5 + obj.phase) * 0.15;
-      if (obj.status === 'thinking') ry = Math.sin(t * 0.7 + obj.phase) * 0.3;
-      if (kind === 'sofa') {
-        y = 0;
-        rz = 0.07 * Math.sign(obj.spot.x - 7);
-        breathe = 1 + Math.sin(t * 1.3 + obj.phase) * 0.02;
-      }
-      if (kind === 'stool') ry = Math.sin(t * 1.1 + obj.phase) * 0.18;
+    const {sit, stride, dock} = obj.pose;
+    const floor = surfaceY(obj.pos.x, obj.pos.z);
+    obj.group.position.y += (floor + 0.003 - FLOOR_Y) * (1 - sit);
+    if (obj.trip || obj.spot.kind !== 'pingpong') {
+      obj.trackZ *= Math.exp(-dt * 12);
+      obj.group.position.z += obj.trackZ;
     }
-    const hop = t - obj.hopAt;
-    let wave = 0;
-    if (hop >= 0 && hop < 0.55 && !this.reducedMotion) {
-      const k = Math.sin((Math.PI * hop) / 0.55);
-      y += k * 0.32;
-      wave = k;
+    const working = dock?.kind === 'desk' && !obj.offline && obj.status === 'working';
+    const thinking = dock?.kind === 'desk' && !obj.offline && obj.status === 'thinking';
+    const clock = t + obj.phase;
+    const gait = stride > 0 ? walkingPose(obj.walked, stride) : null;
+    const step = gait?.swing || 0;
+    const sway = idle && !obj.trip && !obj.offline;
+    const hop = (t - obj.hopAt) / 0.55;
+    const wave = idle && hop > 0 && hop < 1 ? Math.sin(hop * Math.PI) : 0;
+    const typing = working ? sit : 0;
+    const breathe = sway ? Math.sin(clock * 1.9) * 0.012 : 0;
+    obj.ring.position.y = floor + 0.017 - obj.group.position.y;
+    obj.body.position.set(0, (gait?.height || 0) + wave * 0.27, 0.061 * sit);
+    obj.body.scale.y = 1 + breathe;
+    obj.body.rotation.z = step * 0.043 + (sway ? Math.sin(clock * 0.86) * 0.022 : 0);
+    obj.body.rotation.x = typing * 0.046 - 0.063 * sit * (dock?.kind === 'sofa' ? 1 : 0);
+    obj.head.rotation.y = sway
+      ? Math.sin(clock * 0.87) * (thinking ? 0.38 : 0.085)
+      : turn(obj.yaw, obj.targetYaw) * 0.17;
+    obj.head.rotation.x = thinking ? -0.09 : typing * (0.1 + (sway ? 0.04 * Math.cos(clock * 2) : 0));
+    obj.head.rotation.z = thinking && sway ? 0.13 * Math.sin(clock * 1.26) : 0;
+    for (let i = 0; i < 2; i++) {
+      const side = i ? 1 : -1;
+      const tap = sway ? 0.063 * Math.sin(clock * 10 + 2.1 * i) : 0;
+      const swing = step * side;
+      obj.arms[i].rotation.set(
+        -0.15 - swing * 0.64 - sit * 0.54 + typing * (-0.74 + tap),
+        -side * typing * 0.19,
+        side * (0.15 - typing * 0.16) + (i ? wave * 2.26 : 0)
+      );
+      const leg = gait?.legs[i];
+      obj.legs[i].rotation.x = leg?.hip ?? -sit * 1.43;
+      obj.knees[i].rotation.x = leg?.knee ?? sit * 1.06;
+      obj.feet[i].rotation.x = leg?.ankle ?? 0;
     }
-    obj.body.position.y = y;
-    obj.body.rotation.z = rz;
-    obj.body.rotation.y = ry;
-    obj.body.scale.y = breathe;
-    obj.leftArm.rotation.x = armL;
-    obj.rightArm.rotation.x = armR;
-    obj.rightArm.rotation.z = 0.25 + wave * 2.1;
+    if (thinking) obj.rightArm.rotation.x = -1.83 * sit;
+    if (working && wave) obj.rightArm.rotation.x += wave * 1.2;
   }
-  // Two resting agents at the table play a rally; otherwise the ball and paddles wait on it.
+  // Locate the grip from the actual wrist. The rally traverses the net on two
+  // ballistic arcs with a bounce in the receiver's half, then switches hands.
   animatePingPong(dt, idle) {
-    const {x, z, top, paddleX} = PING_PONG,
+    const {x, z, top} = PING_PONG,
       players = this.players;
-    players[0] = players[1] = undefined;
+    players.fill(undefined);
     for (const o of this.characters.values()) {
-      if (o.path.length) continue;
+      if (o.trip) continue;
       if (o.spot?.key === REST_SPOTS[0].key) players[0] = o;
-      else if (o.spot?.key === REST_SPOTS[1].key) players[1] = o;
+      if (o.spot?.key === REST_SPOTS[1].key) players[1] = o;
     }
-    if (!players[0] || !players[1] || this.reducedMotion) {
-      this.ball.position.set(x - 0.45, top + 0.045, z + 0.35);
-      this.paddles.forEach((p, i) => {
-        const hand = players[i];
-        if (hand) {
-          p.position.set(paddleX[i], 0.95, z);
-          p.rotation.set(0, 0, 0);
-        } else {
-          p.position.set(x + (i ? 0.6 : -0.6), top + 0.015, z + (i ? -0.35 : 0.35));
-          p.rotation.set(0, i ? -0.5 : 0.5, Math.PI / 2);
-        }
-      });
+    const live = idle && players[0] && players[1];
+    this.rallyTime = live ? this.rallyTime + dt : 0;
+    const cycle = this.rallyTime / 0.94,
+      n = Math.floor(cycle),
+      u = cycle - n;
+    const side = n % 2;
+    const lane = k => z + Math.sin(k * 2.3) * 0.22 + (k % 2 ? 0.18 : -0.18);
+    this.paddles.forEach((p, i) => {
+      const obj = players[i];
+      if (!obj) {
+        p.position.set(x + (i ? 0.6 : -0.6), top + 0.024, z + (i ? -0.35 : 0.35));
+        p.rotation.set(0, i ? -0.5 : 0.5, Math.PI / 2);
+        return;
+      }
+      const swing = live ? (side === i ? 1 - smooth(0, 0.27, u) : smooth(0.73, 1, u)) : 0;
+      obj.rightArm.rotation.set(-1.34 - swing * 0.41, -0.29, 0);
+      obj.leftArm.rotation.x = -0.64 + swing * 0.21;
+      obj.head.rotation.y = (i ? 1 : -1) * 0.23 * Math.cos(u * Math.PI + n * Math.PI);
+      const track = side === i ? lane(n) : THREE.MathUtils.lerp(lane(n - 1), lane(n + 1), smooth(0, 0.7, u));
+      const offset = live ? track - z + (i ? -0.168 : 0.168) : 0;
+      obj.trackZ += (offset - obj.trackZ) * (idle ? 1 - Math.exp(-dt * 16) : 1);
+      obj.group.position.z = obj.pos.z + obj.trackZ;
+      obj.rightArm.localToWorld(p.position.set(0, -0.366, 0.098));
+      p.position.y += 0.17;
+      p.rotation.set(0, (i ? 1 : -1) * swing * 0.29, 0);
+    });
+    if (!live) {
+      this.ball.position.set(x - 0.29, top + 0.045, z + 0.34);
       return;
     }
-    if (idle) this.rallyTime += dt;
-    const T = 1.05,
-      n = Math.floor(this.rallyTime / T),
-      u = this.rallyTime / T - n,
-      fromSide = n % 2,
-      toSide = 1 - fromSide;
-    const lane = k => z + Math.sin(k * 2.3) * 0.32,
-      zFrom = lane(n),
-      zTo = lane(n + 1);
-    const bx = paddleX[fromSide] + (paddleX[toSide] - paddleX[fromSide]) * u,
-      land = 0.72;
+    const land = 0.69,
+      first = u < land,
+      f = first ? u / land : (u - land) / (1 - land);
+    const bounce = top + 0.045,
+      hit = 1.155;
     const by =
-      u < land
-        ? 1 + (top + 0.045 - 1) * (u / land) + 0.34 * Math.sin((Math.PI * u) / land)
-        : top +
-          0.045 +
-          (1 - top - 0.045) * ((u - land) / (1 - land)) +
-          0.2 * Math.sin((Math.PI * (u - land)) / (1 - land));
-    this.ball.position.set(bx, by, zFrom + (zTo - zFrom) * u);
-    players.forEach((obj, i) => {
-      const receiving = i === toSide,
-        swing = receiving ? smooth(0.78, 1, u) : 1 - smooth(0, 0.22, u),
-        pz = receiving ? lane(n - 1) + (zTo - lane(n - 1)) * smooth(0, 0.7, u) : zFrom;
-      this.paddles[i].position.set(paddleX[i], 0.95, pz);
-      this.paddles[i].rotation.set(0, (i ? 1 : -1) * swing * 0.7, 0);
-      obj.group.position.z = pz;
-      obj.rightArm.rotation.x = -swing * 0.9;
-    });
+      THREE.MathUtils.lerp(first ? hit : bounce, first ? bounce : hit, f) + (first ? 1.25 : 0.255) * f * (1 - f);
+    this.ball.position.set(
+      THREE.MathUtils.lerp(PING_PONG.paddleX[side], PING_PONG.paddleX[1 - side], u),
+      by,
+      THREE.MathUtils.lerp(lane(n), lane(n + 1), u)
+    );
   }
   animateCat(t, dt) {
     const cat = this.cat,
@@ -2089,7 +2458,8 @@ export class OfficeScene {
         dz = tz - cat.position.z,
         dist = Math.hypot(dx, dz),
         stride = 0.8 * dt;
-      if (dist > 0.001) state.yaw = Math.atan2(-dz, dx);
+      if (dist > 0.001) state.yaw = Math.atan2(dx, dz);
+      state.steps += Math.min(dist, stride) * 12;
       if (dist <= stride) {
         cat.position.x = tx;
         cat.position.z = tz;
@@ -2101,11 +2471,29 @@ export class OfficeScene {
         cat.position.z += (dz / dist) * stride;
       }
     }
-    cat.rotation.y += turn(cat.rotation.y, state.yaw) * Math.min(1, dt * 6);
-    this.catBody.position.y = !resting ? Math.abs(Math.sin(t * 9)) * 0.035 : 0;
-    this.catBody.scale.y =
-      petAge < 3 ? 1 + Math.sin(petAge * Math.PI) * 0.12 : sleeping ? 0.86 + Math.sin(t * 1.6) * 0.025 : 1;
-    this.catTail.rotation.y = Math.sin(t * (resting ? 1.6 : 4)) * (sleeping ? 0.08 : 0.35);
+    const settling = sleeping && petAge > 3;
+    state.rest += ((settling ? 1 : 0) - state.rest) * (1 - Math.exp(-dt * 4.6));
+    const rest = state.rest;
+    const step = resting ? 0 : Math.sin(state.steps);
+    cat.position.y =
+      surfaceY(cat.position.x, cat.position.z) +
+      0.003 +
+      0.199 * (1 - smooth(0.2, 0.7, Math.hypot(cat.position.x - LOUNGE.catBed.x, cat.position.z - LOUNGE.catBed.z)));
+    cat.rotation.y += turn(cat.rotation.y, sleeping ? 0.35 : state.yaw) * (1 - Math.exp(-dt * 8));
+    this.catBody.position.y = Math.abs(step) * 0.026;
+    this.catBody.scale.y = 1 - rest * 0.19 + Math.sin(t * 2.2) * 0.016;
+    this.catFeet.forEach((leg, i) => (leg.rotation.x = (i === 0 || i === 3 ? 1 : -1) * step * 0.617));
+    this.catHead.rotation.set(
+      0.25 * rest - (petAge < 3 ? 0.21 : 0),
+      -0.75 * rest + 0.12 * Math.sin(t * 1.54),
+      0.18 * rest
+    );
+    this.catHead.position.y = 0.47 - 0.105 * rest;
+    this.catTail.rotation.set(
+      0.26 - 1.57 * rest,
+      Math.sin(t * (resting ? 1.6 : 4)) * (0.4 - 0.3 * rest) - rest * 1.89,
+      0
+    );
   }
   animateVacuum(t, dt) {
     if (this.reducedMotion) return;
@@ -2125,6 +2513,7 @@ export class OfficeScene {
       v.position.x += (dx / dist) * stride;
       v.position.z += (dz / dist) * stride;
     }
+    v.position.y = surfaceY(v.position.x, v.position.z);
     const spin = t - state.spinAt,
       heading = Math.atan2(dx, dz);
     v.rotation.y =
@@ -2135,6 +2524,7 @@ export class OfficeScene {
   }
   // Stars when someone finishes a task, hearts when the cat is petted.
   burst(origin, kind) {
+    if (this.reducedMotion) return;
     const glyph = kind === 'heart' ? '♥' : '★',
       colors = kind === 'heart' ? ['#e58a8f', '#f0a3a0'] : ['#e6c46a', '#f0a868', '#a9c99a', '#93b8bc'];
     const pieces = Array.from({length: kind === 'heart' ? 6 : 10}, (_, i) => {
@@ -2176,7 +2566,7 @@ export class OfficeScene {
   animateBursts(t) {
     this.bursts = this.bursts.filter(b => {
       const age = t - b.born;
-      if (age > b.life) {
+      if (this.reducedMotion || age > b.life) {
         b.pieces.forEach(p => this.scene.remove(p.sprite));
         return false;
       }
@@ -2190,6 +2580,18 @@ export class OfficeScene {
     });
   }
 
+  drawFootShadows() {
+    const shadows = this.footShadows;
+    shadows.count = 0;
+    const add = ({x, z}, width, depth, y = surfaceY(x, z) + 0.008) => {
+      this.shadowMatrix.makeScale(width, 1, depth).setPosition(x, y, z);
+      shadows.setMatrixAt(shadows.count++, this.shadowMatrix);
+    };
+    for (const o of this.characters.values()) if (o.pose.sit < 0.5) add(o.group.position, 0.97, 0.76);
+    add(this.cat.position, 0.97, 0.85, this.cat.position.y + 0.009);
+    add(this.vacuum.position, 0.86, 0.86);
+    shadows.instanceMatrix.needsUpdate = true;
+  }
   animate() {
     if (document.hidden || !this.onScreen || this.container.clientWidth === 0) return;
     // The office is meant to stay open all day. Idle motion is gentle, so half the display's
@@ -2213,11 +2615,14 @@ export class OfficeScene {
       if (p === 1) this.cameraAnimation = null;
     }
     const idle = !this.reducedMotion;
+    this.dispatch(t);
     for (const obj of this.characters.values()) this.animateCharacter(obj, t, dt, idle);
+    this.drawWalkGuide();
     this.animatePingPong(dt, idle);
     this.links.update(this.reducedMotion ? 0 : dt, id => this.characters.get(id)?.group.position || null);
     this.animateCat(t, dt);
     this.animateVacuum(t, dt);
+    this.drawFootShadows();
     this.animateBursts(t);
     for (const s of this.spaceTargets) {
       const age = t - s.pulseAt;
@@ -2228,7 +2633,11 @@ export class OfficeScene {
     }
     if (idle)
       for (const station of this.workstations.values())
-        if (station.screen.mode !== 'off' && t - station.screen.drawnAt > station.screen.every)
+        if (
+          station.screen.mode !== 'off' &&
+          station.screen.mode !== 'empty' &&
+          t - station.screen.drawnAt > station.screen.every
+        )
           this.drawScreen(station.screen, t);
     if (!this.reducedMotion) {
       this.trees.forEach((tree, i) => (tree.rotation.z = Math.sin(t * 0.6 + i * 1.3) * 0.02));
@@ -2240,6 +2649,7 @@ export class OfficeScene {
     this.clockHands.minute.rotation.z = (-minutes / 60) * Math.PI * 2;
     this.clockHands.second.rotation.z = (-(now.getSeconds() + now.getMilliseconds() / 1000) / 60) * Math.PI * 2;
     this.controls.update();
+    this.camera.updateMatrixWorld();
     this.layoutLabels();
     const coffeeAge = t - (this.effects.coffee ?? -100),
       partyAge = t - (this.effects.celebrate ?? -100);

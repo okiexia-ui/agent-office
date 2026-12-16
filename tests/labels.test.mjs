@@ -138,3 +138,20 @@ test('Anchors above or below the free band are not shown', () => {
   placeLabels(items, {width: 300, top: 60, bottom: 200});
   assert.ok(items.every(item => item.hidden));
 });
+
+test('projected heads and the zoom dock remain clear without modifying their bounds', () => {
+  const items = [
+    {id: 'a', x: 155, y: 140, width: 95, height: 24},
+    {id: 'b', x: 303, y: 170, width: 57, height: 22}
+  ];
+  const keepClear = [
+    {x: 140, y: 139, width: 22, height: 22},
+    {x: 261, y: 181, width: 158, height: 38}
+  ];
+  const fixed = structuredClone(keepClear);
+  const band = {width: 353, top: 28, bottom: 180, keepClear};
+  placeLabels(items, band);
+  assert.equal(assertClear(items, band).length, 2);
+  for (const item of items) assert.ok(keepClear.every(box => !overlaps(item, box)));
+  assert.deepEqual(keepClear, fixed);
+});

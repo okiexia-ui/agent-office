@@ -4,7 +4,7 @@ export const CAMERA_LIMITS = {minZoom: 0.5, maxZoom: 3.2, minPolar: 0.08, maxPol
 export const CAMERA_PRESETS = {
   overview: {pos: [15, 19, 19], target: [0, 0.6, 0], zoom: 1},
   work: {pos: [10, 16, 17], target: [-3.6, 0.7, 0], zoom: 1.55},
-  lounge: {pos: [14, 12, 15], target: [7.4, 0.6, -0.5], zoom: 2.15},
+  lounge: {pos: [14, 12, 15], target: [7.4, 0.9, 0], zoom: 1.91},
   top: {pos: [0, 25, 0.01], target: [0, 0, 0], zoom: 1.05}
 };
 
