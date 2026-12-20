@@ -1,5 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {lstat, mkdir, readdir, realpath, readFile, rename, writeFile} from 'node:fs/promises';
+import {constants} from 'node:fs';
+import {link, lstat, mkdir, open, readdir, realpath, rename, unlink, writeFile} from 'node:fs/promises';
 import path from 'node:path';
 
 // Metadata snapshot includes source, installed dependencies and untracked files. ctimeNs is
@@ -44,21 +45,41 @@ export async function projectFingerprint(root, officeDir) {
 }
 
 export function projectEvidenceStore(dir) {
+  function filename(id) {
+    if (typeof id !== 'string' || !/^[\w-]{1,200}$/.test(id)) throw Error('无效的项目回执编号。');
+    return path.join(dir, id + '.json');
+  }
+  async function write(id, receipt, exclusive) {
+    const file = filename(id);
+    await mkdir(dir, {recursive: true, mode: 0o700});
+    const temp = file + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temp, JSON.stringify(receipt), {mode: 0o600, flag: 'wx', flush: true});
+      // Publish an immutable record only if another caller hasn't already won.
+      // Readers must never observe a partial baseline or a half-written verdict.
+      if (exclusive) await link(temp, file);
+      else await rename(temp, file);
+    } finally {
+      await unlink(temp).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+    }
+  }
   return {
     async read(id) {
+      let file;
       try {
-        return JSON.parse(await readFile(path.join(dir, id + '.json'), 'utf8'));
+        file = await open(filename(id), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | constants.O_NONBLOCK);
+        if (!(await file.stat()).isFile()) throw Error('项目回执文件无效。');
+        return JSON.parse(await file.readFile('utf8'));
       } catch (error) {
         if (error.code === 'ENOENT') return null;
         throw error;
+      } finally {
+        await file?.close();
       }
     },
-    async save(id, receipt) {
-      await mkdir(dir, {recursive: true, mode: 0o700});
-      const file = path.join(dir, id + '.json'),
-        temp = file + '.' + randomUUID() + '.tmp';
-      await writeFile(temp, JSON.stringify(receipt), {mode: 0o600, flag: 'wx'});
-      await rename(temp, file);
-    }
+    save: (id, receipt) => write(id, receipt, false),
+    create: (id, receipt) => write(id, receipt, true)
   };
 }

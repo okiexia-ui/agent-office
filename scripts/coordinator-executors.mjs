@@ -5,6 +5,8 @@ import path from 'node:path';
 import {findClaude, generateClaude} from './project-harness.mjs';
 import {findCodex, runCodex} from './project-codex.mjs';
 import {findAgy, generateAgy, agyModel} from './project-agy.mjs';
+import {projectFingerprint} from './project-evidence.mjs';
+import {beginWorktreeExecution, recordWorktreeExecution, worktreeAttempt} from './project-worktrees.mjs';
 import {projectOperation} from './pi-documents.mjs';
 import {generatePi} from './pi-process.mjs';
 import {generateApiProject, stripThinking} from './studio-provider.mjs';
@@ -36,6 +38,7 @@ function errorWithUsage(error, usage = 0, estimated = false) {
   wrapped.usage = usage;
   wrapped.usageEstimated = estimated;
   if (Number.isInteger(error?.status)) wrapped.status = error.status;
+  if (error?.confirmation) wrapped.confirmation = true;
   return wrapped;
 }
 
@@ -176,6 +179,9 @@ export function createProjectTaskExecutor({validateFolder, generateProject, temp
   return {
     async execute({
       goal,
+      goalId,
+      dir,
+      worktree,
       task,
       member,
       dependencies = [],
@@ -232,8 +238,13 @@ export function createProjectTaskExecutor({validateFolder, generateProject, temp
 
       const runGenerator = typeof generateProject === 'function' ? generateProject : defaultGenerateProject;
       const estimatedInput = Math.max(1, Math.ceil(Buffer.byteLength(instructions + '\n' + prompt) / 3));
+      let context, before;
 
       try {
+        if (worktree) {
+          context = worktreeAttempt({dir, worktree, goalId, task, project_path, project_identity});
+          before = await beginWorktreeExecution(context);
+        }
         const rawReply = await runGenerator(prompt, {
           signal,
           project: {projectPath: folder.projectPath, identity: folder.identity, journal},
@@ -255,6 +266,18 @@ export function createProjectTaskExecutor({validateFolder, generateProject, temp
 
         // Seal the journal before reading changes so no stray tool write can race.
         await fs.writeFile(path.join(journal, 'closed'), '');
+        const totalUsage = reported
+          ? inputTokens + outputTokens
+          : Math.min(limit, estimatedInput + Math.max(1, Math.ceil(Buffer.byteLength(parsed.content) / 3)));
+        if (reported && totalUsage > limit) {
+          throw errorWithUsage(new Error('模型服务报告的 token 超出请求限额，无法继续。'), totalUsage, false);
+        }
+        const modelKey = key || member?.modelKey || '';
+        if (context) {
+          const summary = bounded(parsed.content.trim(), MAX_SUMMARY_CHARS);
+          const value = await recordWorktreeExecution(context, {summary, usage: totalUsage, modelKey});
+          return {value, usage: totalUsage, modelKey};
+        }
         const journalEntries = await fs.readdir(journal);
         let changes = [];
         if (journalEntries.includes('run.lock') || journalEntries.some(name => name.endsWith('.change'))) {
@@ -271,20 +294,16 @@ export function createProjectTaskExecutor({validateFolder, generateProject, temp
         const activity = await readActivity(journal);
         const artifact = formatProjectArtifact({reply: parsed.content, activity, changes});
 
-        const totalUsage = reported
-          ? inputTokens + outputTokens
-          : Math.min(limit, estimatedInput + Math.max(1, Math.ceil(Buffer.byteLength(parsed.content) / 3)));
-        if (reported && totalUsage > limit) {
-          throw errorWithUsage(new Error('模型服务报告的 token 超出请求限额，无法继续。'), totalUsage, false);
-        }
-        return {
-          value: artifact,
-          usage: totalUsage,
-          modelKey: key || member?.modelKey || ''
-        };
+        return {value: artifact, usage: totalUsage, modelKey};
       } catch (error) {
+        const used = reported ? inputTokens + outputTokens : before || !worktree ? Math.min(limit, estimatedInput) : 0;
+        if (before && before !== (await projectFingerprint(project_path))) {
+          const summary = '执行中断，工作树已有改动，请先核对文件。';
+          await fs.writeFile(path.join(journal, 'closed'), '').catch(() => {});
+          await recordWorktreeExecution(context, {summary, usage: used, interrupted: true}).catch(() => {});
+          throw Object.assign(errorWithUsage(Error(summary), used, !reported), {confirmation: true});
+        }
         if (Number.isSafeInteger(error?.usage)) throw error;
-        const used = reported ? inputTokens + outputTokens : Math.min(limit, estimatedInput);
         throw errorWithUsage(error, used, !reported);
       } finally {
         await fs.rm(journal, {recursive: true, force: true}).catch(() => {});
