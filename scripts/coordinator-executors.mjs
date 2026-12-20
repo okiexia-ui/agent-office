@@ -296,12 +296,18 @@ export function createProjectTaskExecutor({validateFolder, generateProject, temp
 
         return {value: artifact, usage: totalUsage, modelKey};
       } catch (error) {
-        const used = reported ? inputTokens + outputTokens : before || !worktree ? Math.min(limit, estimatedInput) : 0;
+        const estimate = worktree && !before ? 0 : Math.min(limit, estimatedInput);
+        const used = reported ? inputTokens + outputTokens : estimate;
         if (before && before !== (await projectFingerprint(project_path))) {
           const summary = '执行中断，工作树已有改动，请先核对文件。';
-          await fs.writeFile(path.join(journal, 'closed'), '').catch(() => {});
-          await recordWorktreeExecution(context, {summary, usage: used, interrupted: true}).catch(() => {});
-          throw Object.assign(errorWithUsage(Error(summary), used, !reported), {confirmation: true});
+          let message = summary;
+          try {
+            await fs.writeFile(path.join(journal, 'closed'), '');
+            await recordWorktreeExecution(context, {summary, usage: used, interrupted: true});
+          } catch {
+            message += '无法验证或保存中断回执。';
+          }
+          throw Object.assign(errorWithUsage(Error(message), used, !reported), {confirmation: true});
         }
         if (Number.isSafeInteger(error?.usage)) throw error;
         throw errorWithUsage(error, used, !reported);

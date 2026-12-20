@@ -12,6 +12,7 @@
 //    diff, files, summary, artifact, usage, modelKey, checks, review}. files lists relative
 //   paths. checks is null or {passed, reason, exitCode}, review is null or
 //   {reviewer, passed, reason}. Recovery requires current AND a non-null artifact.
+// The remaining exports are internal helpers for the project executor and checker.
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -97,14 +98,18 @@ async function repository(root, {validateFolder, commonDir} = {}) {
   // Reject an empty .git in a subdirectory before Git can discover its parent.
   // A second commondir redirection would also bypass the workspace check.
   await metadata(path.join(gitDir, 'HEAD'));
-  if (await exists(path.join(commonDir, 'commondir'))) throw uncertain('Git 仓库元数据越界。');
+  if (await optionalStat(path.join(commonDir, 'commondir'))) throw uncertain('Git 仓库元数据越界。');
   await directory(path.join(commonDir, 'objects'));
+  for (const file of [path.join(commonDir, 'config'), path.join(gitDir, 'config.worktree')]) {
+    const stat = await optionalStat(file);
+    if (stat && !stat.isFile()) throw uncertain('Git 仓库配置文件已被替换。');
+  }
   const admin = path.join(commonDir, 'worktrees');
-  if (await exists(admin)) await directory(admin);
+  if (await optionalStat(admin)) await directory(admin);
   return {gitDir, gitIdentity, commonDir, commonIdentity};
 }
 
-async function exists(file) {
+async function optionalStat(file) {
   return fs.lstat(file).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   });
@@ -137,6 +142,8 @@ async function git(cwd, args, {signal, index} = {}) {
     'submodule.recurse=false',
     '-c',
     'core.sparseCheckout=false',
+    '-c',
+    'core.quotePath=false',
     '-c',
     'gc.auto=0'
   ];
@@ -191,8 +198,13 @@ async function verifyTree(store, worktree) {
     treePath(source, task) !== worktree.projectPath
   )
     throw uncertain('找不到匹配的工作树登记记录，无法核对任务与基线。');
+  await directory(path.dirname(source.projectPath), source.parentIdentity);
   await directory(source.projectPath, source.identity);
   await directory(source.repo.commonDir, source.repo.commonIdentity);
+  if (source.repo.gitDir !== source.repo.commonDir) {
+    const linked = await repository(source.projectPath, {commonDir: source.repo.commonDir});
+    if (!isDeepStrictEqual(linked, source.repo)) throw uncertain('原项目工作树已被替换。');
+  }
   await directory(worktree.projectPath, worktree.identity);
   const repo = await repository(worktree.projectPath, {commonDir: source.repo.commonDir});
   if (!isDeepStrictEqual(saved.repo, repo) || (await metadata(path.join(repo.gitDir, 'HEAD'))) !== worktree.baseCommit)
@@ -213,8 +225,10 @@ export async function ensureProjectWorktree({dir, goalId, taskId, projectPath, i
   const store = await storeFor(dir);
   const expected = {goalId, projectPath, identity, parentIdentity, repo};
   let source = await store.read(goal);
+  let saved = await store.read(task);
+  if (saved && !source) throw uncertain('已登记工作树缺少原始基线，请核对回执。');
+  if (!saved) await safeConfig(projectPath, signal);
   if (!source) {
-    await safeConfig(projectPath, signal);
     const baseCommit = (await git(projectPath, ['rev-parse', '--verify', 'HEAD^{commit}'], {signal})).trim();
     if (!commitPattern.test(baseCommit)) throw Error('项目缺少可用的 Git 基线提交。');
     source = await createOnce(store, goal, {...expected, baseCommit});
@@ -223,9 +237,7 @@ export async function ensureProjectWorktree({dir, goalId, taskId, projectPath, i
   if (!isDeepStrictEqual(binding, expected) || !commitPattern.test(baseCommit))
     throw uncertain('目标绑定的 Git 仓库或目录已被替换。');
   const target = treePath(source, task);
-  let saved = await store.read(task);
   if (!saved) {
-    await safeConfig(projectPath, signal);
     await directory(parent, parentIdentity);
     signal?.throwIfAborted();
     try {
@@ -236,6 +248,8 @@ export async function ensureProjectWorktree({dir, goalId, taskId, projectPath, i
     }
     const treeIdentity = await authorized(target, validateFolder);
     await directory(projectPath, identity);
+    if (!isDeepStrictEqual(await repository(projectPath, {validateFolder}), repo))
+      throw uncertain('创建工作树期间原 Git 仓库已被替换。');
     await git(projectPath, ['worktree', 'add', '--detach', target, baseCommit], {signal});
     await authorized(target, validateFolder, treeIdentity);
     const treeRepo = await repository(target, {commonDir: repo.commonDir});
@@ -260,6 +274,10 @@ export function worktreeAttempt({dir, worktree, goalId, task, project_path, proj
   )
     throw uncertain('执行或检查目录与本次工作树不匹配。');
   return {dir, worktree, attempt: task.attempts};
+}
+
+export async function assertWorktreeDirectory({projectPath, identity}) {
+  await directory(projectPath, identity);
 }
 
 async function attemptStore({dir, worktree, attempt}) {
@@ -328,7 +346,7 @@ export async function recordWorktreeExecution(context, {summary, usage, modelKey
     ? null
     : full.length <= 85000
       ? full
-      : full.slice(0, 84950) + '\n… 差异显示已截断，完整内容保存在本次任务回执中。';
+      : full.slice(0, 84950).replace(/[\uD800-\uDBFF]$/, '') + '\n… 差异显示已截断，完整内容保存在本次任务回执中。';
   const execution = {...worktree, attempt, snapshot, diff, files, summary, artifact, usage, modelKey};
   await store.create(run, execution);
   return artifact;
@@ -341,26 +359,36 @@ export async function readWorktreeEvidence(context) {
   if (!execution) return null;
   if (execution.attempt !== attempt || Object.keys(worktree).some(k => execution[k] !== worktree[k]))
     throw uncertain('工作树与执行回执不匹配。');
-  const checks = await store.read(run + '-checks');
-  const review = await store.read(run + '-review');
+  const binding = {...worktree, attempt, snapshot: execution.snapshot};
+  async function decision(stage) {
+    const saved = await store.read(run + '-' + stage);
+    if (!saved) return null;
+    if (saved.stage !== stage || !isDeepStrictEqual(saved.binding, binding))
+      throw uncertain('验收回执与本次任务或文件快照不匹配。');
+    return saved.result;
+  }
+  const checks = await decision('checks');
+  const review = await decision('review');
+  if (review && !checks?.passed) throw uncertain('评审回执缺少对应的程序检查记录。');
   const snapshot = await projectFingerprint(worktree.projectPath);
   const current = !!snapshot && snapshot === execution.snapshot;
   return {...execution, current, checks, review};
 }
 
-async function verdict(context, stage, decision) {
-  if (typeof decision.passed !== 'boolean' || typeof decision.reason !== 'string' || !decision.reason.trim())
+async function verdict(context, snapshot, stage, result) {
+  if (typeof result.passed !== 'boolean' || typeof result.reason !== 'string' || !result.reason.trim())
     throw Error('工作树验收需要明确结果和理由。');
   const {store, run} = await attemptStore(context);
-  const saved = await createOnce(store, run + '-' + stage, decision);
-  if (!isDeepStrictEqual(saved, decision)) throw uncertain('这次任务已有不同的验收记录，请核对回执。');
+  const record = {stage, binding: {...context.worktree, attempt: context.attempt, snapshot}, result};
+  const saved = await createOnce(store, run + '-' + stage, record);
+  if (!isDeepStrictEqual(saved, record)) throw uncertain('这次任务已有不同的验收记录，请核对回执。');
 }
 
 export async function recordWorktreeChecks(context, result) {
   const receipt = await readWorktreeEvidence(context);
   if (!receipt?.artifact) throw uncertain('缺少工作树执行回执。');
   const checks = receipt.current ? result : {...result, passed: false, reason: '检查期间工作树已变化，请重新核对。'};
-  await verdict(context, 'checks', checks);
+  await verdict(context, receipt.snapshot, 'checks', checks);
   if (!receipt.current) throw uncertain(checks.reason);
   return checks;
 }
@@ -368,9 +396,10 @@ export async function recordWorktreeChecks(context, result) {
 export async function recordWorktreeReview({dir, worktree, attempt, reviewer, passed, reason}) {
   const context = {dir, worktree, attempt};
   const receipt = await readWorktreeEvidence(context);
-  if (!receipt?.current || !receipt.checks?.passed) throw uncertain('工作树已变化或缺少通过的检查回执。');
+  if (!receipt?.current || !receipt.checks?.passed || receipt.checks.exitCode !== 0)
+    throw uncertain('工作树已变化或缺少通过的检查回执。');
   if (typeof reviewer !== 'string' || !reviewer.trim()) throw Error('工作树验收缺少审核成员。');
   const review = {reviewer, passed, reason};
-  await verdict(context, 'review', review);
+  await verdict(context, receipt.snapshot, 'review', review);
   return {...receipt, review};
 }

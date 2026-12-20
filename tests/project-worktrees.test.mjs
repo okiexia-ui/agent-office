@@ -352,3 +352,153 @@ test('a worktree check must match its artifact, goal, directory and actual numer
   assert.equal(verdict.exitCode, null);
   assert.equal((await item.read()).checks.passed, false);
 });
+
+test('same-length rewrites invalidate an approved attempt and swapped verdicts cannot be reused', async t => {
+  const f = await fixture(t);
+  const tree = await f.tree();
+  const first = attempt(f, tree);
+  const file = path.join(tree.projectPath, 'notes');
+  await first.execute(async () => '保留现有说明');
+  await first.check(async () => passed);
+  await first.review(true, '已检查说明');
+  const {atime, mtime} = await fs.stat(file);
+  await fs.writeFile(file, 'modified\n');
+  await fs.utimes(file, atime, mtime);
+  const previous = await first.read();
+  assert.equal(previous.review.passed, true);
+  assert.equal(previous.current, false);
+  await assert.rejects(
+    first.check(() => assert.fail()),
+    {confirmation: true}
+  );
+  const second = attempt(f, tree, 2);
+  await second.execute(async () => '说明已更新');
+  await second.check(async () => passed);
+  await second.review(false, '说明仍需修改');
+  const dir = path.join(f.dir, 'worktrees');
+  const names = await fs.readdir(dir);
+  const review = n =>
+    path.join(
+      dir,
+      names.find(name => name.endsWith('-' + n + '-review.json'))
+    );
+  await fs.copyFile(review(1), review(2));
+  await assert.rejects(second.read(), /不匹配/);
+});
+
+test('a repository already checked out in an authorized linked tree can be used without sharing changes', async t => {
+  const f = await fixture(t);
+  const original = await f.tree();
+  await fs.writeFile(path.join(original.projectPath, 'notes'), 'private draft');
+  const linked = await f.tree('linked', {goalId: 'another', ...(await f.options.validateFolder(original.projectPath))});
+  assert.equal(linked.baseCommit, f.baseCommit);
+  assert.equal(await fs.readFile(path.join(linked.projectPath, 'notes'), 'utf8'), 'original\n');
+  const item = attempt(f, linked);
+  await item.execute(async () => '基线不包含未提交草稿');
+  await fs.unlink(path.join(original.projectPath, '.git'));
+  await assert.rejects(item.read(), /Git/);
+});
+
+test('a symlink escaping a worktree or a replacement between checks stops further use', async t => {
+  const f = await fixture(t);
+  const tree = await f.tree();
+  const item = attempt(f, tree);
+  const escape = path.join(tree.projectPath, 'unsafe');
+  await fs.symlink(f.projectPath, escape);
+  await assert.rejects(
+    item.execute(() => assert.fail()),
+    {confirmation: true}
+  );
+  await fs.unlink(escape);
+  const url = 'https://example.org/check';
+  item.input.task.checks.unshift({type: 'link', url});
+  await item.execute(async () => '已检查 ' + url);
+  let calls = 0;
+  await assert.rejects(
+    checkCoordinatorArtifact(
+      item.input,
+      async () => {
+        await fs.rename(tree.projectPath, tree.projectPath + '-moved');
+        await fs.mkdir(tree.projectPath);
+      },
+      undefined,
+      {
+        runProjectTest: () => {
+          calls++;
+          return passed;
+        }
+      }
+    ),
+    {confirmation: true}
+  );
+  assert.equal(calls, 0);
+});
+
+test('worktree receipt records the exit code from a stubbed project test runner', async t => {
+  const f = await fixture(t);
+  const item = attempt(f, await f.tree());
+  await item.execute(async ({projectPath}) => {
+    await fs.writeFile(path.join(projectPath, 'package.json'), JSON.stringify({scripts: {test: 'test-fixture'}}));
+    return '增加测试入口';
+  });
+  let launched;
+  const sessions = await openProjectSessions({
+    dir: path.join(f.root, 'office', 'runner'),
+    workspaceRoot: f.workspaceRoot,
+    unattendedRunner: async () => ({
+      sandboxed: true,
+      launch({project, onExit}) {
+        launched = project;
+        onExit(23);
+        return {signal() {}};
+      }
+    })
+  });
+  t.after(() => sessions.close());
+  const result = await item.check((folder, signal) => sessions.runProjectTest(folder, signal));
+  assert.equal(launched, item.input.worktree.projectPath);
+  assert.equal(result.passed, false);
+  assert.equal(result.exitCode, 23);
+  assert.deepEqual((await item.read()).checks, result);
+});
+
+test('a single receipt includes staged, unstaged, deleted and new files without staging them', async t => {
+  const f = await fixture(t);
+  const tree = await f.tree();
+  const item = attempt(f, tree);
+  let status, staged;
+  const readStatus = () => git(tree.projectPath, 'status', '--porcelain');
+  const readStaged = () => git(tree.projectPath, 'diff', '--cached');
+  await item.execute(async ({projectPath}) => {
+    await fs.writeFile(path.join(projectPath, 'notes'), 'staged\n');
+    await git(projectPath, 'add', 'notes');
+    await fs.appendFile(path.join(projectPath, 'notes'), 'unstaged\n');
+    await fs.unlink(path.join(projectPath, 'search.js'));
+    await fs.writeFile(path.join(projectPath, '示例 文件'), 'new\n');
+    status = await readStatus();
+    staged = await readStaged();
+    return '整理说明与示例';
+  });
+  const receipt = await item.read();
+  assert.deepEqual(receipt.files, ['notes', 'search.js', '示例 文件']);
+  assert.match(receipt.diff, /\+staged\n\+unstaged/);
+  assert.match(receipt.diff, /deleted file mode/);
+  assert.match(receipt.diff, /示例 文件/);
+  assert.equal(await readStatus(), status);
+  assert.equal(await readStaged(), staged);
+});
+
+test('ordinary project execution keeps the journal artifact and original check result shape', async t => {
+  const f = await fixture(t);
+  const item = attempt(f, await f.tree());
+  delete item.input.worktree;
+  const result = await item.execute(async ({projectPath: root, identity, journal}) => {
+    await projectOperation({root, identity, journal, operation: 'write', path: 'new.txt', text: 'plain project'});
+    return '普通任务';
+  });
+  assert.match(result.value, /已验证的文件操作/);
+  assert.match(result.value, /\+plain project/);
+  assert.equal(await item.read(), null);
+  const verdict = await item.check(async () => ({passed: true, reason: '旧版结果'}));
+  assert.deepEqual(verdict, {passed: true, reason: '1 项程序检查通过。旧版结果'});
+});

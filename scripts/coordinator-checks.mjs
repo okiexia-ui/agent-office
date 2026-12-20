@@ -5,7 +5,12 @@ import {request} from 'node:https';
 import {isIP} from 'node:net';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {readWorktreeEvidence, recordWorktreeChecks, worktreeAttempt} from './project-worktrees.mjs';
+import {
+  assertWorktreeDirectory,
+  readWorktreeEvidence,
+  recordWorktreeChecks,
+  worktreeAttempt
+} from './project-worktrees.mjs';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 
@@ -230,7 +235,7 @@ export async function checkCoordinatorArtifact(
 }
 
 async function measureChecks(
-  {task, artifact, signal, projectPath, project_path},
+  {task, artifact, signal, projectPath, project_path, worktree},
   verifyLink,
   projectTest,
   projectHelpers,
@@ -243,6 +248,12 @@ async function measureChecks(
     try {
       signal?.throwIfAborted();
       validateCoordinatorCheck(check);
+      // A preceding check may have awaited network I/O or run project code.
+      if (worktree && ['file_exists', 'file_contains', 'auto_project_test'].includes(check.type)) {
+        await assertWorktreeDirectory(worktree);
+        if (check.path?.split('/').some(name => normalizeCase(name) === '.git'))
+          throw new Error('工作树检查不能读取 Git 元数据。');
+      }
       if (check.type === 'contains' && !artifact.includes(check.value)) throw new Error('缺少指定文本。');
       if (check.type === 'json' || check.type === 'json_equals') {
         let value;
