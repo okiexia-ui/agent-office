@@ -5,6 +5,12 @@ import {request} from 'node:https';
 import {isIP} from 'node:net';
 import path from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
+import {
+  assertWorktreeDirectory,
+  readWorktreeEvidence,
+  recordWorktreeChecks,
+  worktreeAttempt
+} from './project-worktrees.mjs';
 
 const MAX_FILE_BYTES = 1024 * 1024;
 
@@ -210,17 +216,44 @@ export async function checkCoordinatorLink(source, signal, {resolveHost = lookup
 }
 
 export async function checkCoordinatorArtifact(
-  {task, artifact, signal, projectPath},
+  input,
   verifyLink = checkCoordinatorLink,
   projectTest,
   projectHelpers = null
 ) {
+  const context = input.worktree && worktreeAttempt(input);
+  if (context) {
+    const receipt = await readWorktreeEvidence(context);
+    if (!receipt?.current || !receipt.artifact || receipt.artifact !== input.artifact)
+      throw Object.assign(Error('工作树或交付内容已变化，无法核对执行回执。'), {confirmation: true});
+    if (receipt.checks) return receipt.checks;
+  }
+  const test = context ? {exitCode: null} : null;
+  const result = await measureChecks(input, verifyLink, projectTest, projectHelpers, test);
+  if (!context) return result;
+  return recordWorktreeChecks(context, {...result, ...test});
+}
+
+async function measureChecks(
+  {task, artifact, signal, projectPath, project_path, worktree},
+  verifyLink,
+  projectTest,
+  projectHelpers,
+  test
+) {
+  projectPath ??= project_path;
   const measured = [];
   const checks = task.checks || [];
   for (const [index, check] of checks.entries()) {
     try {
       signal?.throwIfAborted();
       validateCoordinatorCheck(check);
+      // A preceding check may have awaited network I/O or run project code.
+      if (worktree && ['file_exists', 'file_contains', 'auto_project_test'].includes(check.type)) {
+        await assertWorktreeDirectory(worktree);
+        if (check.path?.split('/').some(name => normalizeCase(name) === '.git'))
+          throw new Error('工作树检查不能读取 Git 元数据。');
+      }
       if (check.type === 'contains' && !artifact.includes(check.value)) throw new Error('缺少指定文本。');
       if (check.type === 'json' || check.type === 'json_equals') {
         let value;
@@ -260,6 +293,10 @@ export async function checkCoordinatorArtifact(
           throw new Error('当前目标未绑定项目目录，无法运行自动项目测试。');
         if (typeof projectHelpers?.runProjectTest !== 'function') throw new Error('当前办公室无法自动运行项目测试。');
         const result = await projectHelpers.runProjectTest(projectPath, signal);
+        if (test) {
+          test.exitCode = Number.isSafeInteger(result?.exitCode) ? result.exitCode : null;
+          if (result?.passed === true && test.exitCode !== 0) throw new Error('自动项目测试缺少成功退出码。');
+        }
         if (result?.passed !== true) throw new Error(result?.reason || '自动项目测试未通过。');
         if (result.reason) measured.push(result.reason);
       }
