@@ -1,4 +1,5 @@
-import {WORKFLOW_TEMPLATES, applyWorkflowTemplate} from './workflow-templates.js';
+import {WORKFLOW_TEMPLATES, applyWorkflowTemplate, workflowRequest} from './workflow-templates.js';
+import {tenderFiles, tenderItems, tenderItemText, tenderPlanWarning, tenderReviewNote, tenderSource} from './tender.js';
 
 const endpoint = '/api/coordinator/goals';
 const states = {
@@ -58,6 +59,30 @@ function button(label, action) {
   item.type = 'button';
   item.addEventListener('click', action);
   return item;
+}
+function goalTitle(goal) {
+  if (goal.template_id !== 'tender') return goal.goal;
+  return '招标整理 · ' + tenderSource(goal.goal).split('\n', 1)[0].slice(0, 60);
+}
+function tenderDownloads(goal, items) {
+  const section = node('section', null, 'coordinator-delivery');
+  section.append(node('h4', '招标交付文件'), node('p', '根据原文摘录和人工确认整理。邮件未发送。', 'coordinator-meta'));
+  for (const {name, text} of tenderFiles(items)) {
+    const preview = details('tender:' + name, '预览' + name);
+    preview.append(node('pre', text));
+    const download = button('下载' + name, () => {
+      const url = URL.createObjectURL(new Blob([text + '\n'], {type: 'text/plain;charset=utf-8'}));
+      const link = node('a');
+      link.href = url;
+      link.download = name + '-' + goal.id + '-v' + goal.plan_version + '.txt';
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    });
+    section.append(preview, download);
+  }
+  return section;
 }
 function badge(status) {
   const span = node('span', states[status] || status, 'coordinator-status');
@@ -194,6 +219,9 @@ export function createCoordinatorPanel(api, initialId = '') {
   const newGoal = get('new');
   const projectField = form.querySelector('.coordinator-project-field');
   const projectInput = form.elements.project_path;
+  const projectLabel = projectField?.querySelector('label');
+  const optionalLabel = projectLabel?.textContent;
+  const projectPlaceholder = projectInput?.placeholder;
   const pickFolder = get('pick-folder');
   const workspaceHint = get('workspace-hint');
   const submit = form.querySelector('button[type="submit"]');
@@ -213,13 +241,14 @@ export function createCoordinatorPanel(api, initialId = '') {
     chip.setAttribute('aria-pressed', String(tpl.id === selectedTemplate));
     chip.onclick = () => {
       if (busy) return;
+      if (tpl.id === 'tender' && selectedTemplate === tpl.id) return form.elements.goal.focus();
       const applied = applyWorkflowTemplate(tpl.id, {
         goal: form.elements.goal.value,
         token_budget: Number(form.elements.token_budget.value)
       });
       selectedTemplate = applied.template.id;
       syncTemplateState(applied);
-      form.elements.goal.value = applied.goal;
+      form.elements.goal.value = applied.goal + (selectedTemplate === 'tender' ? '\n\n' : '');
       form.elements.token_budget.value = String(applied.token_budget);
       if (applied.needsProject && projectInput && !projectInput.value.trim()) projectInput.focus();
       else form.elements.goal.focus();
@@ -234,6 +263,14 @@ export function createCoordinatorPanel(api, initialId = '') {
     templateHint.textContent = hintText;
     templateHint.hidden = !hintText;
     projectField?.classList.toggle('is-recommended', Boolean(applied?.needsProject));
+    const parallel = selectedTemplate === 'parallel-code';
+    if (projectField) projectField.hidden = selectedTemplate === 'tender';
+    if (projectInput) {
+      projectInput.required = parallel;
+      projectInput.placeholder = parallel ? '请选择工作区内的 Git 项目目录' : projectPlaceholder;
+    }
+    if (projectLabel) projectLabel.textContent = parallel ? '绑定 Git 项目目录（必填）' : optionalLabel;
+    form.elements.goal.rows = selectedTemplate === 'tender' ? 6 : 2;
   }
   form.prepend(templateBar, templateHint);
   // Explains why 生成计划 is unavailable; the goal text stays editable so a draft is never lost.
@@ -280,12 +317,63 @@ export function createCoordinatorPanel(api, initialId = '') {
     p.hidden = !text;
   }
   const memberName = id => members.find(m => m.id === id)?.name || id;
+  function tenderChecklist(goal, items, onEdit) {
+    const box = node('section', null, 'coordinator-graph');
+    const source = details('tender:source', '查看完整招标摘录');
+    source.append(node('pre', tenderSource(goal.goal)));
+    box.append(node('h4', '招标核对清单'), source);
+    if (goal.status === 'awaiting_approval' && items.some(item => item.answer)) {
+      box.append(node('p', '请核对下方验收标准是否包含人工确认的内容。如有遗漏，请退回修改。', 'coordinator-reason'));
+    }
+    const editable = ['awaiting_approval', 'awaiting_acceptance', 'needs_attention'].includes(goal.status);
+    const fields = new Map();
+    const list = node('ol');
+    for (const item of items) {
+      const row = node('li');
+      row.append(node('pre', tenderItemText(item)));
+      if (editable && item.issue) {
+        const label = node('label', '补充确认 · ' + item.label);
+        const input = node('textarea');
+        input.rows = 2;
+        input.maxLength = 2000;
+        input.value = item.answer;
+        input.placeholder = '填写核实结果和依据，留空保持待确认';
+        fields.set(item, input);
+        label.append(input);
+        row.append(label);
+      }
+      list.append(row);
+    }
+    box.append(list);
+    if (fields.size) {
+      const info = node('p', '可分次补齐。提交后需重新批准计划，由团队独立复核。', 'coordinator-meta');
+      const submit = button('确认补充并提交复核', () => {
+        const values = Object.fromEntries([...fields].map(([item, input]) => [item.label, input.value]));
+        try {
+          void change(goal, 'reject', tenderReviewNote(items, values));
+        } catch (err) {
+          message('action-error', err.message);
+        }
+      });
+      submit.className = 'coordinator-primary';
+      submit.hidden = true;
+      list.oninput = () => {
+        const dirty = [...fields].some(([item, input]) => item.answer !== input.value.trim());
+        submit.hidden = !dirty;
+        onEdit(dirty);
+      };
+      box.append(info, submit);
+    }
+    return box;
+  }
   function actions(goal) {
     const area = node('div', null, 'coordinator-actions');
     const initial = goal.status === 'awaiting_approval';
     const final = goal.status === 'awaiting_acceptance';
     if (!initial && !final && goal.status !== 'needs_attention') return area;
-    if (initial || final) {
+    const warning = initial && goal.template_id === 'tender' && tenderPlanWarning(goal.tasks);
+    if (warning) area.append(node('p', warning, 'coordinator-reason'));
+    else if (initial || final) {
       const accept = button(
         initial ? '批准计划并执行' : '验收并交付',
         () => void change(goal, initial ? 'approve' : 'accept')
@@ -322,7 +410,7 @@ export function createCoordinatorPanel(api, initialId = '') {
   }
   function goalContent(g) {
     const header = node('header', null, 'coordinator-goal-head');
-    header.append(node('h3', g.goal), badge(g.status));
+    header.append(node('h3', goalTitle(g)), badge(g.status));
     const out = [
       header,
       node(
@@ -343,11 +431,16 @@ export function createCoordinatorPanel(api, initialId = '') {
       pill.append(node('span', '绑定项目'), node('code', shortPath(g.project_path)));
       out.push(pill);
       if (g.status === 'awaiting_approval') {
+        const project = '「' + shortPath(g.project_path) + '」';
         const warn = node(
           'p',
-          '批准后，计划中的项目任务将有权在已授权目录「' +
-            shortPath(g.project_path) +
-            '」内修改文件并运行测试，请先核对任务图与检查规则。',
+          g.template_id === 'parallel-code'
+            ? '批准后，团队将在' +
+                project +
+                '的独立 Git 工作树内修改文件并运行测试。请分别核对差异和评审意见，冲突由你裁决，不自动合并。'
+            : '批准后，计划中的项目任务将有权在已授权目录' +
+                project +
+                '内修改文件并运行测试，请先核对任务图与检查规则。',
           'coordinator-approval-warn'
         );
         warn.title = g.project_path;
@@ -356,9 +449,24 @@ export function createCoordinatorPanel(api, initialId = '') {
       }
     }
     if (g.reason) out.push(node('p', g.reason, 'coordinator-reason'));
+    const controls = actions(g);
+    const final = ['awaiting_acceptance', 'delivered'].includes(g.status);
+    const items = g.template_id === 'tender' ? tenderItems(g) : null;
+    const downloads = items && final ? tenderDownloads(g, items) : null;
+    let delivery;
+    if (items) {
+      out.push(
+        tenderChecklist(g, items, dirty => {
+          // Unsaved answers belong to a new review, never to the current delivery.
+          controls.hidden = dirty;
+          if (downloads) downloads.hidden = dirty;
+          if (delivery) delivery.hidden = dirty;
+        })
+      );
+    }
     if (g.tasks.length) out.push(graph(g.tasks, memberName));
-    if (['awaiting_acceptance', 'delivered'].includes(g.status)) {
-      const delivery = node('section', null, 'coordinator-delivery');
+    if (final) {
+      delivery = node('section', null, 'coordinator-delivery');
       const next = new Set(g.tasks.flatMap(t => t.depends_on));
       delivery.append(node('h4', '最终交付物'));
       for (const t of g.tasks.filter(t => !next.has(t.id))) {
@@ -369,8 +477,9 @@ export function createCoordinatorPanel(api, initialId = '') {
       link.download = '';
       delivery.append(link);
       out.push(delivery);
+      if (downloads) out.push(downloads);
     }
-    out.push(actions(g));
+    out.push(controls);
     if (g.history?.length) {
       const log = details('history', '运行记录（' + g.history.length + '）');
       const events = node('ol');
@@ -393,7 +502,9 @@ export function createCoordinatorPanel(api, initialId = '') {
     }
     const sig = JSON.stringify(goals.map(g => [g.id, g.goal, g.status]));
     if (picker.dataset.signature !== sig) {
-      picker.replaceChildren(...goals.map(g => new Option(g.goal + ' · ' + (states[g.status] || g.status), g.id)));
+      picker.replaceChildren(
+        ...goals.map(g => new Option(goalTitle(g) + ' · ' + (states[g.status] || g.status), g.id))
+      );
       picker.dataset.signature = sig;
     }
     get('select').hidden = !goals.length;
@@ -514,17 +625,21 @@ export function createCoordinatorPanel(api, initialId = '') {
       token_budget = Number(form.elements.token_budget.value),
       project_path = form.elements.project_path?.value.trim() || '';
     if (busy || blocked() || !goal || !form.reportValidity()) return;
-    const signature = JSON.stringify([goal, token_budget, project_path]);
+    let request;
+    try {
+      request = workflowRequest(selectedTemplate, {goal, token_budget, project_path});
+    } catch (err) {
+      message('action-error', err.message);
+      if (selectedTemplate === 'parallel-code') projectInput?.focus();
+      else form.elements.goal.focus();
+      return;
+    }
+    const signature = JSON.stringify(request);
     if (createDraft?.signature !== signature) createDraft = {signature, request_id: crypto.randomUUID()};
     setBusy(true);
     readSequence++;
     try {
-      const data = await api(endpoint, {
-        goal,
-        token_budget,
-        request_id: createDraft.request_id,
-        ...(project_path ? {project_path} : {})
-      });
+      const data = await api(endpoint, {...request, request_id: createDraft.request_id});
       selected = data.goal.id;
       createDraft = null;
       rejectDraft = null;

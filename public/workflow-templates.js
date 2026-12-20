@@ -1,3 +1,5 @@
+import {TENDER_GOAL, tenderSource} from './tender.js';
+
 export const WORKFLOW_TEMPLATES = Object.freeze([
   Object.freeze({
     id: 'free',
@@ -34,6 +36,24 @@ export const WORKFLOW_TEMPLATES = Object.freeze([
     token_budget: 48000,
     needsProject: false,
     hint: '可直接把提交记录或变更要点粘贴到目标描述中。'
+  }),
+  Object.freeze({
+    id: 'tender',
+    name: '招标整理',
+    summary: '对照原文核对截止时间、资格和缺件，整理清单、待确认项和邮件草稿',
+    goal: TENDER_GOAL,
+    token_budget: 64000,
+    needsProject: false,
+    hint: '请在目标下方粘贴招标原文，每行一条，例如「第 2 页 投标截止时间为 2027 年 3 月 5 日 10:00」。未标页码时按摘录行号定位。邮件只起草，不发送。'
+  }),
+  Object.freeze({
+    id: 'parallel-code',
+    name: '并行编程',
+    summary: '用独立 Git 工作树并行修改和补测试，分别保留差异和评审记录',
+    goal: '请在两个独立 Git 工作树中并行完成代码修复与回归测试，分别提交变更说明、代码差异、测试退出码和独立评审意见。遇到冲突请我裁决，不自动合并。',
+    token_budget: 96000,
+    needsProject: true,
+    hint: '请补充要修复的问题和预期行为，并选择工作区内的 Git 项目目录。'
   })
 ]);
 
@@ -51,4 +71,23 @@ export function applyWorkflowTemplate(templateId, currentDraft = {}) {
     needsProject: template.needsProject,
     hint: template.hint
   };
+}
+
+// Only the two routed workflows need a template ID. Keep the original four requests unchanged.
+export function workflowRequest(templateId, {goal, token_budget, project_path}) {
+  const request = {goal: goal.trim(), token_budget: Number(token_budget)};
+  if (templateId === 'tender') {
+    const source = tenderSource(request.goal);
+    if (!source) throw Error('请粘贴招标原文摘录。');
+    request.goal = TENDER_GOAL + '\n\n' + source;
+    if (request.goal.length > 8000) throw Error('目标与招标摘录合计不能超过 8000 个字符，请精简原文。');
+    return {...request, template_id: templateId};
+  }
+  const project = project_path?.trim();
+  if (templateId === 'parallel-code') {
+    if (!project) throw Error('并行编程需要选择 Git 项目目录。');
+    request.template_id = templateId;
+  }
+  if (project) request.project_path = project;
+  return request;
 }
