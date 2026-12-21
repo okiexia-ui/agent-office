@@ -21,8 +21,19 @@ export function quotaProvider(value) {
   return null;
 }
 
-function overlaps(a, b) {
-  return a && b && (a === b || a.startsWith(b + path.sep) || b.startsWith(a + path.sep));
+const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+
+export function directoryKey(directory) {
+  const resolved = path.resolve(directory);
+  return caseInsensitive ? resolved.normalize().toLowerCase() : resolved;
+}
+
+export function overlaps(a, b) {
+  if (!a || !b) return false;
+  const left = directoryKey(a),
+    right = directoryKey(b);
+  const inside = (child, parent) => child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+  return left === right || inside(left, right) || inside(right, left);
 }
 
 // One instance per local office. The app already holds the exclusive runner lock.
@@ -80,10 +91,14 @@ export function openOfficeScheduler({
       directory: spec.directory || null
     };
     if (row) {
+      // A queued Coordinator operation from an older version may lack a directory.
+      if (pending(row) && !row.directory && dispatch.directory && !updateBoard)
+        return save({...row, directory: dispatch.directory});
       if (
         updateBoard &&
         pending(row) &&
         (row.traceId !== dispatch.traceId ||
+          row.directory !== dispatch.directory ||
           row.resource !== dispatch.resource ||
           row.heavy !== dispatch.heavy ||
           JSON.stringify([row.owner, row.priority, row.providers, row.dependencies]) !==
@@ -130,7 +145,9 @@ export function openOfficeScheduler({
   }
   function pump() {
     if (closed) return;
-    const active = [...rows.values()].filter(r => r.status === 'active');
+    // An expired executor may still be unwinding after abort. Do not hand its
+    // directory to a new writer until the old callback has actually exited.
+    const active = [...rows.values()].filter(r => r.status === 'active' || live.has(r.key));
     const candidates = [...waiting.keys()]
       .map(key => rows.get(key))
       .filter(Boolean)
@@ -257,6 +274,7 @@ export function openOfficeScheduler({
     } finally {
       clearInterval(heartbeat);
       live.delete(row.key);
+      queueMicrotask(pump);
     }
   }
   async function recoverEvidence(key, leaseId, proof) {

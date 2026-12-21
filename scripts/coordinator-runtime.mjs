@@ -185,12 +185,21 @@ export function createCoordinatorRuntime({
     if (!person) throw errorWithUsage(new Error('计划所用的成员或模型已变更或不可用。'));
     if (kind === 'review' && person.key === args.task.execution_model)
       throw errorWithUsage(new Error('执行和验收需要不同模型。'));
-    const system = {plan: planning, execute: execution, review: reviewing}[kind];
+    let system = {plan: planning, execute: execution, review: reviewing}[kind];
+    if (kind === 'plan' && args.template_id === 'parallel-code') {
+      system +=
+        '\nPlan exactly two independent project tasks (mode "project", depends_on [], outward false). Prefer two different project-capable members. Split the requested changes and regression coverage across disjoint files. Both start from the same Git commit in separate detached worktrees, so each task must be testable without the other task’s changes. Include auto_project_test on both tasks. Never merge or push.';
+    }
+    if (args.template_id === 'tender') {
+      system +=
+        '\nUse text tasks only, outward false, and only contains/json/json_equals checks. Preserve source locations, conflicting claims and open questions. Draft the email without sending it. Never invent missing information.';
+    }
     let payload;
     if (kind === 'plan') {
       const liveMembers = await allMembers();
       payload = {
         goal: args.goal,
+        ...(args.template_id && {template_id: args.template_id}),
         budget: args.budget,
         max_tasks: args.max_tasks ?? 32,
         ...(args.project_path ? {project_path: args.project_path} : {}),
@@ -224,6 +233,7 @@ export function createCoordinatorRuntime({
               artifact: args.artifact,
               program_checks: args.checks
             };
+      if (args.template_id === 'tender' && args.revision_note) payload.revision_note = args.revision_note;
     }
     const messages = [
       {role: 'system', content: system},

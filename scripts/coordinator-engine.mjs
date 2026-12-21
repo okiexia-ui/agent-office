@@ -4,7 +4,8 @@ import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import lockfile from 'proper-lockfile';
 import {validateCoordinatorCheck} from './coordinator-checks.mjs';
-import {dispatchOrder} from './office-scheduler.mjs';
+import {directoryKey, dispatchOrder, overlaps} from './office-scheduler.mjs';
+import {ensureProjectWorktree, readWorktreeEvidence, recordWorktreeReview} from './project-worktrees.mjs';
 
 const MAX_BUDGET = 10_000_000;
 const MAX_PLAN_CALLS = 3;
@@ -13,6 +14,8 @@ const MAX_REPLANS = 1;
 export const GOAL_MAX_TASKS = 32;
 export const PRIVATE_CHAT_MAX_TASKS = 5;
 const SOURCES = new Set(['goal', 'private_chat']);
+const TEMPLATES = new Set(['tender', 'parallel-code']);
+const parallelCode = w => w.template_id === 'parallel-code';
 // Actions that reach outside the office. A plan with any of them waits for a person to approve it.
 const OUTWARD_WORDS =
   /推送|发送|删除|部署|付款|支付|\b(?:push(?:es|ed|ing)?|send(?:s|ing)?|sent|delet(?:e|es|ed|ing)|deploy(?:s|ed|ing|ment)?|pay(?:s|ing|ment|ments)?|paid)\b/i;
@@ -33,6 +36,18 @@ const PLAN_FIELDS = [
 
 function invalid(message, status = 400) {
   throw Object.assign(new Error(message), {status, statusCode: status});
+}
+function pendingConfirmation(reason, usage) {
+  return Object.assign(Error('待确认，请核对工作树和本次回执。' + reason), {confirmation: true, usage});
+}
+function operationDirectory(op, input) {
+  if (
+    input.worktree ||
+    (op.kind === 'execute' && input.task?.mode === 'project') ||
+    (op.kind === 'check' && input.task?.checks.some(c => PROJECT_CHECK_TYPES.has(c.type)))
+  )
+    return input.project_path;
+  return null;
 }
 function nonempty(value, label, max) {
   if (typeof value !== 'string' || !value.trim() || value.length > max)
@@ -172,9 +187,25 @@ function available(w) {
   return w.token_budget - w.tokens_used - w.inflight.reduce((n, op) => n + op.limit, 0);
 }
 function currentView(w) {
-  const {inflight, request_id, approved_links, plan_calls, planning_note, project_identity, ...view} = w;
+  const {inflight, request_id, approved_links, plan_calls, planning_note, project_identity, trees, ...view} = w;
+  const result = structuredClone(view);
+  // The existing Markdown download uses the final nodes. Keep the reviewed bytes
+  // intact on disk, and include each tree's actual test and review in that download.
+  if (parallelCode(w)) {
+    for (const task of result.tasks) {
+      const tree = trees?.find(v => v.taskId === task.id);
+      if (tree) task.worktree = {projectPath: tree.projectPath, baseCommit: tree.baseCommit};
+      if (tree && task.status === 'succeeded') {
+        task.artifact += [
+          '\n\n## 验收记录',
+          'npm test 退出码 ' + task.check_result.exitCode,
+          '独立审核 ' + task.reviewer + ' · ' + task.feedback
+        ].join('\n\n');
+      }
+    }
+  }
   return {
-    ...structuredClone(view),
+    ...result,
     project_path: w.project_path ?? null,
     tokens_reserved: inflight.reduce((n, op) => n + op.limit, 0)
   };
@@ -192,6 +223,22 @@ function makePlan(raw, w, members) {
   const specs = new Map();
   for (const item of raw.tasks) {
     const task = graphTask(item, w.source === 'private_chat');
+    if (
+      w.template_id === 'tender' &&
+      (task.mode !== 'text' ||
+        task.outward ||
+        task.checks.some(c => !['contains', 'json', 'json_equals'].includes(c.type)))
+    )
+      invalid('招标整理只生成文本清单和草稿，请移除项目任务、对外操作和外部检查。');
+    if (parallelCode(w)) {
+      if (raw.tasks.length !== 2 || task.mode !== 'project' || task.depends_on.length || task.outward)
+        invalid('并行编程需要两个互不依赖的本地 project 任务，禁止对外操作。');
+      // Make the mandatory test visible in the plan before the user approves it.
+      if (!task.checks.some(c => c.type === 'auto_project_test')) {
+        if (task.checks.length === 16) invalid('并行编程须保留一项自动项目测试。');
+        task.checks.push({type: 'auto_project_test'});
+      }
+    }
     if (specs.has(task.id)) invalid('重复任务 ID ' + task.id);
     specs.set(task.id, task);
   }
@@ -445,8 +492,17 @@ export async function openCoordinator({
     w.reason = '';
     event(w, 'approved', message);
   }
-  const create = async ({goal, token_budget, request_id, project_path, source = 'goal', priority = 'normal'} = {}) => {
+  const create = async ({
+    goal,
+    token_budget,
+    request_id,
+    project_path,
+    template_id = null,
+    source = 'goal',
+    priority = 'normal'
+  } = {}) => {
     goal = nonempty(goal, '目标', 8000);
+    if (template_id !== null && !TEMPLATES.has(template_id)) invalid('未知的目标模板。');
     if (!SOURCES.has(source)) invalid('未知的目标来源。');
     if (!['normal', 'high', 'urgent'].includes(priority)) invalid('优先级无效。');
     integer(token_budget, 'token_budget', MAX_BUDGET);
@@ -459,6 +515,7 @@ export async function openCoordinator({
     }
     let validated = null;
     if (rawProjectPath !== null) {
+      if (template_id === 'tender') invalid('招标整理只接受文本，不绑定项目目录。');
       if (typeof validateProjectPath !== 'function') invalid('当前办公室未启用项目目录绑定。', 409);
       validated = await validateProjectPath(rawProjectPath);
       if (!validated || typeof validated.projectPath !== 'string' || !validated.projectPath.trim())
@@ -466,12 +523,15 @@ export async function openCoordinator({
     }
     const normalizedProjectPath = validated?.projectPath ?? null;
     const projectIdentity = validated?.identity ?? null;
+    if (template_id === 'parallel-code' && (!normalizedProjectPath || !projectIdentity))
+      invalid('并行编程需要绑定已授权的 Git 项目目录。');
     const readiness = coordinatorReadiness(await members());
     return mutate(rows => {
       const prior = request_id && rows.find(w => w.request_id === request_id);
       if (prior) {
         if (
           prior.goal !== goal ||
+          (prior.template_id ?? null) !== template_id ||
           (prior.source ?? 'goal') !== source ||
           prior.token_budget !== token_budget ||
           (prior.project_path ?? null) !== normalizedProjectPath
@@ -485,9 +545,11 @@ export async function openCoordinator({
       const w = {
         id: randomUUID(),
         request_id,
+        template_id,
         priority,
         source,
-        max_tasks: source === 'private_chat' ? PRIVATE_CHAT_MAX_TASKS : GOAL_MAX_TASKS,
+        max_tasks:
+          template_id === 'parallel-code' ? 2 : source === 'private_chat' ? PRIVATE_CHAT_MAX_TASKS : GOAL_MAX_TASKS,
         goal,
         project_path: normalizedProjectPath,
         project_identity: projectIdentity,
@@ -512,8 +574,16 @@ export async function openCoordinator({
       return currentView(w);
     });
   };
-  const act = async (id, {action, note, revision, plan_version} = {}) =>
-    mutate(rows => {
+  const act = async (id, {action, note, revision, plan_version} = {}) => {
+    let problem;
+    if (action === 'accept') {
+      const state = lookup((await load()).workflows, id);
+      if (parallelCode(state) && state.status === 'awaiting_acceptance') {
+        revision ??= state.revision;
+        problem = await deliveryProblem(state);
+      }
+    }
+    return mutate(rows => {
       const w = lookup(rows, id);
       if (w.inflight.length) invalid('仍有模型调用正在结算，请刷新后再操作。', 409);
       if (
@@ -524,6 +594,10 @@ export async function openCoordinator({
       if (action === 'approve' && w.status === 'awaiting_approval') {
         approve(w, '用户批准了第 ' + w.plan_version + ' 版计划。');
       } else if (action === 'accept' && w.status === 'awaiting_acceptance') {
+        if (problem) {
+          attention(w, problem);
+          return currentView(w);
+        }
         w.status = 'delivered';
         event(w, 'delivered', '用户验收通过，已交付。');
       } else if (
@@ -545,10 +619,235 @@ export async function openCoordinator({
       } else invalid('当前状态不能执行该操作。', 409);
       return currentView(w);
     });
+  };
 
-  async function nextBatch(id, roster) {
+  async function prepareTrees(w) {
+    const parent = path.dirname(w.project_path);
+    async function validateFolder(folder) {
+      try {
+        return await validateProjectPath(folder);
+      } catch (error) {
+        if (folder !== parent) throw error;
+        throw Error(
+          '独立工作树要建在项目同级目录。请授权上一级文件夹 ' +
+            parent +
+            '，或改选已授权工作区中的 Git 子目录。' +
+            error.message
+        );
+      }
+    }
+    const trees = [];
+    for (const task of w.tasks) {
+      const tree = await ensureProjectWorktree({
+        dir,
+        goalId: w.id,
+        taskId: task.id,
+        projectPath: w.project_path,
+        identity: w.project_identity,
+        validateFolder,
+        signal
+      });
+      if (
+        tree.goalId !== w.id ||
+        tree.taskId !== task.id ||
+        !tree.baseCommit ||
+        !tree.identity ||
+        !tree.projectPath ||
+        overlaps(tree.projectPath, w.project_path) ||
+        trees.some(
+          t =>
+            t.identity === tree.identity ||
+            overlaps(t.projectPath, tree.projectPath) ||
+            t.baseCommit !== tree.baseCommit
+        )
+      )
+        throw Error('请核对两个独立工作树的目录、任务和 Git 基线。');
+      trees.push(tree);
+    }
+    return trees;
+  }
+
+  async function receipt(worktree, task) {
+    const folder = await validateProjectPath(worktree.projectPath);
+    if (folder.projectPath !== worktree.projectPath || folder.identity !== worktree.identity)
+      throw Error('任务 ' + task.id + ' 的工作树已被替换。');
+    const proof = await readWorktreeEvidence({dir, worktree, attempt: task.attempts});
+    if (
+      proof?.current !== true ||
+      !proof.artifact?.trim() ||
+      proof.goalId !== worktree.goalId ||
+      proof.taskId !== task.id ||
+      proof.attempt !== task.attempts ||
+      proof.projectPath !== worktree.projectPath ||
+      proof.identity !== worktree.identity ||
+      proof.baseCommit !== worktree.baseCommit ||
+      !Array.isArray(proof.files) ||
+      (task.artifact && proof.artifact !== task.artifact) ||
+      (task.execution_model && modelId(proof.modelKey) !== task.execution_model)
+    )
+      throw Error('任务 ' + task.id + ' 的文件或执行回执缺失、已更改或不匹配。');
+    return proof;
+  }
+
+  // The scheduler and coordinator commit separately. A completed write (or test)
+  // may already have a durable receipt even if neither received its response.
+  async function recordedResult(op, result) {
+    const {worktree, task} = op.input;
+    const proof = await receipt(worktree, task);
+    if (op.kind === 'execute') {
+      if (
+        result &&
+        (result.value !== proof.artifact || result.modelKey !== proof.modelKey || result.usage !== proof.usage)
+      )
+        throw Error('执行结果与回执不一致。');
+      if (!proof.modelKey || !Number.isSafeInteger(proof.usage) || proof.usage < 0)
+        throw Error('执行回执缺少模型或用量。');
+      return {value: proof.artifact, modelKey: proof.modelKey, usage: proof.usage};
+    }
+    const {checks, review} = proof;
+    if (typeof checks?.passed !== 'boolean' || (checks.passed && checks.exitCode !== 0))
+      throw Error('缺少有效的本次自动测试回执。');
+    if (op.kind === 'check') {
+      if (
+        result &&
+        (result.passed !== checks.passed ||
+          result.reason !== checks.reason ||
+          (result.exitCode !== undefined && result.exitCode !== checks.exitCode))
+      )
+        throw Error('程序检查结果与回执不一致。');
+      return checks;
+    }
+    if (
+      !checks.passed ||
+      review?.reviewer !== op.member_id ||
+      typeof review.passed !== 'boolean' ||
+      (result && (result.value.passed !== review.passed || result.value.reason.trim() !== review.reason))
+    )
+      throw Error('缺少有效的本次独立审核回执。');
+    return result || {value: review, modelKey: op.modelKey};
+  }
+
+  async function runOperation(op, input, signal) {
+    const fn = {plan, execute, check, review}[op.kind];
+    const args = {...input, operationId: op.id, signal};
+    if (!input.worktree) return fn(args);
+    const {worktree, task} = input;
+    try {
+      if (op.kind !== 'execute') {
+        const proof = await receipt(worktree, task);
+        if (op.kind === 'review' && (!proof.checks?.passed || proof.checks.exitCode !== 0))
+          throw Error('未找到通过的测试回执。');
+      }
+      let result;
+      try {
+        result = await fn({...args, dir});
+      } catch (error) {
+        signal.throwIfAborted();
+        // Never dispatch a second write to find out if the first one landed.
+        if (op.kind === 'review') throw error;
+        try {
+          return await recordedResult(op);
+        } catch (missing) {
+          throw pendingConfirmation(error.message + ' ' + missing.message, error.usage);
+        }
+      }
+      if (op.kind === 'review') {
+        const model = modelId(result.modelKey || op.modelKey);
+        if (
+          !model ||
+          model === modelId(task.execution_model) ||
+          op.member_id === task.agent ||
+          typeof result.value?.passed !== 'boolean'
+        )
+          throw Error('未取得独立审核结论。');
+        await recordWorktreeReview({
+          dir,
+          worktree,
+          attempt: task.attempts,
+          reviewer: op.member_id,
+          passed: result.value.passed,
+          reason: nonempty(result.value.reason, '验收理由', 4000)
+        });
+      }
+      return await recordedResult(op, result);
+    } catch (error) {
+      if (error.confirmation) throw error;
+      throw pendingConfirmation(error.message, error.usage);
+    }
+  }
+
+  async function resumeOperation(op) {
+    const job = scheduler?.get(op.id);
+    const lease = job?.lease || job?.lostLease;
+    try {
+      if (
+        scheduler &&
+        (!job ||
+          job.directory !== op.input.project_path ||
+          (job.status !== 'done' && (!lease || lease.id !== op.leaseId)))
+      )
+        throw Error('中断的任务缺少匹配的执行租约。');
+      const output = await recordedResult(op, job?.output);
+      if (lease) await scheduler.recoverEvidence(op.id, lease.id, {complete: true, receipt: op.id, output});
+      if (scheduler && scheduler.get(op.id)?.status !== 'done') throw Error('无法核对中断任务的执行结果。');
+      return output;
+    } catch (error) {
+      const problem = pendingConfirmation(error.message);
+      if (job?.status === 'active' && job === scheduler.get(op.id) && lease.id === op.leaseId)
+        scheduler.finish(job, 'blocked', {confirmation: true, lostLease: lease, reason: problem.message});
+      throw problem;
+    }
+  }
+
+  async function deliveryProblem(w) {
+    try {
+      const files = [];
+      for (const task of w.tasks) {
+        const tree = w.trees.find(t => t.taskId === task.id);
+        const {checks, review, files: paths} = await receipt(tree, task);
+        if (
+          checks?.passed !== true ||
+          checks.exitCode !== 0 ||
+          checks.reason !== task.check_result.reason ||
+          review?.passed !== true ||
+          review.reviewer !== task.reviewer ||
+          review.reason !== task.feedback
+        )
+          throw Error('任务 ' + task.id + ' 的测试或审核回执不匹配。');
+        for (const file of paths) files.push({file, task, key: directoryKey(file) + path.sep});
+      }
+      // Sort once so that same-file and file/directory conflicts are adjacent.
+      files.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      for (let i = 1; i < files.length; i++) {
+        const previous = files[i - 1];
+        if (previous.task !== files[i].task && files[i].key.startsWith(previous.key))
+          return '两个工作树的改动冲突，请裁决文件 ' + previous.file + ' 的修改并退回调整。未自动合并。';
+      }
+    } catch (error) {
+      return pendingConfirmation(error.message).message;
+    }
+  }
+
+  async function nextBatch(state, roster) {
+    let trees, problem;
+    if (parallelCode(state) && state.status === 'running') {
+      // Keep Git and filesystem scans outside the coordinator's JSON write lock.
+      try {
+        if (!state.trees) trees = await prepareTrees(state);
+        if (state.tasks.every(t => t.status === 'succeeded')) problem = await deliveryProblem(state);
+      } catch (error) {
+        if (signal.aborted) return;
+        problem = pendingConfirmation(error.message).message;
+      }
+    }
     return mutate(rows => {
-      const w = lookup(rows, id);
+      const w = lookup(rows, state.id);
+      if (parallelCode(w) && w.revision !== state.revision) return [];
+      if (problem) {
+        attention(w, problem);
+        return [];
+      }
+      if (trees) w.trees = trees;
       if (w.status === 'planning' || w.status === 'replanning') {
         if (w.inflight.length) return;
         if (!coordinatorReadiness(roster).ready) {
@@ -569,6 +868,7 @@ export async function openCoordinator({
             input: {
               goalId: w.id,
               goal: w.goal,
+              template_id: w.template_id,
               project_path: w.project_path ?? null,
               project_identity: w.project_identity ?? null,
               members: roster,
@@ -611,14 +911,15 @@ export async function openCoordinator({
         if (op.kind === 'check' && inflightTask.checks?.some(c => PROJECT_CHECK_TYPES.has(c.type))) return true;
         return false;
       });
-      // Review work already produced before starting additional work. One job per member per wave.
-      // At most one mode === 'project' execution (or project disk check) runs at a time per goal.
+      // Review work already produced before starting additional work. Only isolated
+      // writers can share a member, e.g. when the other model can only review.
+      // All other templates still share one project directory per goal.
       for (const t of w.tasks.filter(t => t.status === 'reviewing').concat(w.tasks.filter(t => t.status === 'ready'))) {
         if (w.inflight.some(op => op.task_id === t.id)) continue;
         const checking = t.status === 'reviewing' && !t.check_result;
         if (checking) {
           const projectCheck = t.checks?.some(c => PROJECT_CHECK_TYPES.has(c.type));
-          if (projectCheck && projectBusy) continue;
+          if (projectCheck && projectBusy && !parallelCode(w)) continue;
           if (projectCheck) projectBusy = true;
           const op = reserve(w, 'check', 0, t);
           batch.push({
@@ -637,7 +938,7 @@ export async function openCoordinator({
         const evaluating = t.status === 'reviewing',
           kind = evaluating ? 'review' : 'execute';
         const mode = t.mode ?? 'text';
-        if (!evaluating && mode === 'project' && projectBusy) continue;
+        if (!evaluating && mode === 'project' && projectBusy && !parallelCode(w)) continue;
         const candidates = evaluating
           ? reviewers(roster, t.agent, t.execution_model)
           : usable(roster).filter(m => m.id === t.agent && canExecuteMode(m, mode));
@@ -647,7 +948,7 @@ export async function openCoordinator({
           event(w, 'task_failed', t.feedback, {task_id: t.id});
           continue;
         }
-        const member = candidates.find(m => !busy.has(m.id));
+        const member = parallelCode(w) && !evaluating ? candidates[0] : candidates.find(m => !busy.has(m.id));
         if (!member) continue;
         const remaining = t.token_budget - t.tokens_used,
           limit = Math.min(available(w), evaluating ? remaining : Math.floor((remaining * 2) / 3));
@@ -694,7 +995,20 @@ export async function openCoordinator({
       }
       if (!batch.length && !w.inflight.length && !w.tasks.some(t => t.status === 'failed'))
         attention(w, '当前计划无法调度，请检查依赖与成员。');
-      if (scheduler) for (const {op, input} of batch) op.input = input;
+      for (const {op, input} of batch) {
+        input.template_id = w.template_id;
+        if (w.template_id === 'tender') input.revision_note = w.history.findLast(e => e.event === 'returned')?.message;
+        if (parallelCode(w)) {
+          const worktree = w.trees.find(t => t.taskId === op.task_id);
+          Object.assign(input, {
+            worktree,
+            project_path: worktree.projectPath,
+            projectPath: worktree.projectPath,
+            project_identity: worktree.identity
+          });
+        }
+        if (scheduler || parallelCode(w)) op.input = input;
+      }
       return batch;
     });
   }
@@ -706,11 +1020,13 @@ export async function openCoordinator({
       if (!settle(w, op, usage, error?.usageEstimated)) return;
       const t = w.tasks.find(t => t.id === op.task_id);
       if (error?.confirmation) {
+        const message = op.input?.worktree ? error.message + ' 工作树 ' + op.input.worktree.projectPath : error.message;
         if (t) {
           t.status = 'blocked';
-          t.feedback = error.message;
+          t.feedback = message;
+          if (op.input?.worktree) t.records.at(-1).reason = message;
         }
-        attention(w, error.message);
+        if (w.status !== 'needs_attention') attention(w, message);
         return true;
       }
       // Other calls already reserved in this wave may still return valid outputs after a provider overrun.
@@ -731,6 +1047,7 @@ export async function openCoordinator({
           if (w.tasks.length)
             w.plans.push({version: w.plan_version, at: now(), tasks: structuredClone(w.tasks), reason: w.reason});
           w.tasks = tasks;
+          delete w.trees;
           w.plan_version++;
           w.reason = '';
           event(w, 'plan_validated', '第 ' + w.plan_version + ' 版任务图已通过程序校验。');
@@ -745,7 +1062,9 @@ export async function openCoordinator({
             }
           } else w.status = automatic ? 'running' : 'awaiting_approval';
         } else if (op.kind === 'execute') {
-          t.artifact = nonempty(result?.value, '交付内容', 100000);
+          const content = nonempty(result?.value, '交付内容', 100000);
+          // Git diffs include significant trailing newlines. Checks compare the exact receipt.
+          t.artifact = parallelCode(w) ? result.value : content;
           t.execution_model = modelId(result.modelKey || op.modelKey);
           t.status = 'reviewing';
           const r = t.records.at(-1);
@@ -754,9 +1073,19 @@ export async function openCoordinator({
           event(w, 'artifact_submitted', '已提交本次产出。', {task_id: t.id, attempt: t.attempts});
         } else if (op.kind === 'check') {
           if (typeof result?.passed !== 'boolean') throw Error('程序检查未提供判断。');
-          const verdict = {passed: result.passed, reason: nonempty(result.reason, '程序检查结果', 4000)};
+          const verdict = {
+            passed: result.passed,
+            reason: nonempty(result.reason, '程序检查结果', 4000),
+            ...(parallelCode(w) && {exitCode: result.exitCode})
+          };
           t.check_result = verdict;
           t.records.at(-1).checks = verdict;
+          if (parallelCode(w) && !Number.isInteger(verdict.exitCode)) {
+            t.status = 'blocked';
+            t.feedback = verdict.reason;
+            attention(w, '未取得自动测试退出码，请先核对工作树和测试环境。' + verdict.reason);
+            return true;
+          }
           if (!verdict.passed) throw Error(verdict.reason);
           event(w, 'checks_passed', verdict.reason, {task_id: t.id, attempt: t.attempts});
         } else {
@@ -788,6 +1117,17 @@ export async function openCoordinator({
     });
   }
   async function recover() {
+    for (const w of (await load()).workflows) {
+      for (const op of w.inflight.filter(op => op.input?.worktree)) {
+        let result, error;
+        try {
+          result = await resumeOperation(op);
+        } catch (e) {
+          error = e;
+        }
+        await complete(w.id, op, result, error);
+      }
+    }
     await mutate(rows => {
       let recovered = false;
       for (const w of rows)
@@ -837,18 +1177,17 @@ export async function openCoordinator({
           const state = (await load()).workflows.find(w => w.id === id);
           if (!['planning', 'replanning', 'running'].includes(state.status)) break;
           const roster = await members();
-          const batch = await nextBatch(id, roster);
+          const batch = await nextBatch(state, roster);
           if (!batch) break;
           const jobs = await Promise.allSettled(
             batch.map(async ({op, input}) => {
               let result, error;
               try {
-                const fn = {plan, execute, review, check}[op.kind];
-                result = await fn({...input, operationId: op.id, signal});
+                result = await runOperation(op, input, signal);
               } catch (e) {
                 error = e;
               }
-              await complete(id, op, result, error, roster);
+              if (!signal.aborted || !input.worktree) await complete(id, op, result, error, roster);
             })
           );
           const failure = jobs.find(r => r.status === 'rejected');
@@ -873,7 +1212,8 @@ export async function openCoordinator({
       do {
         scanAgain = false;
         for (const w of (await load()).workflows.sort(dispatchOrder)) {
-          if (!['planning', 'replanning', 'running'].includes(w.status)) continue;
+          if (!['planning', 'replanning', 'running'].includes(w.status) && !(parallelCode(w) && w.inflight.length))
+            continue;
           const roster = await members();
           const reserved = w.inflight.filter(op => !executing.has(op.id)).map(op => ({op, input: op.input}));
           if (reserved.some(job => !job.input)) {
@@ -890,22 +1230,23 @@ export async function openCoordinator({
             });
             continue;
           }
-          const batch = await nextBatch(w.id, roster);
+          const batch = await nextBatch(w, roster);
           if (batch && !batch.length && !w.inflight.length) scanAgain = true;
           for (const {op, input} of [...reserved, ...(batch || [])]) {
             if (executing.has(op.id) || signal.aborted) continue;
             const work = (async () => {
               let result, error;
-              const fn = {plan, execute, check, review}[op.kind];
               const delegated = op.kind === 'execute' && input.task?.mode === 'mcp';
-              const invoke = async ({signal}) => {
+              const invoke = async ({signal, leaseId}) => {
                 if (!delegated) {
                   await mutate(rows => {
                     const goal = lookup(rows, w.id);
                     const active = goal.inflight.find(entry => entry.id === op.id);
                     if (!active) throw Error('任务已结束。');
                     if (active.startedAt) return;
+                    if (input.worktree && goal.status !== 'running') throw pendingConfirmation('目标已暂停。', 0);
                     active.startedAt = now();
+                    active.leaseId = leaseId;
                     if (op.kind === 'execute') {
                       const node = goal.tasks.find(t => t.id === op.task_id);
                       node.status = 'running';
@@ -921,10 +1262,12 @@ export async function openCoordinator({
                   onScheduleChange?.();
                 }
                 signal.throwIfAborted();
-                return fn({...input, operationId: op.id, signal});
+                return runOperation(op, input, signal);
               };
               try {
-                if (delegated) {
+                if (input.worktree && op.startedAt != null) {
+                  result = await resumeOperation(op);
+                } else if (delegated) {
                   scheduler.boardAssignment('task_' + op.id, {
                     owner: input.member.id,
                     source: w.source === 'private_chat' ? 'private_chat' : 'coordinator',
@@ -954,8 +1297,11 @@ export async function openCoordinator({
                       source: w.source === 'private_chat' ? 'private_chat' : 'coordinator',
                       createdAt: w.created_at,
                       dependencies: [],
+                      directory: operationDirectory(op, input),
                       provider: member?.kind === 'cli' ? member.id : member?.modelKey,
-                      heavy: input.task?.mode === 'project' && op.kind === 'execute'
+                      heavy:
+                        (input.task?.mode === 'project' && op.kind === 'execute') ||
+                        (op.kind === 'check' && input.task.checks.some(c => c.type === 'auto_project_test'))
                     },
                     invoke,
                     {signal}
